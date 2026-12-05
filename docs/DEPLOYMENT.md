@@ -131,9 +131,19 @@ curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
 ```
 
 - **Backups**: Snapshot the `/data` volume (or `dicom_series.lance/` + `dicom_frames.lance/` object prefix) during quiet windows or right after compaction.
-- **Native ARM64 Containers**: Published GHCR images target `linux/amd64`. On Apple Silicon or AWS Graviton hosts, build natively with zero emulation overhead:
+- **Multi-Arch Containers & Prebuilt `tomo` CLI Binaries**: Tagged releases publish **multi-architecture OCI images** (`linux/amd64` + `linux/arm64`) to `ghcr.io/opentomo/tomo` as well as **prebuilt `tomo` CLI archives** (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`) with `SHA-256` checksums on GitHub Releases:
 
 ```bash
+# Pull the multi-arch container image (auto-selects linux/amd64 or linux/arm64)
+docker pull ghcr.io/opentomo/tomo:latest
+
+# Or verify and extract a prebuilt tomo CLI binary (example: Linux arm64)
+curl -fsSLO https://github.com/opentomo/tomo/releases/download/v0.14.0/tomo-v0.14.0-aarch64-unknown-linux-gnu.tar.gz
+curl -fsSLO https://github.com/opentomo/tomo/releases/download/v0.14.0/tomo-v0.14.0-SHA256SUMS.txt
+sha256sum -c tomo-v0.14.0-SHA256SUMS.txt --ignore-missing
+tar -xzf tomo-v0.14.0-aarch64-unknown-linux-gnu.tar.gz -C /usr/local/bin tomo
+
+# Or build the container locally with zero emulation
 docker build -t dicom-lance:0.13.0 .
 ```
 

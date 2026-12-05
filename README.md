@@ -89,11 +89,14 @@ cd web && npm install && npm run build && cd ..
 cargo run --release -- --seed-on-start --port 8090 --data-dir ./data
 ```
 
-### Docker, Compose & Kubernetes (CPU-Only / No GPU)
+### Docker, Compose, Prebuilt CLI & Kubernetes (CPU-Only / No GPU)
 
 ```bash
-# Run the published container image from GHCR (amd64, CPU-only)
+# Run the published multi-arch container image from GHCR (linux/amd64 & linux/arm64, CPU-only)
 docker run --rm -p 8090:8090 -e SEED_ON_START=true ghcr.io/opentomo/tomo:latest
+
+# Or download a prebuilt `tomo` CLI binary (Linux/macOS x86_64 & arm64) and verify SHA-256 checksums
+# See GitHub Releases -> Assets (tomo-<tag>-<target>.tar.gz + tomo-<tag>-SHA256SUMS.txt)
 
 # Or start HTTP (:8090) + DIMSE SCP (:11112) with persistent storage via Docker Compose
 docker compose up -d

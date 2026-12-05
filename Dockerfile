@@ -1,5 +1,5 @@
 # Stage 1: Build TypeScript + React 19 + Cornerstone3D frontend
-FROM node:22-bookworm-slim AS web-builder
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS web-builder
 WORKDIR /build/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci

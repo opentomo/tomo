@@ -1,4 +1,4 @@
-name: Release Container Image
+name: Release Container Image, Helm Chart & CLI Binaries
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Semver version to publish (e.g. 0.13.0)"
+        description: "Semver version to publish (e.g. 0.14.0)"
         required: true
         type: string
       publish_latest:
@@ -17,12 +17,22 @@ on:
         type: boolean
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 jobs:
-  publish-image:
-    runs-on: ubuntu-latest
+  build-image-arch:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch_id: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch_id: arm64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
 
@@ -35,7 +45,57 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Docker metadata
+      - name: Extract Docker metadata labels
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+
+      - name: Build and push arch image by digest (${{ matrix.platform }})
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=docker-${{ matrix.arch_id }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch_id }}
+
+      - name: Export image digest artifact
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch_id }}
+          path: /tmp/digests/*
+          retention-days: 1
+
+  merge-image:
+    needs: [build-image-arch]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download per-architecture digests
+        uses: actions/download-artifact@v4
+        with:
+          pattern: digests-*
+          merge-multiple: true
+          path: /tmp/digests
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata tags
         id: meta
         uses: docker/metadata-action@v6
         with:
@@ -49,16 +109,29 @@ jobs:
             type=semver,pattern={{major}}.{{minor}},value=${{ inputs.version }},enable=${{ github.event_name == 'workflow_dispatch' }}
             type=raw,value=latest,enable=${{ github.event_name == 'workflow_dispatch' && inputs.publish_latest }}
 
-      - name: Build and push GHCR container image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Create and inspect multi-arch OCI manifest list
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          TAG_ARGS=()
+          FIRST_TAG=""
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            TAG_ARGS+=(-t "$tag")
+            if [ -z "$FIRST_TAG" ]; then
+              FIRST_TAG="$tag"
+            fi
+          done <<< "$TAGS"
+
+          DIGEST_REFS=()
+          for f in /tmp/digests/*; do
+            DIGEST_REFS+=("ghcr.io/${{ github.repository }}@sha256:$(basename "$f")")
+          done
+
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${DIGEST_REFS[@]}"
+          docker buildx imagetools inspect "$FIRST_TAG" | tee /tmp/manifest.txt
+          grep -q 'linux/amd64' /tmp/manifest.txt
+          grep -q 'linux/arm64' /tmp/manifest.txt
 
   publish-helm:
     runs-on: ubuntu-latest
@@ -86,3 +159,107 @@ jobs:
           helm package /tmp/tomo-chart --version "$CHART_VERSION" --app-version "$CHART_VERSION" --destination /tmp/charts
           echo "$GITHUB_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
           helm push "/tmp/charts/tomo-${CHART_VERSION}.tgz" "oci://ghcr.io/${{ github.repository_owner }}/charts"
+
+  build-cli-binaries:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-latest
+            os: linux
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            os: linux
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+            os: macos
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+            os: macos
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install system dependencies (Linux)
+        if: matrix.os == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
+
+      - name: Install system dependencies (macOS)
+        if: matrix.os == 'macos'
+        run: brew install protobuf
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-${{ matrix.target }}
+
+      - name: Build and archive tomo CLI binary (${{ matrix.target }})
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION_TAG="v${{ inputs.version }}"
+          else
+            VERSION_TAG="${GITHUB_REF_NAME}"
+          fi
+          cargo build --release --locked --bin tomo --target "${{ matrix.target }}"
+          BIN_PATH="./target/${{ matrix.target }}/release/tomo"
+          "$BIN_PATH" --version
+          rm -rf dist-stage
+          mkdir -p dist-stage
+          cp "$BIN_PATH" dist-stage/tomo
+          chmod 0755 dist-stage/tomo
+          cp README.md LICENSE dist-stage/
+          ARCHIVE="tomo-${VERSION_TAG}-${{ matrix.target }}.tar.gz"
+          tar -C dist-stage -czf "$ARCHIVE" tomo README.md LICENSE
+          ls -lh "$ARCHIVE"
+
+      - name: Upload CLI binary archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-binary-${{ matrix.target }}
+          path: tomo-*.tar.gz
+          retention-days: 1
+
+  publish-release:
+    needs: [merge-image, publish-helm, build-cli-binaries]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download CLI binary archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cli-binary-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate and verify SHA-256 checksums
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION_TAG="v${{ inputs.version }}"
+          else
+            VERSION_TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "VERSION_TAG=${VERSION_TAG}" >> "$GITHUB_ENV"
+          (
+            cd release-assets
+            sha256sum tomo-*.tar.gz > "tomo-${VERSION_TAG}-SHA256SUMS.txt"
+            cat "tomo-${VERSION_TAG}-SHA256SUMS.txt"
+            sha256sum -c "tomo-${VERSION_TAG}-SHA256SUMS.txt"
+          )
+
+      - name: Upload CLI release assets artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tomo-cli-release-assets
+          path: release-assets/*
+          retention-days: 14
+
+      - name: Publish binaries and SHA-256 checksums to GitHub Release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view "$VERSION_TAG" || gh release create "$VERSION_TAG" --title "Tomo $VERSION_TAG" --generate-notes
+          gh release upload "$VERSION_TAG" release-assets/* --clobber
