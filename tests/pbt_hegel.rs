@@ -30,9 +30,10 @@ use dicom_lance::dicom_ingest::{
 use dicom_lance::dimse::{
     build_part10_from_dimse_dataset, decode_p_data_pdvs, encode_associate_ac, encode_associate_rq,
     encode_dimse_command, encode_p_data_pdv, extract_dimse_dataset_from_part10,
-    parse_associate_ac, parse_associate_rq, parse_dimse_command, AcceptedContext, AssociateAc,
-    AssociateRq, DimseCommand, ProposedContext, RoleSelection, APPLICATION_CONTEXT_UID,
-    CMD_C_GET_RSP, CMD_C_STORE_RQ, DIMSE_DATASET_PRESENT, DIMSE_NO_DATASET, DIMSE_STATUS_PENDING,
+    parse_associate_ac, parse_associate_rq, parse_dimse_command, parse_move_destination_uri,
+    AcceptedContext, AssociateAc, AssociateRq, DimseCommand, ProposedContext, RoleSelection,
+    APPLICATION_CONTEXT_UID, CMD_C_GET_RSP, CMD_C_STORE_RQ, DIMSE_DATASET_PRESENT,
+    DIMSE_NO_DATASET, DIMSE_STATUS_PENDING,
 };
 use dicom_lance::embedding::{rrf_fuse, Embedder, LocalMultimodalEmbedder};
 use dicom_lance::export::{
@@ -2593,6 +2594,7 @@ fn pbt_openapi_spec_and_route_rbac_invariants(tc: TestCase) {
         "/dicomweb/studies/{study}/thumbnail",
         "/dicomweb/studies/{study}/series/{series}/thumbnail",
         "/dicomweb/studies/{study}/series/{series}/instances/{sop}/metadata",
+        "/dicomweb/studies/{study}/series/{series}/instances/{sop}/bulkdata/{tag}",
         "/dicomweb/studies/{study}/series/{series}/instances/{sop}/thumbnail",
     ] {
         assert!(paths.contains_key(expected), "missing OpenAPI path {expected}");
@@ -2638,6 +2640,12 @@ fn pbt_openapi_spec_and_route_rbac_invariants(tc: TestCase) {
             "/dicomweb/studies/{uid}/series/{uid}.1/instances/{uid}.2/metadata"
         )),
         "/dicomweb/.../instances/{sop}/metadata"
+    );
+    assert_eq!(
+        classify_http_route(&format!(
+            "/dicomweb/studies/{uid}/series/{uid}.1/instances/{uid}.2/bulkdata/7FE00010"
+        )),
+        "/dicomweb/.../instances/{sop}/bulkdata/{tag}"
     );
     assert_eq!(
         required_role_for_request(
@@ -2989,5 +2997,32 @@ fn prop_sql_csv_formatting_preserves_dimensions_and_escapes(tc: TestCase) {
     assert_eq!(parsed_rows.len(), row_count + 1);
     for row in &parsed_rows {
         assert_eq!(row.len(), col_count);
+    }
+}
+
+#[hegel::test]
+fn prop_move_destination_uri_parses_tls_and_plain_targets(tc: TestCase) {
+    let host = tc.draw(gs::from_regex(r"[a-z][a-z0-9-]{1,12}(\.[a-z0-9-]{1,8}){0,2}"));
+    let port = tc.draw(gs::integers::<u16>().min_value(1).max_value(65535));
+    let use_tls = tc.draw(gs::booleans());
+    let custom_sni = tc.draw(gs::booleans());
+    let sni_host = tc.draw(gs::from_regex(r"[a-z][a-z0-9-]{1,10}\.internal"));
+
+    let raw = if !use_tls {
+        format!("{host}:{port}")
+    } else if custom_sni {
+        format!("tls://{host}:{port}?sni={sni_host}")
+    } else {
+        format!("tls://{host}:{port}")
+    };
+
+    let parsed = parse_move_destination_uri(&raw).expect("valid destination should parse");
+    assert_eq!(parsed.address, format!("{host}:{port}"));
+    assert_eq!(parsed.use_tls, use_tls);
+    if use_tls {
+        let expected_sni = if custom_sni { sni_host } else { host };
+        assert_eq!(parsed.tls_server_name.as_deref(), Some(expected_sni.as_str()));
+    } else {
+        assert_eq!(parsed.tls_server_name, None);
     }
 }

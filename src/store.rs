@@ -2109,6 +2109,31 @@ impl DicomLanceStore {
 
     /// Returns PS3.18 WADO-RS metadata JSON objects for every SOP instance in a study
     /// with zero `pixel_frame_blob` I/O.
+    fn inject_wado_bulkdata_uri(
+        val: &mut serde_json::Value,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+        rows: i32,
+        bits_allocated: i32,
+    ) {
+        if rows <= 0 {
+            return;
+        }
+        if let Some(obj) = val.as_object_mut() {
+            let vr = if bits_allocated > 8 { "OW" } else { "OB" };
+            obj.insert(
+                "7FE00010".to_string(),
+                serde_json::json!({
+                    "vr": vr,
+                    "BulkDataURI": format!(
+                        "/dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/bulkdata/7FE00010"
+                    ),
+                }),
+            );
+        }
+    }
+
     pub async fn get_study_wado_metadata(
         &self,
         study_uid: &str,
@@ -2119,23 +2144,27 @@ impl DicomLanceStore {
         let safe_study = validate_sql_literal(study_uid, "study_instance_uid")?;
 
         let mut scanner = dataset.scan();
-        // Deliberately project ONLY metadata columns — zero pixel_frame_blob I/O.
+        // Deliberately project ONLY scalar/JSON metadata columns — zero pixel_frame_blob I/O.
         scanner.project(&[
             "series_instance_uid",
             "sop_instance_uid",
             "frame_number",
             "slice_sort_index",
+            "rows",
+            "bits_allocated",
             "dicom_json_header",
         ])?;
         scanner.filter(&format!("study_instance_uid = '{safe_study}'"))?;
 
         let batches: Vec<RecordBatch> = scanner.try_into_stream().await?.try_collect().await?;
-        let mut rows: Vec<(String, i32, i32, String, String)> = Vec::new();
+        let mut rows: Vec<(String, i32, i32, String, i32, i32, String)> = Vec::new();
         for batch in batches {
             let series_uids = batch["series_instance_uid"].as_string::<i32>();
             let sops = batch["sop_instance_uid"].as_string::<i32>();
             let frames = batch["frame_number"].as_primitive::<Int32Type>();
             let sorts = batch["slice_sort_index"].as_primitive::<Int32Type>();
+            let rows_col = batch["rows"].as_primitive::<Int32Type>();
+            let bits_col = batch["bits_allocated"].as_primitive::<Int32Type>();
             let jsons = batch["dicom_json_header"].as_string::<i32>();
             for i in 0..batch.num_rows() {
                 rows.push((
@@ -2143,6 +2172,8 @@ impl DicomLanceStore {
                     sops_sort_key(sorts.value(i)),
                     frames.value(i),
                     sops.value(i).to_string(),
+                    rows_col.value(i),
+                    bits_col.value(i),
                     jsons.value(i).to_string(),
                 ));
             }
@@ -2156,9 +2187,18 @@ impl DicomLanceStore {
         });
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for (series_uid, _, _, sop, json_str) in rows {
-            if seen.insert((series_uid, sop)) {
-                out.push(serde_json::from_str(&json_str)?);
+        for (series_uid, _, _, sop, img_rows, bits_allocated, json_str) in rows {
+            if seen.insert((series_uid.clone(), sop.clone())) {
+                let mut val: serde_json::Value = serde_json::from_str(&json_str)?;
+                Self::inject_wado_bulkdata_uri(
+                    &mut val,
+                    study_uid,
+                    &series_uid,
+                    &sop,
+                    img_rows,
+                    bits_allocated,
+                );
+                out.push(val);
             }
         }
         Ok(out)
@@ -2176,11 +2216,13 @@ impl DicomLanceStore {
         let safe_series = validate_sql_literal(series_uid, "series_instance_uid")?;
 
         let mut scanner = dataset.scan();
-        // Deliberately project ONLY metadata columns — zero pixel_frame_blob I/O.
+        // Deliberately project ONLY scalar/JSON metadata columns — zero pixel_frame_blob I/O.
         scanner.project(&[
             "sop_instance_uid",
             "frame_number",
             "slice_sort_index",
+            "rows",
+            "bits_allocated",
             "dicom_json_header",
         ])?;
         scanner.filter(&format!(
@@ -2188,17 +2230,21 @@ impl DicomLanceStore {
         ))?;
 
         let batches: Vec<RecordBatch> = scanner.try_into_stream().await?.try_collect().await?;
-        let mut rows: Vec<(i32, i32, String, String)> = Vec::new();
+        let mut rows: Vec<(i32, i32, String, i32, i32, String)> = Vec::new();
         for batch in batches {
             let sops = batch["sop_instance_uid"].as_string::<i32>();
             let frames = batch["frame_number"].as_primitive::<Int32Type>();
             let sorts = batch["slice_sort_index"].as_primitive::<Int32Type>();
+            let rows_col = batch["rows"].as_primitive::<Int32Type>();
+            let bits_col = batch["bits_allocated"].as_primitive::<Int32Type>();
             let jsons = batch["dicom_json_header"].as_string::<i32>();
             for i in 0..batch.num_rows() {
                 rows.push((
                     sops_sort_key(sorts.value(i)),
                     frames.value(i),
                     sops.value(i).to_string(),
+                    rows_col.value(i),
+                    bits_col.value(i),
                     jsons.value(i).to_string(),
                 ));
             }
@@ -2207,9 +2253,18 @@ impl DicomLanceStore {
         rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for (_, _, sop, json_str) in rows {
-            if seen.insert(sop) {
-                out.push(serde_json::from_str(&json_str)?);
+        for (_, _, sop, img_rows, bits_allocated, json_str) in rows {
+            if seen.insert(sop.clone()) {
+                let mut val: serde_json::Value = serde_json::from_str(&json_str)?;
+                Self::inject_wado_bulkdata_uri(
+                    &mut val,
+                    study_uid,
+                    series_uid,
+                    &sop,
+                    img_rows,
+                    bits_allocated,
+                );
+                out.push(val);
             }
         }
         Ok(out)
@@ -2231,27 +2286,45 @@ impl DicomLanceStore {
         let safe_sop = validate_sql_literal(sop_uid, "sop_instance_uid")?;
 
         let mut scanner = dataset.scan();
-        // Deliberately project ONLY metadata columns — zero pixel_frame_blob I/O.
-        scanner.project(&["frame_number", "dicom_json_header"])?;
+        // Deliberately project ONLY scalar/JSON metadata columns — zero pixel_frame_blob I/O.
+        scanner.project(&["frame_number", "rows", "bits_allocated", "dicom_json_header"])?;
         scanner.filter(&format!(
             "study_instance_uid = '{safe_study}' AND series_instance_uid = '{safe_series}' AND sop_instance_uid = '{safe_sop}'"
         ))?;
 
         let batches: Vec<RecordBatch> = scanner.try_into_stream().await?.try_collect().await?;
-        let mut best: Option<(i32, String)> = None;
+        let mut best: Option<(i32, i32, i32, String)> = None;
         for batch in batches {
             let frames = batch["frame_number"].as_primitive::<Int32Type>();
+            let rows_col = batch["rows"].as_primitive::<Int32Type>();
+            let bits_col = batch["bits_allocated"].as_primitive::<Int32Type>();
             let jsons = batch["dicom_json_header"].as_string::<i32>();
             for i in 0..batch.num_rows() {
                 let frame_no = frames.value(i);
-                let replace = best.as_ref().is_none_or(|(prev, _)| frame_no < *prev);
+                let replace = best.as_ref().is_none_or(|(prev, _, _, _)| frame_no < *prev);
                 if replace {
-                    best = Some((frame_no, jsons.value(i).to_string()));
+                    best = Some((
+                        frame_no,
+                        rows_col.value(i),
+                        bits_col.value(i),
+                        jsons.value(i).to_string(),
+                    ));
                 }
             }
         }
         match best {
-            Some((_, json_str)) => Ok(vec![serde_json::from_str(&json_str)?]),
+            Some((_, img_rows, bits_allocated, json_str)) => {
+                let mut val: serde_json::Value = serde_json::from_str(&json_str)?;
+                Self::inject_wado_bulkdata_uri(
+                    &mut val,
+                    study_uid,
+                    series_uid,
+                    sop_uid,
+                    img_rows,
+                    bits_allocated,
+                );
+                Ok(vec![val])
+            }
             None => Ok(Vec::new()),
         }
     }
@@ -5004,4 +5077,28 @@ pub fn select_retention_candidates(
 
 fn sops_sort_key(idx: i32) -> i32 {
     idx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inject_wado_bulkdata_uri_skips_non_pixel_and_chooses_vr() {
+        let mut non_pixel = serde_json::json!({ "00080060": { "vr": "CS", "Value": ["SR"] } });
+        DicomLanceStore::inject_wado_bulkdata_uri(&mut non_pixel, "1.2", "1.2.3", "1.2.3.4", 0, 16);
+        assert!(non_pixel.get("7FE00010").is_none());
+
+        let mut ct16 = serde_json::json!({ "00080060": { "vr": "CS", "Value": ["CT"] } });
+        DicomLanceStore::inject_wado_bulkdata_uri(&mut ct16, "1.2", "1.2.3", "1.2.3.4", 512, 16);
+        assert_eq!(ct16["7FE00010"]["vr"], "OW");
+        assert_eq!(
+            ct16["7FE00010"]["BulkDataURI"],
+            "/dicomweb/studies/1.2/series/1.2.3/instances/1.2.3.4/bulkdata/7FE00010"
+        );
+
+        let mut seg8 = serde_json::json!({ "00080060": { "vr": "CS", "Value": ["SEG"] } });
+        DicomLanceStore::inject_wado_bulkdata_uri(&mut seg8, "1.2", "1.2.3", "1.2.3.5", 64, 8);
+        assert_eq!(seg8["7FE00010"]["vr"], "OB");
+    }
 }

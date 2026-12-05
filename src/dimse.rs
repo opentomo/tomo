@@ -107,6 +107,14 @@ pub struct DimseTlsClientConfig {
     pub client_key_path: Option<PathBuf>,
 }
 
+/// Reusable TLS client credentials for outbound DIMSE-TLS SCU connections (`tls://` move destinations).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DimseOutboundTlsConfig {
+    pub ca_cert_path: PathBuf,
+    pub client_cert_path: Option<PathBuf>,
+    pub client_key_path: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DimseConfig {
     pub ae_title: String,
@@ -118,6 +126,7 @@ pub struct DimseConfig {
     pub deid: DeidConfig,
     pub move_destinations: BTreeMap<String, String>,
     pub tls: Option<DimseTlsConfig>,
+    pub outbound_tls: Option<DimseOutboundTlsConfig>,
 }
 
 impl Default for DimseConfig {
@@ -132,11 +141,125 @@ impl Default for DimseConfig {
             deid: DeidConfig::default(),
             move_destinations: BTreeMap::new(),
             tls: None,
+            outbound_tls: None,
         }
     }
 }
 
-/// Parses comma-separated `AE=host:port` mappings for DIMSE `C-MOVE` destinations.
+/// Parsed DIMSE outbound routing target from `DIMSE_MOVE_DESTINATIONS` (`host:port` or `tls://host:port[?sni=host]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveDestinationTarget {
+    pub address: String,
+    pub use_tls: bool,
+    pub tls_server_name: Option<String>,
+}
+
+fn extract_host_from_host_port(addr: &str) -> Result<&str, DimseError> {
+    if addr.is_empty() || addr.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(DimseError::Protocol(format!(
+            "invalid DIMSE destination address {addr:?}: expected host:port"
+        )));
+    }
+    let (host, port_str) = if let Some(rest) = addr.strip_prefix('[') {
+        let Some((ipv6_host, suffix)) = rest.split_once(']') else {
+            return Err(DimseError::Protocol(format!(
+                "invalid IPv6 DIMSE destination address {addr:?}: missing closing ']'"
+            )));
+        };
+        let Some(port) = suffix.strip_prefix(':') else {
+            return Err(DimseError::Protocol(format!(
+                "invalid IPv6 DIMSE destination address {addr:?}: expected [ipv6]:port"
+            )));
+        };
+        (ipv6_host, port)
+    } else {
+        let Some((h, port)) = addr.rsplit_once(':') else {
+            return Err(DimseError::Protocol(format!(
+                "invalid DIMSE destination address {addr:?}: expected host:port"
+            )));
+        };
+        if h.contains(':') {
+            return Err(DimseError::Protocol(format!(
+                "invalid DIMSE destination address {addr:?}: wrap IPv6 hosts in brackets ([::1]:port)"
+            )));
+        }
+        (h, port)
+    };
+
+    if host.is_empty() {
+        return Err(DimseError::Protocol(format!(
+            "invalid DIMSE destination address {addr:?}: host is empty"
+        )));
+    }
+    let port: u16 = port_str.parse().map_err(|_| {
+        DimseError::Protocol(format!(
+            "invalid DIMSE destination address {addr:?}: invalid port {port_str:?}"
+        ))
+    })?;
+    if port == 0 {
+        return Err(DimseError::Protocol(format!(
+            "invalid DIMSE destination address {addr:?}: port must be 1..=65535"
+        )));
+    }
+    Ok(host)
+}
+
+/// Parses a single move destination target string (`host:port` or `tls://host:port[?sni=name]`).
+pub fn parse_move_destination_uri(raw: &str) -> Result<MoveDestinationTarget, DimseError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(DimseError::Protocol(format!(
+            "invalid DIMSE move destination address {raw:?}: expected host:port or tls://host:port"
+        )));
+    }
+    if let Some(rest) = trimmed.strip_prefix("tls://") {
+        let (addr_part, query_part) = match rest.split_once('?') {
+            Some((a, q)) => (a, Some(q)),
+            None => (rest, None),
+        };
+        let default_host = extract_host_from_host_port(addr_part)?;
+        let mut sni_override: Option<String> = None;
+        if let Some(q) = query_part {
+            for kv in q.split('&').filter(|s| !s.is_empty()) {
+                let (k, v) = kv.split_once('=').ok_or_else(|| {
+                    DimseError::Protocol(format!(
+                        "invalid DIMSE TLS query parameter {kv:?} in {raw:?}: expected sni=hostname"
+                    ))
+                })?;
+                if k != "sni" {
+                    return Err(DimseError::Protocol(format!(
+                        "unsupported DIMSE TLS query parameter {k:?} in {raw:?}"
+                    )));
+                }
+                let clean_v = v.trim();
+                if clean_v.is_empty() {
+                    return Err(DimseError::Protocol(format!(
+                        "empty sni parameter in DIMSE TLS destination {raw:?}"
+                    )));
+                }
+                sni_override = Some(clean_v.to_string());
+            }
+        }
+        return Ok(MoveDestinationTarget {
+            address: addr_part.to_string(),
+            use_tls: true,
+            tls_server_name: Some(sni_override.unwrap_or_else(|| default_host.to_string())),
+        });
+    }
+    if trimmed.contains("://") || trimmed.contains('?') {
+        return Err(DimseError::Protocol(format!(
+            "invalid DIMSE move destination {raw:?}: only host:port or tls://host:port[?sni=host] are supported"
+        )));
+    }
+    let _ = extract_host_from_host_port(trimmed)?;
+    Ok(MoveDestinationTarget {
+        address: trimmed.to_string(),
+        use_tls: false,
+        tls_server_name: None,
+    })
+}
+
+/// Parses comma-separated `AE=host:port` or `AE=tls://host:port[?sni=host]` mappings for DIMSE `C-MOVE` destinations.
 pub fn parse_move_destinations(raw: &str) -> Result<BTreeMap<String, String>, DimseError> {
     let mut map = BTreeMap::new();
     for part in raw.split(',') {
@@ -151,11 +274,11 @@ pub fn parse_move_destinations(raw: &str) -> Result<BTreeMap<String, String>, Di
         })?;
         let ae = validate_ae_title(ae_raw)?;
         let addr = addr_raw.trim();
-        if addr.is_empty() || !addr.contains(':') || addr.bytes().any(|b| b.is_ascii_whitespace()) {
-            return Err(DimseError::Protocol(format!(
-                "invalid DIMSE move destination address {addr:?} for AE {ae}: expected host:port"
-            )));
-        }
+        let _ = parse_move_destination_uri(addr).map_err(|e| {
+            DimseError::Protocol(format!(
+                "invalid DIMSE move destination address {addr:?} for AE {ae}: {e}"
+            ))
+        })?;
         map.insert(ae, addr.to_string());
     }
     Ok(map)
@@ -2174,8 +2297,30 @@ async fn handle_c_move<W: AsyncWrite + Unpin>(
         .await;
     }
 
+    let parsed_dest = match parse_move_destination_uri(&target_host_port) {
+        Ok(target) => target,
+        Err(err) => {
+            tracing::warn!(%err, %dest_ae, "invalid C-MOVE destination specification");
+            metrics.record_dimse_command("c_move", "failure");
+            audit_dimse_command(peer, calling_ae, "c_move", "failure", 0, false);
+            return send_c_move_rsp(
+                stream,
+                pc_id,
+                &cmd.affected_sop_class_uid,
+                cmd.message_id,
+                DIMSE_STATUS_PROCESSING_FAILURE,
+                0,
+                0,
+                resolved_batches.len().min(u16::MAX as usize) as u16,
+                0,
+                peer_max_pdu,
+            )
+            .await;
+        }
+    };
+
     let mut dest_addr: Option<SocketAddr> = None;
-    if let Ok(mut addrs) = tokio::net::lookup_host(&target_host_port).await {
+    if let Ok(mut addrs) = tokio::net::lookup_host(&parsed_dest.address).await {
         dest_addr = addrs.next();
     }
     let Some(dest_addr) = dest_addr else {
@@ -2243,7 +2388,16 @@ async fn handle_c_move<W: AsyncWrite + Unpin>(
         let mut processed = 0usize;
         for chunk in part10_files.chunks(8) {
             let slices: Vec<&[u8]> = chunk.iter().map(Vec::as_slice).collect();
-            match send_c_store_part10_batch(dest_addr, local_ae, &dest_ae, &slices).await {
+            let send_res = send_c_store_part10_batch_to_resolved_target(
+                dest_addr,
+                &parsed_dest,
+                local_ae,
+                &dest_ae,
+                &slices,
+                config.outbound_tls.as_ref(),
+            )
+            .await;
+            match send_res {
                 Ok(statuses) => {
                     for st in statuses {
                         if st == DIMSE_STATUS_SUCCESS {
@@ -3261,6 +3415,64 @@ pub async fn send_c_store_part10_batch_tls(
     send_c_store_part10_batch_on_stream(stream, &ac, extracted).await
 }
 
+/// Sends a batch of Part-10 objects to an already-resolved `MoveDestinationTarget` (plain TCP or `tls://`).
+pub async fn send_c_store_part10_batch_to_resolved_target(
+    addr: SocketAddr,
+    target: &MoveDestinationTarget,
+    calling_ae: &str,
+    called_ae: &str,
+    part10_files: &[&[u8]],
+    outbound_tls: Option<&DimseOutboundTlsConfig>,
+) -> Result<Vec<u16>, DimseError> {
+    if !target.use_tls {
+        return send_c_store_part10_batch(addr, calling_ae, called_ae, part10_files).await;
+    }
+    let tls_cfg = outbound_tls.ok_or_else(|| {
+        DimseError::Tls(format!(
+            "destination AE {called_ae} uses tls:// but outbound DIMSE TLS CA is not configured (set DIMSE_TLS_OUTBOUND_CA / --dimse-tls-outbound-ca)"
+        ))
+    })?;
+    let server_name = target.tls_server_name.clone().ok_or_else(|| {
+        DimseError::Tls(format!(
+            "missing TLS server name for DIMSE destination {called_ae}"
+        ))
+    })?;
+    let client_cfg = DimseTlsClientConfig {
+        server_name,
+        ca_cert_path: tls_cfg.ca_cert_path.clone(),
+        client_cert_path: tls_cfg.client_cert_path.clone(),
+        client_key_path: tls_cfg.client_key_path.clone(),
+    };
+    send_c_store_part10_batch_tls(addr, calling_ae, called_ae, part10_files, &client_cfg).await
+}
+
+/// Resolves and forwards a batch of Part-10 objects to a destination spec (`host:port` or `tls://host:port[?sni=host]`).
+pub async fn send_c_store_part10_batch_to_destination(
+    dest_spec: &str,
+    calling_ae: &str,
+    called_ae: &str,
+    part10_files: &[&[u8]],
+    outbound_tls: Option<&DimseOutboundTlsConfig>,
+) -> Result<Vec<u16>, DimseError> {
+    let target = parse_move_destination_uri(dest_spec)?;
+    let mut resolved = tokio::net::lookup_host(target.address.as_str()).await?;
+    let addr = resolved.next().ok_or_else(|| {
+        DimseError::Protocol(format!(
+            "no socket addresses resolved for DIMSE destination {called_ae} ({})",
+            target.address
+        ))
+    })?;
+    send_c_store_part10_batch_to_resolved_target(
+        addr,
+        &target,
+        calling_ae,
+        called_ae,
+        part10_files,
+        outbound_tls,
+    )
+    .await
+}
+
 /// Queries a DIMSE `C-FIND` SCP and returns the list of matched DICOM response datasets.
 pub async fn send_c_find(
     addr: SocketAddr,
@@ -3697,5 +3909,47 @@ mod tests {
             Err(e) => e,
         };
         assert!(err.to_string().contains("no certificates found"), "got: {err}");
+    }
+
+    #[test]
+    fn parse_move_destination_uri_handles_plain_tls_sni_and_ipv6() {
+        assert_eq!(
+            parse_move_destination_uri("pacs.example.org:11112").unwrap(),
+            MoveDestinationTarget {
+                address: "pacs.example.org:11112".to_string(),
+                use_tls: false,
+                tls_server_name: None,
+            }
+        );
+        assert_eq!(
+            parse_move_destination_uri("tls://pacs.example.org:2762").unwrap(),
+            MoveDestinationTarget {
+                address: "pacs.example.org:2762".to_string(),
+                use_tls: true,
+                tls_server_name: Some("pacs.example.org".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_move_destination_uri("tls://[::1]:11112?sni=pacs.internal").unwrap(),
+            MoveDestinationTarget {
+                address: "[::1]:11112".to_string(),
+                use_tls: true,
+                tls_server_name: Some("pacs.internal".to_string()),
+            }
+        );
+        for bad in [
+            "",
+            "http://pacs:80",
+            "tls://pacs",
+            "tls://pacs:0",
+            "tls://pacs:11112?foo=bar",
+            "tls://pacs:11112?sni=",
+            "pacs.example.org:11112?sni=x",
+        ] {
+            assert!(
+                parse_move_destination_uri(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
     }
 }

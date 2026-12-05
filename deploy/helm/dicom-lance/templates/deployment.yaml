@@ -78,6 +78,18 @@ spec:
             - name: DIMSE_TLS_CLIENT_CA
               value: {{ printf "%s/%s" (.Values.dimse.tls.mountPath | trimSuffix "/") .Values.dimse.tls.clientCaFile | quote }}
             {{- end }}
+            {{- if .Values.dimse.tls.outboundCaFile }}
+            - name: DIMSE_TLS_OUTBOUND_CA
+              value: {{ printf "%s/%s" (.Values.dimse.tls.mountPath | trimSuffix "/") .Values.dimse.tls.outboundCaFile | quote }}
+            {{- end }}
+            {{- if .Values.dimse.tls.outboundCertFile }}
+            - name: DIMSE_TLS_OUTBOUND_CERT
+              value: {{ printf "%s/%s" (.Values.dimse.tls.mountPath | trimSuffix "/") .Values.dimse.tls.outboundCertFile | quote }}
+            {{- end }}
+            {{- if .Values.dimse.tls.outboundKeyFile }}
+            - name: DIMSE_TLS_OUTBOUND_KEY
+              value: {{ printf "%s/%s" (.Values.dimse.tls.mountPath | trimSuffix "/") .Values.dimse.tls.outboundKeyFile | quote }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- if .Values.rbac.apiToken }}

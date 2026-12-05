@@ -7,8 +7,9 @@ use crate::audit::AuditSink;
 use crate::auth::{OidcConfig, Role};
 use crate::deid::DeidConfig;
 use crate::dimse::{
-    build_dimse_tls_acceptor, parse_move_destinations, serve_dimse_scp_with_audit_and_shutdown,
-    validate_ae_title, DimseConfig, DimseTlsConfig,
+    build_dimse_tls_acceptor, build_dimse_tls_connector, parse_move_destinations,
+    serve_dimse_scp_with_audit_and_shutdown, validate_ae_title, DimseConfig,
+    DimseOutboundTlsConfig, DimseTlsClientConfig, DimseTlsConfig,
 };
 #[cfg(feature = "onnx")]
 use crate::embedding::Embedder;
@@ -167,10 +168,13 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --seed-on-start            Seed built-in CT/SR/SEG + MR phantoms on boot\n  \
                        --dimse-port <PORT>        Enable DIMSE SCP TCP listener (e.g. 11112)\n  \
                        --dimse-ae-title <AE>      Local DIMSE AE Title (default: DICOMLANCE)\n  \
-                       --dimse-move-dest <AE=H:P> Register C-MOVE / HTTP PACS destination\n  \
+                       --dimse-move-dest <AE=H:P> Register C-MOVE / HTTP PACS destination (host:port or tls://host:port[?sni=host])\n  \
                        --dimse-tls-cert <PATH>    PEM certificate chain for DIMSE TLS SCP\n  \
                        --dimse-tls-key <PATH>     PEM private key for DIMSE TLS SCP\n  \
                        --dimse-tls-client-ca <P>  Optional PEM client CA for DIMSE mTLS\n  \
+                       --dimse-tls-outbound-ca <P> PEM CA bundle for outbound tls:// DIMSE SCU\n  \
+                       --dimse-tls-outbound-cert <P> Optional PEM client cert for outbound mTLS\n  \
+                       --dimse-tls-outbound-key <P> Optional PEM client key for outbound mTLS\n  \
                        --api-token <TOKEN>        Legacy Admin Bearer token (or use --api-token-read/-annotate/-admin)\n  \
                        --oidc-issuer <URL>        OIDC issuer URL for JWKS JWT Bearer verification\n  \
                        --oidc-audience <AUD>      Expected JWT `aud` claim (optional)\n  \
@@ -308,6 +312,21 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let mut dimse_tls_client_ca = std::env::var("DIMSE_TLS_CLIENT_CA")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut dimse_tls_outbound_ca = std::env::var("DIMSE_TLS_OUTBOUND_CA")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut dimse_tls_outbound_cert = std::env::var("DIMSE_TLS_OUTBOUND_CERT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut dimse_tls_outbound_key = std::env::var("DIMSE_TLS_OUTBOUND_KEY")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -540,6 +559,30 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+            "--dimse-tls-outbound-ca" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        dimse_tls_outbound_ca = Some(PathBuf::from(trimmed));
+                    }
+                }
+            }
+            "--dimse-tls-outbound-cert" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        dimse_tls_outbound_cert = Some(PathBuf::from(trimmed));
+                    }
+                }
+            }
+            "--dimse-tls-outbound-key" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        dimse_tls_outbound_key = Some(PathBuf::from(trimmed));
+                    }
+                }
+            }
             "--onnx-vision-model" => {
                 if let Some(v) = args.next() {
                     if !v.trim().is_empty() {
@@ -697,6 +740,34 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    let dimse_outbound_tls = match (
+        dimse_tls_outbound_ca,
+        dimse_tls_outbound_cert,
+        dimse_tls_outbound_key,
+    ) {
+        (Some(ca_cert_path), client_cert_path, client_key_path) => {
+            let probe = DimseTlsClientConfig {
+                server_name: "localhost".to_string(),
+                ca_cert_path: ca_cert_path.clone(),
+                client_cert_path: client_cert_path.clone(),
+                client_key_path: client_key_path.clone(),
+            };
+            let _ = build_dimse_tls_connector(&probe)?;
+            Some(DimseOutboundTlsConfig {
+                ca_cert_path,
+                client_cert_path,
+                client_key_path,
+            })
+        }
+        (None, None, None) => None,
+        (None, Some(_), _) | (None, _, Some(_)) => {
+            return Err(
+                "--dimse-tls-outbound-cert/--dimse-tls-outbound-key require --dimse-tls-outbound-ca"
+                    .into(),
+            );
+        }
+    };
+
     let oidc = oidc_issuer.map(|issuer| OidcConfig {
         issuer,
         audience: oidc_audience,
@@ -718,6 +789,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         dimse_ae_title: validated_ae.clone(),
         dimse_port,
         dimse_tls_enabled: dimse_tls.is_some(),
+        dimse_outbound_tls: dimse_outbound_tls.clone(),
         dimse_move_destinations: dimse_move_dests.clone(),
         audit_log_path,
     };
@@ -783,6 +855,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             deid,
             move_destinations: dimse_move_dests.clone(),
             tls: dimse_tls.clone(),
+            outbound_tls: dimse_outbound_tls.clone(),
             ..DimseConfig::default()
         };
         let d_audit = Arc::clone(&audit);

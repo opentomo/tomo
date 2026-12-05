@@ -385,6 +385,11 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/dicomweb/studies/{study}/series/{series}/instances/{sop}/bulkdata/{tag}",
+        json!({ "get": op("PS3.18 WADO-RS instance bulkdata retrieve (supports pixel data tag 7FE00010)", "read", &["DICOMweb"], None) }),
+    );
+    add_path(
+        &mut paths,
         "/dicomweb/studies/{study}/series/{series}/metadata",
         json!({ "get": op("PS3.18 WADO-RS series metadata JSON (zero pixel blob I/O)", "read", &["DICOMweb"], None) }),
     );

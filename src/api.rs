@@ -95,6 +95,7 @@ pub struct ServerConfig {
     pub dimse_ae_title: Option<String>,
     pub dimse_port: Option<u16>,
     pub dimse_tls_enabled: bool,
+    pub dimse_outbound_tls: Option<crate::dimse::DimseOutboundTlsConfig>,
     pub dimse_move_destinations: BTreeMap<String, String>,
     pub audit_log_path: Option<PathBuf>,
 }
@@ -132,6 +133,7 @@ impl Default for ServerConfig {
             dimse_ae_title: None,
             dimse_port: None,
             dimse_tls_enabled: false,
+            dimse_outbound_tls: None,
             dimse_move_destinations: BTreeMap::new(),
             audit_log_path: None,
         }
@@ -509,6 +511,7 @@ pub struct ApiStatsResponse {
     pub dimse_ae_title: Option<String>,
     pub dimse_port: Option<u16>,
     pub dimse_tls_enabled: bool,
+    pub dimse_outbound_tls_enabled: bool,
     pub dimse_move_destinations: Vec<String>,
 }
 
@@ -678,6 +681,10 @@ pub fn build_router_with_metrics_jobs_and_audit(
             get(wado_instance_metadata),
         )
         .route(
+            "/dicomweb/studies/{study}/series/{series}/instances/{sop}/bulkdata/{tag}",
+            get(wado_instance_bulkdata),
+        )
+        .route(
             "/dicomweb/studies/{study}/series/{series}/metadata",
             get(wado_series_metadata),
         )
@@ -799,6 +806,7 @@ fn build_api_stats_response(
         dimse_ae_title: cfg.dimse_ae_title.clone(),
         dimse_port: cfg.dimse_port,
         dimse_tls_enabled: cfg.dimse_tls_enabled,
+        dimse_outbound_tls_enabled: cfg.dimse_outbound_tls.is_some(),
         dimse_move_destinations: cfg.dimse_move_destinations.keys().cloned().collect(),
     }
 }
@@ -1334,8 +1342,10 @@ async fn route_study_to_pacs(
             "unknown or unconfigured move destination AE: {dest_ae}"
         )));
     };
+    let parsed_dest = crate::dimse::parse_move_destination_uri(&dest_addr_str)
+        .map_err(|e| ApiError::BadRequest(format!("invalid move destination {dest_ae}: {e}")))?;
 
-    let mut resolved_addrs = tokio::net::lookup_host(dest_addr_str.as_str())
+    let mut resolved_addrs = tokio::net::lookup_host(parsed_dest.address.as_str())
         .await
         .map_err(|e| {
             state.metrics.record_study_route("failure");
@@ -1395,9 +1405,16 @@ async fn route_study_to_pacs(
         .as_deref()
         .unwrap_or("DICOMLANCE");
     let slices: Vec<&[u8]> = part10_files.iter().map(Vec::as_slice).collect();
-    let statuses = crate::dimse::send_c_store_part10_batch(dest_addr, local_ae, &dest_ae, &slices)
-        .await
-        .map_err(|e| {
+    let statuses = crate::dimse::send_c_store_part10_batch_to_resolved_target(
+        dest_addr,
+        &parsed_dest,
+        local_ae,
+        &dest_ae,
+        &slices,
+        state.config.dimse_outbound_tls.as_ref(),
+    )
+    .await
+    .map_err(|e| {
             state.metrics.record_study_route("failure");
             audit_study_routed(
                 &clean_study,
@@ -2676,16 +2693,49 @@ async fn qido_series_instances(
     handle_qido_instances(&state, Some(study), Some(series), pairs).await
 }
 
+fn extract_request_origin(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get(axum::http::header::HOST)?.to_str().ok()?.trim();
+    if host.is_empty() || host.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or("").trim().to_ascii_lowercase())
+        .filter(|s| s == "https" || s == "http")
+        .unwrap_or_else(|| "http".to_string());
+    Some(format!("{scheme}://{host}"))
+}
+
+fn apply_request_origin_to_bulkdata_uris(meta: &mut [serde_json::Value], headers: &HeaderMap) {
+    let Some(origin) = extract_request_origin(headers) else {
+        return;
+    };
+    for obj in meta {
+        if let Some(uri_val) = obj
+            .get_mut("7FE00010")
+            .and_then(|tag| tag.as_object_mut())
+            .and_then(|tag_obj| tag_obj.get_mut("BulkDataURI"))
+        {
+            if let Some(rel) = uri_val.as_str().filter(|s| s.starts_with('/')) {
+                *uri_val = serde_json::Value::String(format!("{origin}{rel}"));
+            }
+        }
+    }
+}
+
 async fn wado_study_metadata(
     State(state): State<AppState>,
     AxumPath(study): AxumPath<String>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let meta = state.store.get_study_wado_metadata(&study).await?;
+    let mut meta = state.store.get_study_wado_metadata(&study).await?;
     if meta.is_empty() {
         return Err(ApiError::NotFound(format!(
             "no metadata found for study {study}"
         )));
     }
+    apply_request_origin_to_bulkdata_uris(&mut meta, &headers);
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/dicom+json")
@@ -2696,13 +2746,15 @@ async fn wado_study_metadata(
 async fn wado_series_metadata(
     State(state): State<AppState>,
     AxumPath((study, series)): AxumPath<(String, String)>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let meta = state.store.get_series_wado_metadata(&study, &series).await?;
+    let mut meta = state.store.get_series_wado_metadata(&study, &series).await?;
     if meta.is_empty() {
         return Err(ApiError::NotFound(format!(
             "no metadata found for series {series}"
         )));
     }
+    apply_request_origin_to_bulkdata_uris(&mut meta, &headers);
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/dicom+json")
@@ -2713,8 +2765,9 @@ async fn wado_series_metadata(
 async fn wado_instance_metadata(
     State(state): State<AppState>,
     AxumPath((study, series, sop)): AxumPath<(String, String, String)>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let meta = state
+    let mut meta = state
         .store
         .get_instance_wado_metadata(&study, &series, &sop)
         .await?;
@@ -2723,10 +2776,85 @@ async fn wado_instance_metadata(
             "no metadata found for instance {sop}"
         )));
     }
+    apply_request_origin_to_bulkdata_uris(&mut meta, &headers);
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/dicom+json")
         .body(Body::from(serde_json::to_vec(&meta).unwrap_or_default()))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+async fn wado_instance_bulkdata(
+    State(state): State<AppState>,
+    AxumPath((study, series, sop, tag)): AxumPath<(String, String, String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let clean_tag = tag.trim().to_ascii_uppercase();
+    if clean_tag != "7FE00010" {
+        return Err(ApiError::NotFound(format!(
+            "bulkdata tag {clean_tag} is not available for instance {sop}"
+        )));
+    }
+
+    let (dataset, handles) = state
+        .store
+        .resolve_instance_handles(&study, Some(&series), Some(&sop))
+        .await?;
+    let Some(handle) = handles.first() else {
+        return Err(ApiError::NotFound(format!(
+            "no instance found for bulkdata {sop}"
+        )));
+    };
+    if handle.rows <= 0 {
+        return Err(ApiError::NotFound(format!(
+            "instance {sop} does not contain pixel bulkdata"
+        )));
+    }
+
+    let input = DicomLanceStore::read_resolved_instance(&dataset, handle).await?;
+    if input.frames.is_empty() {
+        return Err(ApiError::NotFound(format!(
+            "instance {sop} has empty pixel bulkdata"
+        )));
+    }
+
+    let total_bytes: usize = input.frames.iter().map(Vec::len).sum();
+    let mut pixel_bytes = Vec::with_capacity(total_bytes);
+    for frame in &input.frames {
+        pixel_bytes.extend_from_slice(frame);
+    }
+
+    let accept_raw = headers
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let wants_raw_octet = accept_raw.contains("application/octet-stream")
+        && !accept_raw.contains("multipart/related");
+
+    let (content_type, body_bytes) = if wants_raw_octet {
+        ("application/octet-stream".to_string(), pixel_bytes)
+    } else {
+        let body = encode_multipart_related(
+            WADO_BOUNDARY,
+            &[("application/octet-stream", pixel_bytes.as_slice())],
+        );
+        (
+            format!(
+                "multipart/related; type=\"application/octet-stream\"; boundary=\"{WADO_BOUNDARY}\""
+            ),
+            body,
+        )
+    };
+    state
+        .metrics
+        .record_wado_frames_bytes(body_bytes.len() as u64);
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, content_type)
+        .header(VARY, "Accept")
+        .body(Body::from(body_bytes))
         .map_err(|e| ApiError::BadRequest(e.to_string()))
 }
 

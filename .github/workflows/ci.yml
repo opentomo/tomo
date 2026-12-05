@@ -86,12 +86,14 @@ jobs:
           helm template dicom-lance deploy/helm/dicom-lance --set ingress.enabled=true --set networkPolicy.enabled=true --set serviceMonitor.enabled=true --set rbac.readTokens=r1 --set rbac.annotateTokens=a1 --set rbac.adminTokens=ad1 --set dimse.moveDestinations="PACS=10.0.0.5:104" --set oidc.enabled=true --set oidc.issuer=https://idp.example.org --set oidc.audience=tomo-api --set oidc.roleClaim=realm_access.roles >/dev/null
           helm template dicom-lance deploy/helm/dicom-lance --set dimse.tls.enabled=true --set dimse.tls.existingSecret=dimse-tls-secret --set dimse.tls.clientCaFile=ca.crt | grep -q 'DIMSE_TLS_CERT'
           helm template dicom-lance deploy/helm/dicom-lance --set dimse.tls.enabled=true --set dimse.tls.existingSecret=dimse-tls-secret --set dimse.tls.clientCaFile=ca.crt | grep -q 'DIMSE_TLS_KEY'
-          helm template dicom-lance deploy/helm/dicom-lance --set dimse.tls.enabled=true --set dimse.tls.existingSecret=dimse-tls-secret --set dimse.tls.clientCaFile=ca.crt | grep -q 'DIMSE_TLS_CLIENT_CA'
+          helm template dicom-lance deploy/helm/dicom-lance --set dimse.tls.enabled=true --set dimse.tls.existingSecret=dimse-tls-secret --set dimse.tls.clientCaFile=ca.crt --set dimse.tls.outboundCaFile=ca.crt | grep -q 'DIMSE_TLS_CLIENT_CA'
+          helm template dicom-lance deploy/helm/dicom-lance --set dimse.tls.enabled=true --set dimse.tls.existingSecret=dimse-tls-secret --set dimse.tls.outboundCaFile=ca.crt | grep -q 'DIMSE_TLS_OUTBOUND_CA'
 
-      - name: Validate Docker Compose (default and MinIO S3 profile)
+      - name: Validate Docker Compose (default, MinIO S3 profile, and OHIF v3 example)
         run: |
           docker compose config >/dev/null
           docker compose --profile s3 config >/dev/null
+          docker compose -f examples/ohif-v3/docker-compose.yml config >/dev/null
 
   s3-minio:
     runs-on: ubuntu-latest
@@ -258,10 +260,13 @@ jobs:
           docker exec dicom-lance-smoke /usr/local/bin/tomo query --data-dir /data --format json "SELECT modality, SUM(frame_count) AS frames FROM dicom_series GROUP BY modality ORDER BY modality" | jq -e 'length == 4 and (.[0].modality == "CT") and (.[0].frames == 64)'
           curl -sf -X POST -H 'Content-Type: application/json' -d '{"sql":"SELECT modality, SUM(frame_count) AS frames FROM dicom_series GROUP BY modality ORDER BY modality"}' http://127.0.0.1:18095/api/sql | jq -e '.row_count == 4 and .truncated == false and .rows[0][0] == "CT" and .rows[0][1] == 64'
           curl -sf "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/metadata" | jq -e 'length == 65'
+          curl -sf "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1/instances/1.2.826.0.1.3680043.10.5432.1001.1.1/metadata" | jq -e '.[0]["7FE00010"]["BulkDataURI"] | contains("/bulkdata/7FE00010")'
+          curl -sf -H 'Accept: application/octet-stream' "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1/instances/1.2.826.0.1.3680043.10.5432.1001.1.1/bulkdata/7FE00010" -o /tmp/bulkdata.raw
+          test -s /tmp/bulkdata.raw && rm -f /tmp/bulkdata.raw
           curl -sf -H 'Accept: image/png' "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/thumbnail" -o /tmp/thumb.png
           test "$(od -An -N4 -tx1 /tmp/thumb.png | tr -d ' \n')" = "89504e47"
           curl -sf "http://127.0.0.1:18095/api/audit?limit=20" | jq -e '.enabled == true and .chain_valid == true and .total_entries >= 2'
-          curl -sf http://127.0.0.1:18095/api/openapi.json | jq -e '.openapi == "3.1.0" and .info.version == "0.13.0" and (.paths["/api/studies/{study}/route"] != null) and (.paths["/api/maintenance/retention"] != null) and (.paths["/wado"] != null) and (.paths["/api/sql"] != null)'
+          curl -sf http://127.0.0.1:18095/api/openapi.json | jq -e '.openapi == "3.1.0" and .info.version == "0.13.0" and (.paths["/api/studies/{study}/route"] != null) and (.paths["/api/maintenance/retention"] != null) and (.paths["/wado"] != null) and (.paths["/api/sql"] != null) and (.paths["/dicomweb/studies/{study}/series/{series}/instances/{sop}/bulkdata/{tag}"] != null)'
           curl -sf -X POST -H 'Content-Type: application/json' -d '{"older_than_date":"2027-01-01","exclude_tags":["baseline"],"dry_run":true}' "http://127.0.0.1:18095/api/maintenance/retention" | jq -e '.dry_run == true and .matched_studies == 1 and .protected_by_tags == 1 and .deleted_studies == 0'
           curl -sf -H 'Accept: application/dicom' "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1/instances/1.2.826.0.1.3680043.10.5432.1001.1.1" -o /tmp/instance.dcm
           test "$(od -An -j128 -N4 -tx1 /tmp/instance.dcm | tr -d ' \n')" = "4449434d"

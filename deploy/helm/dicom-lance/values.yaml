@@ -49,6 +49,9 @@ dimse:
     certFile: "tls.crt"
     keyFile: "tls.key"
     clientCaFile: ""
+    outboundCaFile: ""
+    outboundCertFile: ""
+    outboundKeyFile: ""
 
 storage:
   datasetUri: ""

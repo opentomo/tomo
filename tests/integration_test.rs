@@ -180,7 +180,7 @@ async fn end_to_end_dicom_lance_v2_2_stow_search_and_wado_rs() {
     assert_eq!(mr_studies.len(), 1);
     assert_eq!(mr_studies[0]["patient_name"], "Chen^Marcus");
 
-    // 4. Verify WADO-RS metadata projects JSON headers (00020010 present, 7FE00010 stripped)
+    // 4. Verify WADO-RS metadata projects JSON headers (00020010 present, 7FE00010 exposes BulkDataURI without inline pixels)
     let meta_res = app
         .clone()
         .oneshot(
@@ -198,7 +198,12 @@ async fn end_to_end_dicom_lance_v2_2_stow_search_and_wado_rs() {
         serde_json::from_slice(&meta_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(meta_json.len(), CT_SLICES);
     assert_eq!(meta_json[0]["00020010"]["Value"][0], "1.2.840.10008.1.2.1");
-    assert!(meta_json[0].get("7FE00010").is_none());
+    assert_eq!(meta_json[0]["7FE00010"]["vr"], "OW");
+    assert!(meta_json[0]["7FE00010"].get("Value").is_none());
+    assert!(meta_json[0]["7FE00010"].get("InlineBinary").is_none());
+    assert!(meta_json[0]["7FE00010"]["BulkDataURI"]
+        .as_str()
+        .is_some_and(|u| u.ends_with("/bulkdata/7FE00010")));
 
     // 5. Verify WADO-RS frame retrieval via take_blobs & exact 16-bit HU values on slice 23 (z_idx=22)
     let nodule_sop = format!("{CT_SERIES_UID}.23");
@@ -7266,4 +7271,321 @@ async fn test_v014_api_sql_query_truncation_csv_rbac_and_guards() {
     let openapi_bytes = openapi_resp.into_body().collect().await.unwrap().to_bytes();
     let openapi_json: serde_json::Value = serde_json::from_slice(&openapi_bytes).unwrap();
     assert!(openapi_json["paths"]["/api/sql"]["post"].is_object());
+}
+
+#[tokio::test]
+async fn test_v014_bidirectional_dimse_tls_and_wado_bulkdata() {
+    use dicom_lance::audit::AuditSink;
+    use dicom_lance::dimse::{send_c_move, DimseOutboundTlsConfig};
+
+    fn run_openssl(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("openssl")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("invoke openssl CLI");
+        assert!(
+            out.status.success(),
+            "openssl {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let cert_dir = TempDir::new().unwrap();
+    let p = cert_dir.path();
+    std::fs::write(
+        p.join("ca.ext"),
+        "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("srv.ext"),
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.join("cli.ext"),
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n",
+    )
+    .unwrap();
+    run_openssl(
+        p,
+        &[
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "365", "-subj",
+            "/CN=TomoBidirectionalCA", "-keyout", "ca.key", "-out", "ca.crt",
+        ],
+    );
+    run_openssl(
+        p,
+        &[
+            "x509", "-in", "ca.crt", "-signkey", "ca.key", "-extfile", "ca.ext", "-days", "365",
+            "-out", "ca.crt",
+        ],
+    );
+    run_openssl(
+        p,
+        &[
+            "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-keyout", "srv.key",
+            "-out", "srv.csr",
+        ],
+    );
+    run_openssl(
+        p,
+        &[
+            "x509", "-req", "-in", "srv.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
+            "-CAcreateserial", "-days", "365", "-extfile", "srv.ext", "-out", "srv.crt",
+        ],
+    );
+    run_openssl(
+        p,
+        &[
+            "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=tomo-outbound", "-keyout",
+            "cli.key", "-out", "cli.csr",
+        ],
+    );
+    run_openssl(
+        p,
+        &[
+            "x509", "-req", "-in", "cli.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
+            "-CAcreateserial", "-days", "365", "-extfile", "cli.ext", "-out", "cli.crt",
+        ],
+    );
+
+    // Destination TLS + mTLS DIMSE SCP
+    let dst_dir = TempDir::new().unwrap();
+    let dst_store = Arc::new(DicomLanceStore::new(dst_dir.path()));
+    let dst_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dst_addr = dst_listener.local_addr().unwrap();
+    let (dst_shutdown_tx, dst_shutdown_rx) = tokio::sync::watch::channel(false);
+    let dst_scp = tokio::spawn(serve_dimse_scp_with_audit_and_shutdown(
+        dst_listener,
+        Arc::clone(&dst_store),
+        DimseConfig {
+            ae_title: "TLS_PEER".to_string(),
+            strict_ae_title: true,
+            tls: Some(DimseTlsConfig {
+                cert_path: p.join("srv.crt"),
+                key_path: p.join("srv.key"),
+                client_ca_path: Some(p.join("ca.crt")),
+            }),
+            ..DimseConfig::default()
+        },
+        Arc::new(AppMetrics::new()),
+        Arc::new(AuditSink::noop()),
+        dst_shutdown_rx,
+    ));
+
+    // Source Lakehouse store seeded with phantoms, configured with tls:// move destination
+    let src_dir = TempDir::new().unwrap();
+    let src_store = Arc::new(DicomLanceStore::new(src_dir.path()));
+    seed_phantoms_into_store(&src_store)
+        .await
+        .expect("seed phantoms");
+
+    let tls_dest_spec = format!("tls://127.0.0.1:{}?sni=localhost", dst_addr.port());
+    let mut move_destinations = std::collections::BTreeMap::new();
+    move_destinations.insert("TLS_PEER".to_string(), tls_dest_spec);
+
+    let src_scp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let src_scp_addr = src_scp_listener.local_addr().unwrap();
+    let (src_shutdown_tx, src_shutdown_rx) = tokio::sync::watch::channel(false);
+    let outbound_tls = DimseOutboundTlsConfig {
+        ca_cert_path: p.join("ca.crt"),
+        client_cert_path: Some(p.join("cli.crt")),
+        client_key_path: Some(p.join("cli.key")),
+    };
+    let src_scp = tokio::spawn(serve_dimse_scp_with_audit_and_shutdown(
+        src_scp_listener,
+        Arc::clone(&src_store),
+        DimseConfig {
+            ae_title: "TOMO_SRC".to_string(),
+            move_destinations: move_destinations.clone(),
+            outbound_tls: Some(outbound_tls.clone()),
+            ..DimseConfig::default()
+        },
+        Arc::new(AppMetrics::new()),
+        Arc::new(AuditSink::noop()),
+        src_shutdown_rx,
+    ));
+
+    // 1. Router configured WITHOUT outbound TLS fails explicitly on tls:// destination -> 502 Bad Gateway
+    let uncfg_router = build_router_with_config(
+        Arc::clone(&src_store),
+        None,
+        ServerConfig {
+            dimse_ae_title: Some("TOMO_SRC".to_string()),
+            dimse_move_destinations: move_destinations.clone(),
+            ..ServerConfig::default()
+        },
+    );
+    let err_route = uncfg_router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/studies/{MR_STUDY_UID}/route"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"destination_ae":"TLS_PEER"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(err_route.status(), StatusCode::BAD_GATEWAY);
+
+    // 2. Router WITH outbound TLS routes MR study via C-STORE over mTLS to TLS_PEER -> 200 OK
+    let app = build_router_with_config(
+        Arc::clone(&src_store),
+        None,
+        ServerConfig {
+            dimse_ae_title: Some("TOMO_SRC".to_string()),
+            dimse_outbound_tls: Some(outbound_tls),
+            dimse_move_destinations: move_destinations,
+            ..ServerConfig::default()
+        },
+    );
+    let ok_route = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/studies/{MR_STUDY_UID}/route"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"destination_ae":"TLS_PEER"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_route.status(), StatusCode::OK);
+    let route_json: serde_json::Value = serde_json::from_slice(
+        &ok_route.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(route_json["instances_sent"], MR_SLICES);
+    assert_eq!(route_json["instances_failed"], 0);
+
+    // 3. DIMSE C-MOVE also forwards CT SEG series over mTLS to TLS_PEER
+    let cmove_res = send_c_move(
+        src_scp_addr,
+        "CALLER_SCU",
+        "TOMO_SRC",
+        "TLS_PEER",
+        dicom_lance::dimse::STUDY_ROOT_QR_MOVE_UID,
+        &[
+            (tags::QUERY_RETRIEVE_LEVEL, "SERIES"),
+            (tags::SERIES_INSTANCE_UID, CT_SEG_SERIES_UID),
+        ],
+    )
+    .await
+    .expect("C-MOVE over tls:// should succeed");
+    assert_eq!(cmove_res.status, 0x0000);
+    assert_eq!(cmove_res.completed, 1);
+
+    // Confirm destination store received both MR study and CT SEG series over TLS
+    let dst_stats = dst_store.get_stats().await.unwrap();
+    assert_eq!(dst_stats.series_dataset.row_count, 2);
+
+    // 4. Verify WADO-RS metadata emits absolute BulkDataURI when Host + X-Forwarded-Proto are present
+    let host_meta_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/instances/{CT_SERIES_UID}.1/metadata"
+                ))
+                .header(header::HOST, "pacs.example.org")
+                .header("x-forwarded-proto", "https")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(host_meta_res.status(), StatusCode::OK);
+    let host_meta: Vec<serde_json::Value> = serde_json::from_slice(
+        &host_meta_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let expected_bulk_uri = format!(
+        "https://pacs.example.org/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/instances/{CT_SERIES_UID}.1/bulkdata/7FE00010"
+    );
+    assert_eq!(host_meta[0]["7FE00010"]["vr"], "OW");
+    assert_eq!(host_meta[0]["7FE00010"]["BulkDataURI"], expected_bulk_uri);
+
+    // Multi-frame DICOM SEG metadata emits BulkDataURI without Origin prefix when Host header is omitted
+    let seg_meta_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SEG_SERIES_UID}/metadata"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seg_meta_res.status(), StatusCode::OK);
+    let seg_meta: Vec<serde_json::Value> = serde_json::from_slice(
+        &seg_meta_res.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        seg_meta[0]["7FE00010"]["BulkDataURI"],
+        format!(
+            "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SEG_SERIES_UID}/instances/{CT_SEG_SERIES_UID}.1/bulkdata/7FE00010"
+        )
+    );
+
+    // 5. Fetch BulkDataURI bytes (raw octet-stream and multipart/related), plus 404 guards
+    let bulk_path = format!(
+        "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/instances/{CT_SERIES_UID}.1/bulkdata/7FE00010"
+    );
+    let raw_bulk = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&bulk_path)
+                .header(header::ACCEPT, "application/octet-stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(raw_bulk.status(), StatusCode::OK);
+    assert_eq!(
+        raw_bulk.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/octet-stream"
+    );
+    let raw_bytes = raw_bulk.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(raw_bytes.len(), CT_DIM * CT_DIM * 2);
+
+    let multipart_bulk = app
+        .clone()
+        .oneshot(Request::builder().uri(&bulk_path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(multipart_bulk.status(), StatusCode::OK);
+    let parts = split_multipart_related(
+        &multipart_bulk.into_body().collect().await.unwrap().to_bytes(),
+        "dicom-lance-boundary",
+    );
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0], raw_bytes.as_ref());
+
+    let missing_tag = app
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/instances/{CT_SERIES_UID}.1/bulkdata/00100010"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_tag.status(), StatusCode::NOT_FOUND);
+
+    let _ = src_shutdown_tx.send(true);
+    let _ = dst_shutdown_tx.send(true);
+    let _ = src_scp.await;
+    let _ = dst_scp.await;
 }

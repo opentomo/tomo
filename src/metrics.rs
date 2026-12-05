@@ -90,6 +90,8 @@ pub fn classify_http_route(path: &str) -> &'static str {
                 "/dicomweb/.../frames/{frames}/rendered"
             } else if p.contains("/frames/") {
                 "/dicomweb/.../frames/{frames}"
+            } else if p.contains("/bulkdata/") && p.contains("/instances/") {
+                "/dicomweb/.../instances/{sop}/bulkdata/{tag}"
             } else if p.ends_with("/rendered") && p.contains("/instances/") {
                 "/dicomweb/.../instances/{sop}/rendered"
             } else if p.ends_with("/rendered") {

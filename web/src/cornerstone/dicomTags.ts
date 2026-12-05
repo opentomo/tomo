@@ -77,6 +77,7 @@ export const DICOM_TAG_KEYWORDS: Record<string, string> = {
   '0040A493': 'VerificationFlag',
   '00620001': 'SegmentationType',
   '00620002': 'SegmentSequence',
+  '7FE00010': 'PixelData',
 };
 
 /** Formats an 8-character DICOM JSON tag key into `(GGGG,EEEE)`. */
