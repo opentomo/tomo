@@ -513,6 +513,42 @@ export function buildWadoImageId(
   return `wadors:${base}/dicomweb/studies/${studyUid}/series/${seriesUid}/instances/${sopUid}/frames/${frameNumber}`;
 }
 
+export function buildWadoRsSeriesMetadataUrl(
+  origin: string,
+  studyUid: string,
+  seriesUid: string,
+): string {
+  const base = origin.replace(/\/+$/, '');
+  return `${base}/dicomweb/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}/metadata`;
+}
+
+export function buildWadoUriInstanceUrl(
+  origin: string,
+  studyUid: string,
+  seriesUid: string,
+  sopUid: string,
+  options?: { contentType?: string; frameNumber?: number },
+): string {
+  const base = origin.replace(/\/+$/, '');
+  const params = new URLSearchParams({
+    requestType: 'WADO',
+    studyUID: studyUid,
+    seriesUID: seriesUid,
+    objectUID: sopUid,
+  });
+  if (options?.contentType) {
+    params.set('contentType', options.contentType);
+  }
+  if (
+    typeof options?.frameNumber === 'number' &&
+    Number.isFinite(options.frameNumber) &&
+    options.frameNumber >= 1
+  ) {
+    params.set('frameNumber', String(Math.floor(options.frameNumber)));
+  }
+  return `${base}/wado?${params.toString()}`;
+}
+
 export async function fetchStats(): Promise<StoreStats> {
   const res = await apiFetch('/api/stats');
   if (!res.ok) {

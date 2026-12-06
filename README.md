@@ -3,7 +3,7 @@
 [![CI](https://github.com/opentomo/tomo/actions/workflows/ci.yml/badge.svg)](https://github.com/opentomo/tomo/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-**Tomo — Open Medical Imaging Lakehouse** powered by **Rust**, **Lance v2.2 (`Blob V2`)** multimodal storage + Hybrid BM25 & 768-d Vector Search, **DICOMweb (`STOW-RS`, `QIDO-RS`, `WADO-RS`)** & **DIMSE**, and a **React 19 + TypeScript + Cornerstone3D v4** 2D Stack, 2-Up Compare, & 3D MPR workstation *(runs as `tomo` or `dicom-lance` CLI binaries for full backwards compatibility)*.
+**Tomo — Open Medical Imaging Lakehouse** powered by **Rust**, **Lance v2.2 (`Blob V2`)** multimodal storage + Hybrid BM25 & 768-d Vector Search, **DICOMweb (`STOW-RS`, `QIDO-RS`, `WADO-RS`, `WADO-URI`)** & **DIMSE/TLS**, and a **React 19 + TypeScript + Cornerstone3D v4** 2D Stack, 2-Up Compare, & 3D MPR (Composite / MIP / MinIP / Average + slab thickness) workstation with quantitative SR badges, 1-click WADO URL copy, and SQL Explorer *(runs as `tomo` or `dicom-lance` CLI binaries for full backwards compatibility)*.
 
 ![Tomo (dicom-lance) Chest CT DICOM SEG Overlay and DICOM Header Inspector](docs/preview.png)
 

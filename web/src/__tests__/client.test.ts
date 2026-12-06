@@ -5,6 +5,8 @@ import {
   buildCohortExportUrl,
   buildSearchUrl,
   buildWadoImageId,
+  buildWadoRsSeriesMetadataUrl,
+  buildWadoUriInstanceUrl,
   bulkUpdateSeriesTags,
   cancelJob,
   compactDatasets,
@@ -64,7 +66,20 @@ import {
   resliceSegVolumesToCanvasRgba,
 } from '../cornerstone/segOverlay';
 import { resolveEnhancedFrameMetadata } from '../cornerstone/seriesMapping';
-import { findNearestSliceIndexForZ, parseSrReportSections } from '../cornerstone/srReport';
+import {
+  clampSlabThicknessMm,
+  getMprProjectionLabel,
+  isSlabProjectionMode,
+  MAX_MPR_SLAB_THICKNESS_MM,
+  MIN_MPR_SLAB_THICKNESS_MM,
+  MPR_PROJECTION_MODES,
+} from '../cornerstone/mprProjection';
+import {
+  collectStudySrSummary,
+  extractMeasurementBadges,
+  findNearestSliceIndexForZ,
+  parseSrReportSections,
+} from '../cornerstone/srReport';
 import {
   isEditableEventTarget,
   resolveWorkstationShortcut,
@@ -589,6 +604,7 @@ describe('DICOM Lance API helpers', () => {
       label: 'Impression',
       value: 'Spiculated RUL nodule at z = -25.0 mm',
       sliceZMm: -25.0,
+      badges: [],
     });
     expect(parsed[1].label).toBe('Lung-RADS');
     expect(parsed[1].sliceZMm).toBeNull();
@@ -1231,6 +1247,44 @@ describe('DICOM Lance API helpers', () => {
     expect(formatSqlCellValue(42)).toBe('42');
     const csv = buildSqlCsvContent(res.columns, [['CT, Chest', null]]);
     expect(csv).toBe('modality,frames\n"CT, Chest",\n');
+  });
+
+  it('supports MPR projection helpers, SR quantitative badges, and WADO URL builders', () => {
+    expect(MPR_PROJECTION_MODES).toEqual(['composite', 'mip', 'minip', 'average']);
+    expect(isSlabProjectionMode('composite')).toBe(false);
+    expect(isSlabProjectionMode('minip')).toBe(true);
+    expect(getMprProjectionLabel('minip')).toContain('MinIP');
+    expect(clampSlabThicknessMm(0)).toBe(MIN_MPR_SLAB_THICKNESS_MM);
+    expect(clampSlabThicknessMm(999)).toBe(MAX_MPR_SLAB_THICKNESS_MM);
+    expect(clampSlabThicknessMm(12.6)).toBe(13);
+
+    expect(
+      extractMeasurementBadges(
+        'Finding: 16.2 mm RUL nodule at z = -25.0 mm, -620 HU attenuation, Lung-RADS 4B',
+      ),
+    ).toEqual(['Lung-RADS 4B', '16.2 mm', '-620 HU']);
+
+    const srSummary = collectStudySrSummary([
+      {
+        series_instance_uid: '1.2.3.4',
+        series_description: 'Lung-RADS SR',
+        sr_text: 'Finding: 16.2 mm nodule (z = -25.0 mm); Assessment: Lung-RADS 4B',
+      },
+    ]);
+    expect(srSummary.totalReports).toBe(1);
+    expect(srSummary.totalFindings).toBe(2);
+    expect(srSummary.totalBadges).toBe(2);
+
+    expect(buildWadoRsSeriesMetadataUrl('https://tomo.example.org/', '1.2', '1.2.3')).toBe(
+      'https://tomo.example.org/dicomweb/studies/1.2/series/1.2.3/metadata',
+    );
+    expect(
+      buildWadoUriInstanceUrl('http://127.0.0.1:8090/', '1.2', '1.2.3', '1.2.3.4', {
+        frameNumber: 3,
+      }),
+    ).toBe(
+      'http://127.0.0.1:8090/wado?requestType=WADO&studyUID=1.2&seriesUID=1.2.3&objectUID=1.2.3.4&frameNumber=3',
+    );
   });
 
   afterEach(() => {

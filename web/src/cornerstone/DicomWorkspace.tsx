@@ -21,6 +21,8 @@ import {
   ZoomTool,
 } from '@cornerstonejs/tools';
 import {
+  buildWadoRsSeriesMetadataUrl,
+  buildWadoUriInstanceUrl,
   computeVoiRange,
   createMeasurementSrDicom,
   createMeasurementSrDirect,
@@ -47,6 +49,16 @@ import {
   type SerializedMeasurement,
 } from './measurements';
 import {
+  clampSlabThicknessMm,
+  DEFAULT_MPR_SLAB_THICKNESS_MM,
+  getMprProjectionLabel,
+  isSlabProjectionMode,
+  MAX_MPR_SLAB_THICKNESS_MM,
+  MIN_MPR_SLAB_THICKNESS_MM,
+  MPR_PROJECTION_MODES,
+  type MprProjectionMode,
+} from './mprProjection';
+import {
   buildSegVolumeLayers,
   compositeSegMasksRgba,
   extractMultipartFirstPart,
@@ -54,8 +66,21 @@ import {
   resliceSegVolumesToCanvasRgba,
   type SegSegmentVolume,
 } from './segOverlay';
-import { findNearestSliceIndexForZ, parseSrReportSections } from './srReport';
+import { collectStudySrSummary, findNearestSliceIndexForZ } from './srReport';
 import { isEditableEventTarget, resolveWorkstationShortcut } from './workstationShortcuts';
+
+function resolveCornerstoneBlendMode(mode: MprProjectionMode): Enums.BlendModes {
+  switch (mode) {
+    case 'composite':
+      return Enums.BlendModes.COMPOSITE;
+    case 'mip':
+      return Enums.BlendModes.MAXIMUM_INTENSITY_BLEND;
+    case 'minip':
+      return Enums.BlendModes.MINIMUM_INTENSITY_BLEND;
+    case 'average':
+      return Enums.BlendModes.AVERAGE_INTENSITY_BLEND;
+  }
+}
 
 interface DicomWorkspaceProps {
   series: SeriesSummary | null;
@@ -145,7 +170,12 @@ export function DicomWorkspace({
   const [viewMode, setViewMode] = useState<ViewMode>('stack');
   const [toolMode, setToolMode] = useState<ToolMode>('WindowLevel');
   const [presetId, setPresetId] = useState<string>('auto');
-  const [mipEnabled, setMipEnabled] = useState<boolean>(false);
+  const [mprProjectionMode, setMprProjectionMode] = useState<MprProjectionMode>('composite');
+  const [mprSlabThicknessMm, setMprSlabThicknessMm] = useState<number>(
+    DEFAULT_MPR_SLAB_THICKNESS_MM,
+  );
+  const [wadoCopyStatus, setWadoCopyStatus] = useState<string>('');
+  const wadoCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [compareSeriesUid, setCompareSeriesUid] = useState<string>('');
   const [syncScroll, setSyncScroll] = useState<boolean>(true);
   const [syncWl, setSyncWl] = useState<boolean>(false);
@@ -635,10 +665,8 @@ export function DicomWorkspace({
             [
               {
                 volumeId,
-                blendMode: mipEnabled
-                  ? Enums.BlendModes.MAXIMUM_INTENSITY_BLEND
-                  : Enums.BlendModes.COMPOSITE,
-                slabThickness: mipEnabled ? 15 : 0.1,
+                blendMode: resolveCornerstoneBlendMode(mprProjectionMode),
+                slabThickness: isSlabProjectionMode(mprProjectionMode) ? mprSlabThicknessMm : 0.1,
               },
             ],
             vpIds,
@@ -698,22 +726,27 @@ export function DicomWorkspace({
     const engine = engineRef.current;
     const vpIds = viewportIdsRef.current;
     const volumeId = `cornerstoneStreamingImageVolume:${series.series_instance_uid}`;
+    const blendMode = resolveCornerstoneBlendMode(mprProjectionMode);
+    const slabActive = isSlabProjectionMode(mprProjectionMode);
     for (const id of vpIds) {
       const vp = engine.getViewport(id) as Types.IVolumeViewport | undefined;
-      vp?.setBlendMode?.(
-        mipEnabled
-          ? Enums.BlendModes.MAXIMUM_INTENSITY_BLEND
-          : Enums.BlendModes.COMPOSITE,
-        [volumeId],
-      );
-      if (mipEnabled) {
-        vp?.setSlabThickness?.(15, [volumeId]);
+      vp?.setBlendMode?.(blendMode, [volumeId]);
+      if (slabActive) {
+        vp?.setSlabThickness?.(mprSlabThicknessMm, [volumeId]);
       } else {
         vp?.resetSlabThickness?.();
       }
       vp?.render();
     }
-  }, [mipEnabled, viewMode, series?.series_instance_uid]);
+  }, [mprProjectionMode, mprSlabThicknessMm, viewMode, series?.series_instance_uid]);
+
+  useEffect(() => {
+    return () => {
+      if (wadoCopyTimerRef.current !== null) {
+        clearTimeout(wadoCopyTimerRef.current);
+      }
+    };
+  }, []);
 
   const activeFrame = frames[sliceIndex];
   const matchedSegLayers = useMemo(
@@ -1482,6 +1515,50 @@ export function DicomWorkspace({
     [siblingSeries],
   );
 
+  const studySrSummary = useMemo(
+    () => collectStudySrSummary(srSiblingSeries),
+    [srSiblingSeries],
+  );
+
+  const handleCopyWadoUrl = async (kind: 'rs' | 'uri') => {
+    if (!series) return;
+    if (wadoCopyTimerRef.current !== null) {
+      clearTimeout(wadoCopyTimerRef.current);
+      wadoCopyTimerRef.current = null;
+    }
+    const origin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'http://127.0.0.1:8090';
+    let targetUrl: string;
+    if (kind === 'rs') {
+      targetUrl = buildWadoRsSeriesMetadataUrl(
+        origin,
+        series.study_instance_uid,
+        series.series_instance_uid,
+      );
+    } else {
+      if (!activeFrame?.sop_instance_uid) return;
+      targetUrl = buildWadoUriInstanceUrl(
+        origin,
+        series.study_instance_uid,
+        series.series_instance_uid,
+        activeFrame.sop_instance_uid,
+        { frameNumber: activeFrame.frame_number },
+      );
+    }
+    try {
+      await navigator.clipboard.writeText(targetUrl);
+      setWadoCopyStatus(kind === 'rs' ? 'Copied WADO-RS URL' : 'Copied WADO-URI URL');
+    } catch {
+      setWadoCopyStatus('Copy failed');
+    }
+    wadoCopyTimerRef.current = setTimeout(() => {
+      setWadoCopyStatus('');
+      wadoCopyTimerRef.current = null;
+    }, 2000);
+  };
+
   const activePresets = useMemo(
     () => getPresetsForModality(series?.modality),
     [series?.modality],
@@ -1825,16 +1902,6 @@ export function DicomWorkspace({
           >
             Compare
           </button>
-          {viewMode === 'mpr' && (
-            <button
-              type="button"
-              className="btn"
-              aria-pressed={mipEnabled}
-              onClick={() => setMipEnabled((prev) => !prev)}
-            >
-              MIP Slab
-            </button>
-          )}
         </div>
         <span className="toolbar-separator" role="separator" aria-orientation="vertical" />
 
@@ -1955,8 +2022,75 @@ export function DicomWorkspace({
           >
             Header
           </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={() => void handleCopyWadoUrl('rs')}
+          >
+            Copy WADO-RS
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={!activeFrame?.sop_instance_uid}
+            onClick={() => void handleCopyWadoUrl('uri')}
+          >
+            Copy WADO-URI
+          </button>
         </div>
       </div>
+
+      <div
+        role="status"
+        aria-live="polite"
+        className={wadoCopyStatus ? 'wado-copy-status visible' : 'wado-copy-status sr-only'}
+      >
+        {wadoCopyStatus}
+      </div>
+
+      {viewMode === 'mpr' && (
+        <div
+          className="compare-bar mpr-projection-bar"
+          role="region"
+          aria-label="3D MPR Projection Controls"
+        >
+          <div className="compare-picker-group">
+            <label htmlFor="mpr-projection-select">MPR Projection</label>
+            <select
+              id="mpr-projection-select"
+              name="mpr_projection_mode"
+              className="compare-select"
+              aria-label="3D MPR projection mode"
+              value={mprProjectionMode}
+              onChange={(e) => setMprProjectionMode(e.target.value as MprProjectionMode)}
+            >
+              {MPR_PROJECTION_MODES.map((mode) => (
+                <option key={mode} value={mode}>
+                  {getMprProjectionLabel(mode)}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div className="mpr-slab-control">
+            <label htmlFor="mpr-slab-slider">Slab Thickness</label>
+            <input
+              id="mpr-slab-slider"
+              name="mpr_slab_thickness_mm"
+              type="range"
+              min={MIN_MPR_SLAB_THICKNESS_MM}
+              max={MAX_MPR_SLAB_THICKNESS_MM}
+              step={1}
+              disabled={!isSlabProjectionMode(mprProjectionMode)}
+              aria-label="MPR slab thickness (mm)"
+              value={mprSlabThicknessMm}
+              onChange={(e) => setMprSlabThicknessMm(clampSlabThicknessMm(Number(e.target.value)))}
+            />
+            <span className="mpr-slab-readout">
+              {isSlabProjectionMode(mprProjectionMode) ? `${mprSlabThicknessMm} mm` : 'Thin'}
+            </span>
+          </div>
+        </div>
+      )}
 
       {loadError && (
         <div role="alert" className="status-banner">
@@ -2370,55 +2504,66 @@ export function DicomWorkspace({
             <p className="similar-panel-sub">
               Paired DICOM Structured Reports (`TID 1500` / clinical narrative) alongside {series.modality}.
             </p>
+            <p className="sr-summary-badges">
+              {studySrSummary.totalFindings} finding{studySrSummary.totalFindings === 1 ? '' : 's'} ·{' '}
+              {studySrSummary.totalBadges} quantitative badge
+              {studySrSummary.totalBadges === 1 ? '' : 's'}
+            </p>
             {reportCopyStatus && (
               <div role="status" aria-live="polite" className="similar-status">
                 {reportCopyStatus}
               </div>
             )}
             <div className="similar-list">
-              {srSiblingSeries.map((sr) => {
-                const entries = parseSrReportSections(sr.sr_text);
-                return (
-                  <section key={sr.series_instance_uid} className="sr-report-block">
-                    <div className="similar-hit-top">
-                      <span className="similar-hit-label">{sr.series_description}</span>
-                      <button
-                        type="button"
-                        className="btn sr-jump-btn"
-                        disabled={!sr.sr_text.trim()}
-                        onClick={() => void handleCopySrReport(sr.sr_text)}
-                      >
-                        Copy Report
-                      </button>
-                    </div>
-                    {entries.length === 0 ? (
-                      <p className="similar-status">No structured text content extracted.</p>
-                    ) : (
-                      <dl className="sr-findings-list">
-                        {entries.map((entry, idx) => (
-                          <div key={`${sr.series_instance_uid}-${idx}`} className="sr-finding-row">
-                            <dt>{entry.label}</dt>
-                            <dd>
-                              {entry.value}
-                              {entry.sliceZMm !== null && frames.length > 0 && (
-                                <div>
-                                  <button
-                                    type="button"
-                                    className="btn sr-jump-btn"
-                                    onClick={() => void handleJumpToReportZ(entry.sliceZMm!)}
-                                  >
-                                    Jump to z = {entry.sliceZMm.toFixed(1)} mm
-                                  </button>
-                                </div>
-                              )}
-                            </dd>
-                          </div>
-                        ))}
-                      </dl>
-                    )}
-                  </section>
-                );
-              })}
+              {studySrSummary.reports.map((report) => (
+                <section key={report.seriesUid} className="sr-report-block">
+                  <div className="similar-hit-top">
+                    <span className="similar-hit-label">{report.seriesDescription}</span>
+                    <button
+                      type="button"
+                      className="btn sr-jump-btn"
+                      disabled={!report.srText.trim()}
+                      onClick={() => void handleCopySrReport(report.srText)}
+                    >
+                      Copy Report
+                    </button>
+                  </div>
+                  {report.entries.length === 0 ? (
+                    <p className="similar-status">No structured text content extracted.</p>
+                  ) : (
+                    <dl className="sr-findings-list">
+                      {report.entries.map((entry, idx) => (
+                        <div key={`${report.seriesUid}-${idx}`} className="sr-finding-row">
+                          <dt>{entry.label}</dt>
+                          <dd>
+                            {entry.value}
+                            {entry.badges.length > 0 && (
+                              <div className="sr-badge-row" aria-label="Quantitative measurements">
+                                {entry.badges.map((badge) => (
+                                  <span key={badge} className="sr-badge">
+                                    {badge}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            {entry.sliceZMm !== null && frames.length > 0 && (
+                              <div>
+                                <button
+                                  type="button"
+                                  className="btn sr-jump-btn"
+                                  onClick={() => void handleJumpToReportZ(entry.sliceZMm!)}
+                                >
+                                  Jump to z = {entry.sliceZMm.toFixed(1)} mm
+                                </button>
+                              </div>
+                            )}
+                          </dd>
+                        </div>
+                      ))}
+                    </dl>
+                  )}
+                </section>
+              ))}
             </div>
           </aside>
         )}

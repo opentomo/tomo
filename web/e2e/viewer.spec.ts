@@ -1423,4 +1423,65 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
       errors.filter((msg) => !msg.includes('status of 400 (Bad Request)')),
     ).toEqual([]);
   });
+
+  test('Clinical Reports badges and 1-click Copy WADO-RS / WADO-URI buttons work with WCAG 2.2 AA', async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      const copied: string[] = [];
+      (window as unknown as { __copiedUrls: string[] }).__copiedUrls = copied;
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          writeText: async (txt: string) => {
+            copied.push(txt);
+          },
+        },
+      });
+    });
+
+    const errors = collectErrors(page);
+    await page.goto('/');
+
+    const reportsBtn = page.getByRole('button', { name: /Reports \(1\)/i });
+    await expect(reportsBtn).toBeEnabled({ timeout: 15_000 });
+    await reportsBtn.click();
+
+    const reportsPanel = page.getByRole('complementary', { name: 'Clinical Reports' });
+    await expect(reportsPanel).toBeVisible();
+    await expect(reportsPanel.getByText(/1 finding · 1 quantitative badge/i)).toBeVisible();
+    await expect(reportsPanel.locator('.sr-badge', { hasText: 'Lung-RADS 4B' })).toBeVisible();
+
+    const copyWadoRsBtn = page.getByRole('button', { name: 'Copy WADO-RS', exact: true });
+    const copyWadoUriBtn = page.getByRole('button', { name: 'Copy WADO-URI', exact: true });
+    await expect(copyWadoRsBtn).toBeEnabled();
+    await expect(copyWadoUriBtn).toBeEnabled({ timeout: 15_000 });
+
+    await copyWadoRsBtn.click();
+    await expect(page.getByText('Copied WADO-RS URL')).toBeVisible();
+
+    await copyWadoUriBtn.click();
+    await expect(page.getByText('Copied WADO-URI URL')).toBeVisible();
+
+    const copiedUrls = await page.evaluate(
+      () => (window as unknown as { __copiedUrls: string[] }).__copiedUrls,
+    );
+    expect(copiedUrls).toHaveLength(2);
+    expect(copiedUrls[0]).toContain(`/dicomweb/studies/${STUDY_UID}/series/${CT_SERIES_UID}/metadata`);
+    expect(copiedUrls[1]).toContain('/wado?requestType=WADO');
+    expect(copiedUrls[1]).toContain(`objectUID=${SOP_UID}`);
+
+    const uxA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(uxA11y.violations).toEqual([]);
+
+    const storageCounts = await page.evaluate(() => ({
+      local: window.localStorage.length,
+      session: window.sessionStorage.length,
+    }));
+    expect(storageCounts).toEqual({ local: 0, session: 0 });
+    expect(errors).toEqual([]);
+  });
 });

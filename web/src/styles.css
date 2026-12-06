@@ -1249,6 +1249,60 @@ select.text-input {
   font-size: 0.76rem;
 }
 
+.sr-summary-badges {
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #bae6fd;
+}
+
+.sr-badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin-top: 0.3rem;
+}
+
+.sr-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.12rem 0.45rem;
+  border-radius: 999px;
+  background-color: #0c4a6e;
+  border: 1px solid #38bdf8;
+  color: #f0f9ff;
+  font-size: 0.72rem;
+  font-weight: 600;
+}
+
+.mpr-projection-bar {
+  border-bottom: 1px solid #334155;
+}
+
+.mpr-slab-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.8rem;
+  color: #e2e8f0;
+}
+
+.mpr-slab-readout {
+  min-inline-size: 3.4rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.78rem;
+  color: #bae6fd;
+}
+
+.wado-copy-status.visible {
+  padding: 0.28rem 0.85rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #bbf7d0;
+  background-color: #0f172a;
+  border-bottom: 1px solid #334155;
+}
+
 .facet-disclosure {
   border: 1px solid var(--border-color);
   border-radius: 0.45rem;

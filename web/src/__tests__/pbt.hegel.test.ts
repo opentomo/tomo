@@ -5,11 +5,18 @@ import * as gs from '@hegeldev/hegel/generators';
 import {
   buildSearchUrl,
   buildWadoImageId,
+  buildWadoRsSeriesMetadataUrl,
+  buildWadoUriInstanceUrl,
   computeVoiRange,
   type FrameDescriptor,
 } from '../api/client';
+import { clampSlabThicknessMm, MAX_MPR_SLAB_THICKNESS_MM, MIN_MPR_SLAB_THICKNESS_MM } from '../cornerstone/mprProjection';
 import { mapSeriesFramesToMetadata } from '../cornerstone/seriesMapping';
-import { findNearestSliceIndexForZ, parseSrReportSections } from '../cornerstone/srReport';
+import {
+  extractMeasurementBadges,
+  findNearestSliceIndexForZ,
+  parseSrReportSections,
+} from '../cornerstone/srReport';
 import { resolveWorkstationShortcut } from '../cornerstone/workstationShortcuts';
 import {
   compositeSegMasksRgba,
@@ -340,6 +347,41 @@ describe('Hegel PBT — frontend helpers & Cornerstone frame mapping', () => {
         expect(csv).toContain('"quote""val"');
       }
       expect(formatSqlCellValue(note)).toBe(note === null ? 'NULL' : note);
+    });
+  });
+
+  test('clampSlabThicknessMm, extractMeasurementBadges, and WADO URL builders preserve invariants', () => {
+    hegel.test((tc) => {
+      const rawMm = tc.draw(gs.floats({ minValue: -100, maxValue: 500, allowNan: false, allowInfinity: false }));
+      const clamped = clampSlabThicknessMm(rawMm);
+      expect(Number.isInteger(clamped)).toBe(true);
+      expect(clamped).toBeGreaterThanOrEqual(MIN_MPR_SLAB_THICKNESS_MM);
+      expect(clamped).toBeLessThanOrEqual(MAX_MPR_SLAB_THICKNESS_MM);
+
+      const study = tc.draw(uidGen);
+      const series = tc.draw(uidGen);
+      const sop = tc.draw(uidGen);
+      const frame = tc.draw(gs.integers({ minValue: 1, maxValue: 200 }));
+      const wadoRs = buildWadoRsSeriesMetadataUrl('https://pacs.example.org///', study, series);
+      expect(wadoRs).toBe(`https://pacs.example.org/dicomweb/studies/${study}/series/${series}/metadata`);
+      const wadoUri = buildWadoUriInstanceUrl('https://pacs.example.org///', study, series, sop, {
+        frameNumber: frame,
+      });
+      const parsed = new URL(wadoUri);
+      expect(parsed.pathname).toBe('/wado');
+      expect(parsed.searchParams.get('requestType')).toBe('WADO');
+      expect(parsed.searchParams.get('studyUID')).toBe(study);
+      expect(parsed.searchParams.get('seriesUID')).toBe(series);
+      expect(parsed.searchParams.get('objectUID')).toBe(sop);
+      expect(parsed.searchParams.get('frameNumber')).toBe(String(frame));
+
+      const mmVal = tc.draw(gs.integers({ minValue: 1, maxValue: 99 }));
+      const huVal = tc.draw(gs.integers({ minValue: -1000, maxValue: 2000 }));
+      const badges = extractMeasurementBadges(
+        `Nodule ${mmVal}.5 mm (${huVal} HU) at z = -12.0 mm`,
+      );
+      expect(badges).toContain(`${mmVal}.5 mm`);
+      expect(badges).toContain(`${huVal} HU`);
     });
   });
 });
