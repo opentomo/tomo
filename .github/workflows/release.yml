@@ -261,5 +261,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release view "$VERSION_TAG" || gh release create "$VERSION_TAG" --title "Tomo $VERSION_TAG" --generate-notes
-          gh release upload "$VERSION_TAG" release-assets/* --clobber
+          gh release view "$VERSION_TAG" -R "${{ github.repository }}" || gh release create "$VERSION_TAG" -R "${{ github.repository }}" --title "Tomo $VERSION_TAG" --generate-notes
+          gh release upload "$VERSION_TAG" release-assets/* -R "${{ github.repository }}" --clobber
