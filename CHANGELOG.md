@@ -4,6 +4,24 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-12-05
+
+### Added
+- **Live Lakehouse SQL API & Interactive SQL Explorer (`src/sql.rs`, `src/api.rs`, `src/auth.rs`, `src/metrics.rs`, `src/openapi.rs`, `web/src/`)**:
+  - Added read-only `POST /api/sql` (`Role::Read`) powered by embedded **Apache DataFusion** + `LanceTableProvider`, enforcing `validate_readonly_sql`, row caps (`DEFAULT_SQL_MAX_ROWS=500`, `MAX_SQL_MAX_ROWS=5000`), query timeouts (`DEFAULT_SQL_TIMEOUT_MS=15000`, `MAX_SQL_TIMEOUT_MS=60000`, returning `408 Request Timeout`), `json`/`csv` format negotiation, `"sql_query"` audit events, Prometheus route labels, and OpenAPI 3.1 registration.
+  - Added workstation **SQL Explorer** modal (`Q` shortcut, `<dialog closedby="any">` + Safari fallback) with 1-click presets (`Cohort Summary`, `3D Geometry QC`, `Embedding Provenance`, `Frame Transfer Syntaxes`), CSV/JSON downloads, responsive sticky-header results table, and Zero Browser Storage.
+- **Multi-Arch Releases & Prebuilt `tomo` CLI Binaries (`Dockerfile`, `.github/workflows/release.yml`, `docs/DEPLOYMENT.md`)**:
+  - Upgraded `.github/workflows/release.yml` to build native per-architecture GHCR images on `ubuntu-latest` (`linux/amd64`) and `ubuntu-24.04-arm` (`linux/arm64`) merged into a single multi-arch OCI manifest list (`docker buildx imagetools create`).
+  - Added native `tomo` CLI release archives for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-apple-darwin` plus verified `tomo-<tag>-SHA256SUMS.txt` published to GitHub Releases.
+- **Bidirectional DIMSE TLS, WADO-RS `BulkDataURI` & OHIF v3 Interop (`src/dimse.rs`, `src/store.rs`, `src/api.rs`, `src/cli.rs`, `deploy/helm/`, `examples/ohif-v3/`)**:
+  - Added `MoveDestinationTarget`, `parse_move_destination_uri`, `DimseOutboundTlsConfig`, `--dimse-tls-outbound-ca` / `--dimse-tls-outbound-cert` / `--dimse-tls-outbound-key`, and `tls://host:port[?sni=hostname]` routing support in `DIMSE_MOVE_DESTINATIONS` for both `POST /api/studies/{study}/route` and DIMSE `C-MOVE`.
+  - Added PS3.18 `"7FE00010"` `BulkDataURI` emission on pixel-bearing WADO-RS metadata responses (`Host` + `X-Forwarded-Proto` origin aware; omitted for non-pixel series) and `GET /dicomweb/studies/{study}/series/{series}/instances/{sop}/bulkdata/{tag}` (`multipart/related` and `application/octet-stream`).
+  - Added a drop-in **OHIF Viewer v3** Compose & `app-config.js` example under `examples/ohif-v3/`.
+- **Clinical Workstation UX (`web/src/cornerstone/`, `web/src/api/client.ts`, `web/src/styles.css`)**:
+  - Upgraded 3D MPR controls to support **Composite**, **MIP**, **MinIP**, and **Average** (`AvgIP`) projection modes alongside a continuous `1–50 mm` slab thickness slider (`web/src/cornerstone/mprProjection.ts`).
+  - Enhanced the **Clinical Reports** drawer (`extractMeasurementBadges`, `collectStudySrSummary`) with quantitative lesion/RADS badge pills and study finding totals alongside `Jump to z` slice navigation.
+  - Added 1-click **Copy WADO-RS** and **Copy WADO-URI** buttons (`buildWadoRsSeriesMetadataUrl`, `buildWadoUriInstanceUrl`) with accessible external `role="status"` clipboard confirmation.
+
 ## [0.13.0] - 2026-12-03
 
 ### Added
