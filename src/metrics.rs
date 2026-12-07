@@ -53,10 +53,30 @@ pub fn classify_http_route(path: &str) -> &'static str {
         "/dicomweb/studies" => "/dicomweb/studies",
         "/dicomweb/series" => "/dicomweb/series",
         "/dicomweb/instances" => "/dicomweb/instances",
+        "/dicomweb/workitems" => "/dicomweb/workitems",
+        "/api/workitems" => "/api/workitems",
         "/fhir/metadata" => "/fhir/metadata",
         "/fhir/ImagingStudy" => "/fhir/ImagingStudy",
         "/fhir/DiagnosticReport" => "/fhir/DiagnosticReport",
         "/wado" => "/wado",
+        p if p.starts_with("/dicomweb/workitems/") => {
+            if p.ends_with("/state") {
+                "/dicomweb/workitems/{uid}/state"
+            } else if p.ends_with("/cancelrequest") {
+                "/dicomweb/workitems/{uid}/cancelrequest"
+            } else {
+                "/dicomweb/workitems/{uid}"
+            }
+        }
+        p if p.starts_with("/api/workitems/") => {
+            if p.ends_with("/state") {
+                "/api/workitems/{uid}/state"
+            } else if p.ends_with("/cancel") {
+                "/api/workitems/{uid}/cancel"
+            } else {
+                "/api/workitems/{uid}"
+            }
+        }
         p if p.starts_with("/fhir/ImagingStudy/") => "/fhir/ImagingStudy/{id}",
         p if p.starts_with("/fhir/DiagnosticReport/") => "/fhir/DiagnosticReport/{id}",
         p if p.starts_with("/api/jobs/") => {
@@ -236,6 +256,8 @@ pub struct AppMetrics {
     nifti_exports_total: AtomicU64,
     nifti_seg_imports_total: AtomicU64,
     fhir_requests_total: AtomicU64,
+    ups_counts: [AtomicU64; 4],
+    ups_transitions_total: RwLock<BTreeMap<(&'static str, &'static str), u64>>,
 }
 
 impl Default for AppMetrics {
@@ -274,6 +296,13 @@ impl AppMetrics {
             nifti_exports_total: AtomicU64::new(0),
             nifti_seg_imports_total: AtomicU64::new(0),
             fhir_requests_total: AtomicU64::new(0),
+            ups_counts: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            ups_transitions_total: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -405,6 +434,19 @@ impl AppMetrics {
 
     pub fn record_fhir_request(&self) {
         self.fhir_requests_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_ups_counts(&self, scheduled: usize, in_progress: usize, completed: usize, canceled: usize) {
+        self.ups_counts[0].store(scheduled as u64, Ordering::Relaxed);
+        self.ups_counts[1].store(in_progress as u64, Ordering::Relaxed);
+        self.ups_counts[2].store(completed as u64, Ordering::Relaxed);
+        self.ups_counts[3].store(canceled as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_ups_transition(&self, from: &'static str, to: &'static str) {
+        if let Ok(mut map) = self.ups_transitions_total.write() {
+            *map.entry((from, to)).or_insert(0) += 1;
+        }
     }
 
     /// Renders all counters, gauges, and latency histograms in Prometheus text exposition format (`0.0.4`).
@@ -743,6 +785,34 @@ impl AppMetrics {
             "dicom_lance_fhir_requests_total {}",
             self.fhir_requests_total.load(Ordering::Relaxed)
         );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_ups_workitems Current DICOMweb UPS-RS workitems by ProcedureStepState."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_ups_workitems gauge");
+        let ups_states = ["SCHEDULED", "IN PROGRESS", "COMPLETED", "CANCELED"];
+        for (idx, state_lbl) in ups_states.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "dicom_lance_ups_workitems{{state=\"{state_lbl}\"}} {}",
+                self.ups_counts[idx].load(Ordering::Relaxed)
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_ups_transitions_total Total UPS-RS workitem lifecycle transitions."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_ups_transitions_total counter");
+        if let Ok(map) = self.ups_transitions_total.read() {
+            for ((from, to), count) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "dicom_lance_ups_transitions_total{{from=\"{from}\",to=\"{to}\"}} {count}"
+                );
+            }
+        }
 
         if let Some(st) = stats {
             let _ = writeln!(

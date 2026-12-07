@@ -43,6 +43,11 @@ webhooks:
   secret: ""
   events: "study.ingested,sr.created,study.deleted,series.deleted,retention.completed"
 
+ups:
+  autoEnqueue: false
+  autoLabel: "AI_TRIAGE"
+  worklistPath: ""
+
 dimse:
   enabled: true
   port: 11112

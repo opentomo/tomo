@@ -9293,3 +9293,213 @@ async fn test_fhir_r4_imaging_study_and_diagnostic_report_bridge() {
     assert!(spec["paths"]["/fhir/ImagingStudy"]["get"].is_object());
     assert!(spec["paths"]["/fhir/DiagnosticReport"]["get"].is_object());
 }
+
+#[tokio::test]
+async fn test_ups_rs_worklist_lifecycle_auto_enqueue_and_rbac() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let worklist_path = temp_dir.path().join("ups-worklist.json");
+    let store = Arc::new(DicomLanceStore::new(temp_dir.path().to_path_buf()));
+    let metrics = Arc::new(AppMetrics::new());
+
+    let cfg = ServerConfig {
+        read_tokens: vec!["tok-read".to_string()],
+        annotate_tokens: vec!["tok-ann".to_string()],
+        admin_tokens: vec!["tok-admin".to_string()],
+        ups_auto_enqueue: true,
+        ups_auto_label: "AI_LUNG_TRIAGE".to_string(),
+        ups_worklist_path: Some(worklist_path.clone()),
+        ..ServerConfig::default()
+    };
+    let app = build_router_with_metrics(Arc::clone(&store), None, cfg, Arc::clone(&metrics));
+
+    // 1. Auto-enqueue triggers on seed-phantoms (1 CT + 1 MR open item, ignoring SR & SEG)
+    let seed_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/ingest/seed-phantoms")
+                .header(header::AUTHORIZATION, "Bearer tok-admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seed_res.status(), StatusCode::OK);
+
+    let list_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/dicomweb/workitems?ProcedureStepState=SCHEDULED")
+                .header(header::AUTHORIZATION, "Bearer tok-read")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let dicom_items: serde_json::Value =
+        serde_json::from_slice(&list_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(dicom_items.as_array().unwrap().len(), 2);
+
+    // 2. Read-only token blocked from creating or mutating workitems (403)
+    let forbidden_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/dicomweb/workitems")
+                .header(header::AUTHORIZATION, "Bearer tok-read")
+                .header(header::CONTENT_TYPE, "application/dicom+json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "0020000D": { "vr": "UI", "Value": [CT_STUDY_UID] },
+                        "00741200": { "vr": "CS", "Value": ["HIGH"] },
+                        "00741204": { "vr": "LO", "Value": ["Manual QA"] }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forbidden_create.status(), StatusCode::FORBIDDEN);
+
+    // 3. PS3.18 UPS-RS create with Annotate role -> claim (IN PROGRESS) -> TransactionUID conflict -> COMPLETED
+    let uid = "2.25.88881111";
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/dicomweb/workitems?workitem={uid}"))
+                .header(header::AUTHORIZATION, "Bearer tok-ann")
+                .header(header::CONTENT_TYPE, "application/dicom+json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "0020000D": { "vr": "UI", "Value": [CT_STUDY_UID] },
+                        "00741200": { "vr": "CS", "Value": ["HIGH"] },
+                        "00741202": { "vr": "LO", "Value": ["RAD_READ"] },
+                        "00741204": { "vr": "LO", "Value": ["Second Reader Signoff"] }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+
+    let txn_uid = "2.25.77770001";
+    let claim_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/dicomweb/workitems/{uid}/state"))
+                .header(header::AUTHORIZATION, "Bearer tok-ann")
+                .header(header::CONTENT_TYPE, "application/dicom+json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "00741000": { "vr": "CS", "Value": ["IN PROGRESS"] },
+                        "00081195": { "vr": "UI", "Value": [txn_uid] }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim_res.status(), StatusCode::OK);
+
+    // Mismatched TransactionUID returns 409 Conflict
+    let bad_txn_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/dicomweb/workitems/{uid}/state"))
+                .header(header::AUTHORIZATION, "Bearer tok-ann")
+                .header(header::CONTENT_TYPE, "application/dicom+json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "00741000": { "vr": "CS", "Value": ["COMPLETED"] },
+                        "00081195": { "vr": "UI", "Value": ["2.25.9999999"] }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_txn_res.status(), StatusCode::CONFLICT);
+
+    // Matching TransactionUID completes cleanly
+    let done_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/dicomweb/workitems/{uid}/state"))
+                .header(header::AUTHORIZATION, "Bearer tok-ann")
+                .header(header::CONTENT_TYPE, "application/dicom+json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "00741000": { "vr": "CS", "Value": ["COMPLETED"] },
+                        "00081195": { "vr": "UI", "Value": [txn_uid] }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done_res.status(), StatusCode::OK);
+    assert!(worklist_path.exists());
+
+    // Verify Delete requires Admin (403 for Annotate, 200 for Admin) + Prometheus/OpenAPI present
+    let ann_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/workitems/{uid}"))
+                .header(header::AUTHORIZATION, "Bearer tok-ann")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ann_del.status(), StatusCode::FORBIDDEN);
+
+    let admin_del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/workitems/{uid}"))
+                .header(header::AUTHORIZATION, "Bearer tok-admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_del.status(), StatusCode::OK);
+
+    let metrics_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header(header::AUTHORIZATION, "Bearer tok-read")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let metrics_text =
+        String::from_utf8(metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
+    assert!(metrics_text.contains("dicom_lance_ups_workitems{state=\"SCHEDULED\"} 2"));
+    assert!(metrics_text.contains("dicom_lance_ups_transitions_total"));
+}

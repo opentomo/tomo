@@ -23,6 +23,8 @@ pub const SUPPORTED_WEBHOOK_EVENTS: &[&str] = &[
     "study.deleted",
     "series.deleted",
     "retention.completed",
+    "workitem.created",
+    "workitem.updated",
     "webhook.test",
 ];
 

@@ -136,6 +136,11 @@ pub fn required_role_for_request(method: &Method, path: &str) -> Role {
                 || path.ends_with("/segmentations/nifti")
                 || path.ends_with("/route")))
         || (*method == Method::POST && path == "/dicomweb/studies")
+        || ((path == "/dicomweb/workitems"
+            || path.starts_with("/dicomweb/workitems/")
+            || path == "/api/workitems"
+            || path.starts_with("/api/workitems/"))
+            && (*method == Method::POST || *method == Method::PUT))
     {
         return Role::Annotate;
     }

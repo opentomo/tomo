@@ -85,6 +85,11 @@ use crate::store::{
     ResolvedInstanceHandle, RetentionPolicy, SearchFilters, SearchMode, SeriesKey, StoreError,
     StoreStats, StudySummary,
 };
+use crate::ups::{
+    parse_create_ups_payload, parse_ups_state_change_payload, workitem_to_dicom_json,
+    ChangeUpsStateRequest, CreateUpsWorkitemRequest, UpsError, UpsFilter, UpsPriority, UpsState,
+    UpsWorkitem, UpsWorklist,
+};
 use crate::wado_uri::{parse_wado_uri_request, WadoUriError, WadoUriQuery, WadoUriTarget};
 use crate::webhooks::{WebhookDispatcher, WebhookError, WebhookTargetConfig};
 
@@ -108,6 +113,9 @@ pub struct ServerConfig {
     pub dimse_move_destinations: BTreeMap<String, String>,
     pub audit_log_path: Option<PathBuf>,
     pub webhooks: Vec<WebhookTargetConfig>,
+    pub ups_auto_enqueue: bool,
+    pub ups_auto_label: String,
+    pub ups_worklist_path: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -147,6 +155,9 @@ impl Default for ServerConfig {
             dimse_move_destinations: BTreeMap::new(),
             audit_log_path: None,
             webhooks: Vec::new(),
+            ups_auto_enqueue: false,
+            ups_auto_label: "AI_TRIAGE".to_string(),
+            ups_worklist_path: None,
         }
     }
 }
@@ -160,6 +171,7 @@ pub struct AppState {
     pub jobs: Arc<JobManager>,
     pub audit: Arc<AuditSink>,
     pub webhooks: Arc<WebhookDispatcher>,
+    pub worklist: Arc<UpsWorklist>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -211,6 +223,16 @@ impl From<NiftiError> for ApiError {
         match err {
             NiftiError::Invalid(msg) => Self::BadRequest(msg),
             other => Self::BadRequest(other.to_string()),
+        }
+    }
+}
+
+impl From<UpsError> for ApiError {
+    fn from(err: UpsError) -> Self {
+        match err {
+            UpsError::BadRequest(msg) => Self::BadRequest(msg),
+            UpsError::NotFound(msg) => Self::NotFound(msg),
+            UpsError::Conflict(msg) => Self::Conflict(msg),
         }
     }
 }
@@ -556,6 +578,8 @@ pub struct ApiStatsResponse {
     pub dimse_outbound_tls_enabled: bool,
     pub dimse_move_destinations: Vec<String>,
     pub webhooks_configured: usize,
+    pub ups_auto_enqueue: bool,
+    pub ups_open_workitems: usize,
 }
 
 pub fn build_router(store: Arc<DicomLanceStore>, static_dir: Option<PathBuf>) -> Router {
@@ -641,6 +665,15 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
         .oidc
         .clone()
         .map(|cfg| Arc::new(OidcVerifier::new(cfg)));
+    let worklist = Arc::new(
+        UpsWorklist::new(
+            config_arc.ups_worklist_path.clone(),
+            config_arc.ups_auto_enqueue,
+            config_arc.ups_auto_label.clone(),
+            Arc::clone(&metrics),
+        )
+        .unwrap_or_else(|e| panic!("failed to initialize UPS-RS worklist: {e}")),
+    );
     let state = AppState {
         store,
         config: config_arc,
@@ -649,6 +682,7 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
         jobs,
         audit,
         webhooks,
+        worklist,
     };
 
     let protected_router = Router::new()
@@ -790,6 +824,29 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
         .route("/fhir/ImagingStudy/{id}", get(fhir_get_imaging_study))
         .route("/fhir/DiagnosticReport", get(fhir_search_diagnostic_reports))
         .route("/fhir/DiagnosticReport/{id}", get(fhir_get_diagnostic_report))
+        .route(
+            "/dicomweb/workitems",
+            get(ups_search_workitems).post(ups_create_workitem),
+        )
+        .route("/dicomweb/workitems/{uid}", get(ups_get_workitem))
+        .route(
+            "/dicomweb/workitems/{uid}/state",
+            put(ups_change_state_dicomweb),
+        )
+        .route(
+            "/dicomweb/workitems/{uid}/cancelrequest",
+            post(ups_cancel_request),
+        )
+        .route(
+            "/api/workitems",
+            get(api_list_workitems).post(api_create_workitem),
+        )
+        .route("/api/workitems/{uid}", delete(api_delete_workitem))
+        .route(
+            "/api/workitems/{uid}/state",
+            put(api_change_workitem_state),
+        )
+        .route("/api/workitems/{uid}/cancel", post(ups_cancel_request))
         .route("/wado", get(wado_uri_retrieve))
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
         .route_layer(middleware::from_fn_with_state(
@@ -875,6 +932,7 @@ fn build_api_stats_response(
     audit: &AuditSink,
     role: Role,
     webhooks_configured: usize,
+    ups_open_workitems: usize,
 ) -> ApiStatsResponse {
     ApiStatsResponse {
         stats,
@@ -893,6 +951,8 @@ fn build_api_stats_response(
         dimse_outbound_tls_enabled: cfg.dimse_outbound_tls.is_some(),
         dimse_move_destinations: cfg.dimse_move_destinations.keys().cloned().collect(),
         webhooks_configured,
+        ups_auto_enqueue: cfg.ups_auto_enqueue,
+        ups_open_workitems,
     }
 }
 
@@ -916,6 +976,7 @@ async fn get_stats(
         &state.audit,
         role,
         state.webhooks.configured_count(),
+        state.worklist.open_count(),
     )))
 }
 
@@ -1265,6 +1326,7 @@ async fn invalidate_cache(
         &state.audit,
         role,
         state.webhooks.configured_count(),
+        state.worklist.open_count(),
     )))
 }
 
@@ -2811,6 +2873,7 @@ async fn seed_phantoms(
             "frames_ingested": report.frames_ingested,
         }),
     );
+    auto_enqueue_ups_after_ingest(&state, &report.study_uids).await;
     Ok(Json(report))
 }
 
@@ -2877,6 +2940,7 @@ async fn ingest_upload(
             "frames_ingested": report.frames_ingested,
         }),
     );
+    auto_enqueue_ups_after_ingest(&state, &report.study_uids).await;
     Ok(Json(report))
 }
 
@@ -2994,6 +3058,7 @@ async fn ingest_directory(
             "frames_ingested": report.frames_ingested,
         }),
     );
+    auto_enqueue_ups_after_ingest(&state, &report.study_uids).await;
     Ok(Json(report))
 }
 
@@ -3157,6 +3222,7 @@ async fn stow_studies(
             "frames_ingested": report.frames_ingested,
         }),
     );
+    auto_enqueue_ups_after_ingest(&state, &report.study_uids).await;
 
     let resp_json = serde_json::json!({
         "00081190": { "vr": "UR", "Value": report.study_uids.iter().map(|u| format!("/dicomweb/studies/{u}")).collect::<Vec<_>>() },
@@ -4270,6 +4336,346 @@ async fn fhir_get_diagnostic_report(
             &format!("DiagnosticReport/{id} not found"),
         ),
     )
+}
+
+async fn auto_enqueue_ups_after_ingest(state: &AppState, study_uids: &[String]) {
+    if !state.worklist.auto_enqueue_enabled() || study_uids.is_empty() {
+        return;
+    }
+    for study_uid in study_uids {
+        if let Ok(rows) = state.store.query_series_rows(Some(study_uid), None, None).await {
+            let created = state.worklist.auto_enqueue_for_series_rows(&rows);
+            for item in created {
+                state.webhooks.dispatch_event(
+                    "workitem.created",
+                    serde_json::json!({
+                        "workitem_uid": item.workitem_uid,
+                        "state": item.state,
+                        "worklist_label": item.worklist_label,
+                        "study_instance_uid": item.study_instance_uid,
+                        "series_instance_uid": item.series_instance_uid,
+                        "modality": item.modality,
+                    }),
+                );
+            }
+        }
+    }
+}
+
+fn parse_ups_filter_pairs(pairs: &[(String, String)]) -> Result<(UpsFilter, usize, usize), ApiError> {
+    let mut filter = UpsFilter::default();
+    let mut limit = 100usize;
+    let mut offset = 0usize;
+    for (k, v) in pairs {
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match k.trim().to_ascii_lowercase().as_str() {
+            "state" | "procedurestepstate" | "00741000" => {
+                if !val.eq_ignore_ascii_case("ALL") {
+                    filter.state = Some(UpsState::parse(val)?);
+                }
+            }
+            "priority" | "scheduledproceduresteppriority" | "00741200" => {
+                filter.priority = Some(UpsPriority::parse(val)?);
+            }
+            "worklist_label" | "worklistlabel" | "00741202" => {
+                filter.worklist_label = Some(val.to_string());
+            }
+            "study" | "study_instance_uid" | "studyinstanceuid" | "0020000d" => {
+                filter.study_instance_uid = Some(val.to_string());
+            }
+            "patient_id" | "patientid" | "00100020" => {
+                filter.patient_id = Some(val.to_string());
+            }
+            "modality" | "00080060" => {
+                filter.modality = Some(val.to_string());
+            }
+            "limit" => {
+                limit = val.parse::<usize>().unwrap_or(100).clamp(1, 500);
+            }
+            "offset" => {
+                offset = val.parse::<usize>().unwrap_or(0);
+            }
+            _ => {}
+        }
+    }
+    Ok((filter, offset, limit))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpsCreateQuery {
+    workitem: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpsCancelRequest {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(rename = "00741238")]
+    dicom_reason: Option<serde_json::Value>,
+}
+
+async fn ups_search_workitems(
+    State(state): State<AppState>,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<Response, ApiError> {
+    let (filter, offset, limit) = parse_ups_filter_pairs(&pairs)?;
+    let items: Vec<serde_json::Value> = state
+        .worklist
+        .list(&filter)
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|w| workitem_to_dicom_json(&w))
+        .collect();
+    let status = if items.is_empty() {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::OK
+    };
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/dicom+json")
+        .body(if items.is_empty() {
+            Body::empty()
+        } else {
+            Body::from(serde_json::to_vec(&items).unwrap_or_default())
+        })
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+async fn ups_create_workitem(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    Query(query): Query<UpsCreateQuery>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Response, ApiError> {
+    let mut req = parse_create_ups_payload(&body, query.workitem.as_deref())?;
+    enrich_ups_request_from_store(&state, &mut req).await;
+    let created = state.worklist.create(req)?;
+    record_ups_created_audit_and_webhook(&state, auth_ext.as_ref().map(|Extension(c)| c), &created);
+    let location = format!("/dicomweb/workitems/{}", created.workitem_uid);
+    Response::builder()
+        .status(StatusCode::CREATED)
+        .header(CONTENT_TYPE, "application/dicom+json")
+        .header("location", location)
+        .body(Body::from(
+            serde_json::to_vec(&workitem_to_dicom_json(&created)).unwrap_or_default(),
+        ))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+async fn ups_get_workitem(
+    State(state): State<AppState>,
+    AxumPath(uid): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let item = state
+        .worklist
+        .get(&uid)
+        .ok_or_else(|| ApiError::NotFound(format!("UPS workitem not found: {uid}")))?;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/dicom+json")
+        .body(Body::from(
+            serde_json::to_vec(&workitem_to_dicom_json(&item)).unwrap_or_default(),
+        ))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+async fn ups_change_state_dicomweb(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath(uid): AxumPath<String>,
+    Json(body): Json<serde_json::Value>,
+) -> Result<Response, ApiError> {
+    let req = parse_ups_state_change_payload(&body)?;
+    let updated = state.worklist.change_state(&uid, req, true)?;
+    record_ups_updated_audit_and_webhook(&state, auth_ext.as_ref().map(|Extension(c)| c), &updated);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/dicom+json")
+        .body(Body::from(
+            serde_json::to_vec(&workitem_to_dicom_json(&updated)).unwrap_or_default(),
+        ))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+async fn ups_cancel_request(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath(uid): AxumPath<String>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let reason = if !body.is_empty() {
+        serde_json::from_slice::<UpsCancelRequest>(&body)
+            .ok()
+            .and_then(|parsed| {
+                parsed.reason.or_else(|| {
+                    parsed
+                        .dicom_reason
+                        .as_ref()
+                        .and_then(|v| v.get("Value"))
+                        .and_then(|arr| arr.as_array())
+                        .and_then(|arr| arr.first())
+                        .and_then(|first| first.as_str())
+                        .map(str::to_string)
+                })
+            })
+    } else {
+        None
+    };
+    let (pending_ack, updated) = state.worklist.cancel_request(&uid, reason.as_deref())?;
+    record_ups_updated_audit_and_webhook(&state, auth_ext.as_ref().map(|Extension(c)| c), &updated);
+    let status = if pending_ack {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(updated)).into_response())
+}
+
+async fn api_list_workitems(
+    State(state): State<AppState>,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let (filter, offset, limit) = parse_ups_filter_pairs(&pairs)?;
+    let all = state.worklist.list(&filter);
+    let total = all.len();
+    let workitems: Vec<UpsWorkitem> = all.into_iter().skip(offset).take(limit).collect();
+    Ok(Json(serde_json::json!({
+        "workitems": workitems,
+        "total": total,
+        "open_count": state.worklist.open_count(),
+        "auto_enqueue": state.worklist.auto_enqueue_enabled(),
+        "auto_label": state.worklist.auto_label(),
+    })))
+}
+
+async fn api_create_workitem(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    Json(mut req): Json<CreateUpsWorkitemRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    enrich_ups_request_from_store(&state, &mut req).await;
+    let created = state.worklist.create(req)?;
+    record_ups_created_audit_and_webhook(&state, auth_ext.as_ref().map(|Extension(c)| c), &created);
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn api_change_workitem_state(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath(uid): AxumPath<String>,
+    Json(req): Json<ChangeUpsStateRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let updated = state.worklist.change_state(&uid, req, false)?;
+    record_ups_updated_audit_and_webhook(&state, auth_ext.as_ref().map(|Extension(c)| c), &updated);
+    Ok(Json(updated))
+}
+
+async fn api_delete_workitem(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath(uid): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let removed = state.worklist.delete(&uid)?;
+    state.audit.record(
+        "workitem_deleted",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "workitem_uid": removed.workitem_uid,
+            "study_instance_uid": removed.study_instance_uid,
+        }),
+    );
+    Ok(Json(removed))
+}
+
+async fn enrich_ups_request_from_store(state: &AppState, req: &mut CreateUpsWorkitemRequest) {
+    let Some(study_uid) = req.study_instance_uid.as_deref() else {
+        return;
+    };
+    if let Ok(rows) = state.store.query_series_rows(Some(study_uid), None, None).await {
+        if let Some(first) = rows
+            .iter()
+            .find(|r| {
+                req.series_instance_uid
+                    .as_deref()
+                    .is_none_or(|su| su == r.series_instance_uid)
+            })
+            .or_else(|| rows.first())
+        {
+            if req.patient_id.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                req.patient_id = Some(first.patient_id.clone());
+            }
+            if req.patient_name.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                req.patient_name = Some(first.patient_name.clone());
+            }
+            if req.modality.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                req.modality = Some(first.modality.clone());
+            }
+        }
+    }
+}
+
+fn record_ups_created_audit_and_webhook(
+    state: &AppState,
+    auth: Option<&AuthContext>,
+    item: &UpsWorkitem,
+) {
+    state.audit.record(
+        "workitem_created",
+        "ok",
+        auth,
+        serde_json::json!({
+            "workitem_uid": item.workitem_uid,
+            "state": item.state,
+            "priority": item.priority,
+            "study_instance_uid": item.study_instance_uid,
+            "worklist_label": item.worklist_label,
+        }),
+    );
+    state.webhooks.dispatch_event(
+        "workitem.created",
+        serde_json::json!({
+            "workitem_uid": item.workitem_uid,
+            "state": item.state,
+            "priority": item.priority,
+            "study_instance_uid": item.study_instance_uid,
+            "series_instance_uid": item.series_instance_uid,
+            "worklist_label": item.worklist_label,
+        }),
+    );
+}
+
+fn record_ups_updated_audit_and_webhook(
+    state: &AppState,
+    auth: Option<&AuthContext>,
+    item: &UpsWorkitem,
+) {
+    state.audit.record(
+        "workitem_updated",
+        "ok",
+        auth,
+        serde_json::json!({
+            "workitem_uid": item.workitem_uid,
+            "state": item.state,
+            "transaction_uid": item.transaction_uid,
+            "study_instance_uid": item.study_instance_uid,
+        }),
+    );
+    state.webhooks.dispatch_event(
+        "workitem.updated",
+        serde_json::json!({
+            "workitem_uid": item.workitem_uid,
+            "state": item.state,
+            "transaction_uid": item.transaction_uid,
+            "study_instance_uid": item.study_instance_uid,
+            "output_summary": item.output_summary,
+        }),
+    );
 }
 
 async fn wado_uri_retrieve(

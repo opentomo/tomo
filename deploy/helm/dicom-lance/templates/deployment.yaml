@@ -80,6 +80,16 @@ spec:
                   key: WEBHOOK_SECRET
             {{- end }}
             {{- end }}
+            - name: UPS_AUTO_ENQUEUE
+              value: {{ .Values.ups.autoEnqueue | quote }}
+            {{- if .Values.ups.autoLabel }}
+            - name: UPS_AUTO_LABEL
+              value: {{ .Values.ups.autoLabel | quote }}
+            {{- end }}
+            {{- if .Values.ups.worklistPath }}
+            - name: WORKLIST_PATH
+              value: {{ .Values.ups.worklistPath | quote }}
+            {{- end }}
             {{- if .Values.dimse.enabled }}
             - name: DIMSE_PORT
               value: {{ .Values.dimse.port | quote }}

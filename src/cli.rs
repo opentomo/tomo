@@ -194,6 +194,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --webhook-url <URL>        Register signed event webhook endpoint (repeatable)\n  \
                        --webhook-secret <SECRET>  Shared HMAC-SHA256 signing secret for CLI webhooks\n  \
                        --webhook-events <LIST>    Comma-separated webhook events (default: all study/SR/retention)\n  \
+                       --ups-auto-enqueue         Auto-create SCHEDULED UPS-RS worklist tasks on imaging ingest\n  \
+                       --ups-auto-label <LABEL>   Worklist label for auto-enqueued tasks (default: AI_TRIAGE)\n  \
+                       --worklist-path <PATH>     Persist UPS-RS worklist items as JSON at <PATH>\n  \
                        --deidentify               Enable PS3.15 de-identification on ingest\n  \
                        --deidentify-salt <SALT>   HMAC/UID salt for deterministic de-identification\n  \
                        --deid-profile <PROFILE>   PS3.15 profile (basic, retain_longitudinal_dates, retain_safe_private, research_custom)\n  \
@@ -307,6 +310,17 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .collect()
         })
         .unwrap_or_default();
+    let mut ups_auto_enqueue = parse_bool_env("UPS_AUTO_ENQUEUE").unwrap_or(false);
+    let mut ups_auto_label = std::env::var("UPS_AUTO_LABEL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "AI_TRIAGE".to_string());
+    let mut ups_worklist_path = std::env::var("WORKLIST_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     let mut cors_origins: Vec<String> = std::env::var("CORS_ORIGINS")
         .ok()
         .map(|raw| {
@@ -549,6 +563,23 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
                         .collect();
+                }
+            }
+            "--ups-auto-enqueue" => {
+                ups_auto_enqueue = true;
+            }
+            "--ups-auto-label" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    if !trimmed.is_empty() {
+                        ups_auto_label = trimmed;
+                    }
+                }
+            }
+            "--worklist-path" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    ups_worklist_path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
                 }
             }
             "--cors-origin" => {
@@ -904,6 +935,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         dimse_move_destinations: dimse_move_dests.clone(),
         audit_log_path,
         webhooks: webhooks_cfg,
+        ups_auto_enqueue,
+        ups_auto_label,
+        ups_worklist_path,
     };
     tracing::info!(
         auth_enabled = server_config.auth_enabled(),

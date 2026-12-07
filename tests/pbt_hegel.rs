@@ -74,6 +74,10 @@ use dicom_lance::store::{
     normalize_cohort_tags, parse_storage_root, validate_cohort_tag, validate_sql_literal,
     validate_study_date_yyyymmdd, DicomLanceStore, SeriesSummary, MAX_COHORT_TAGS_PER_SERIES,
 };
+use dicom_lance::ups::{
+    parse_create_ups_payload, workitem_to_dicom_json, ChangeUpsStateRequest,
+    CreateUpsWorkitemRequest, UpsError, UpsState, UpsWorklist,
+};
 use dicom_lance::wado_uri::{parse_wado_uri_request, WadoUriError, WadoUriQuery, WadoUriTarget};
 use dicom_lance::webhooks::{
     hmac_sha256_hex, validate_webhook_events, validate_webhook_url, SUPPORTED_WEBHOOK_EVENTS,
@@ -3545,4 +3549,65 @@ fn pbt_fhir_date_mapping_and_range_operators(tc: TestCase) {
     assert!(!match_fhir_date_param(&ymd, &format!("ne{year:04}")).unwrap());
     assert!(match_fhir_date_param(&ymd, &format!("eq{year:04}-{month:02}")).unwrap());
     assert!(!match_fhir_date_param(&ymd, "gt2099-12-31").unwrap());
+}
+
+#[hegel::test(test_cases = 25)]
+fn pbt_ups_worklist_state_invariants(tc: TestCase) {
+    let list = UpsWorklist::noop();
+    let study_uid = tc.draw(gs::from_regex(r"1\.2\.826\.0\.1\.[1-9][0-9]{1,5}"));
+    let priority = tc.draw(gs::sampled_from(&["HIGH", "MEDIUM", "LOW"]));
+    let label = tc.draw(gs::from_regex(r"[A-Z][A-Z0-9_]{2,12}"));
+    let item = list
+        .create(CreateUpsWorkitemRequest {
+            study_instance_uid: Some(study_uid.clone()),
+            priority: Some(priority.to_string()),
+            worklist_label: Some(label.clone()),
+            procedure_step_label: Some("PBT Task".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(item.state, UpsState::Scheduled);
+
+    // Direct jump to COMPLETED always fails with Conflict
+    assert!(matches!(
+        list.change_state(
+            &item.workitem_uid,
+            ChangeUpsStateRequest {
+                state: "COMPLETED".to_string(),
+                transaction_uid: Some("2.25.1".to_string()),
+                ..Default::default()
+            },
+            true,
+        ),
+        Err(UpsError::Conflict(_))
+    ));
+
+    let in_prog = list
+        .change_state(
+            &item.workitem_uid,
+            ChangeUpsStateRequest {
+                state: "IN PROGRESS".to_string(),
+                transaction_uid: None,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    let txn = in_prog.transaction_uid.clone().unwrap();
+    let done = list
+        .change_state(
+            &item.workitem_uid,
+            ChangeUpsStateRequest {
+                state: "COMPLETED".to_string(),
+                transaction_uid: Some(txn),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(done.state, UpsState::Completed);
+
+    let dcm = workitem_to_dicom_json(&done);
+    let reparsed = parse_create_ups_payload(&dcm, None).unwrap();
+    assert_eq!(reparsed.study_instance_uid.as_deref(), Some(study_uid.as_str()));
 }

@@ -23,5 +23,6 @@ pub mod seg;
 pub mod sql;
 pub mod sr;
 pub mod store;
+pub mod ups;
 pub mod wado_uri;
 pub mod webhooks;

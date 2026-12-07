@@ -509,6 +509,52 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/dicomweb/workitems",
+        json!({
+            "get": op("PS3.18 UPS-RS search workitems (application/dicom+json)", "read", &["UPS-RS Worklist"], None),
+            "post": op("PS3.18 UPS-RS create workitem (application/dicom+json or JSON)", "annotate", &["UPS-RS Worklist"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/dicomweb/workitems/{uid}",
+        json!({ "get": op("PS3.18 UPS-RS retrieve single workitem (application/dicom+json)", "read", &["UPS-RS Worklist"], None) }),
+    );
+    add_path(
+        &mut paths,
+        "/dicomweb/workitems/{uid}/state",
+        json!({ "put": op("PS3.18 UPS-RS transition workitem state with TransactionUID (0008,1195)", "annotate", &["UPS-RS Worklist"], None) }),
+    );
+    add_path(
+        &mut paths,
+        "/dicomweb/workitems/{uid}/cancelrequest",
+        json!({ "post": op("PS3.18 UPS-RS request cancellation of a workitem", "annotate", &["UPS-RS Worklist"], None) }),
+    );
+    add_path(
+        &mut paths,
+        "/api/workitems",
+        json!({
+            "get": op("List workstation AI & clinical UPS workitems", "read", &["UPS-RS Worklist"], None),
+            "post": op("Create a workstation UPS workitem", "annotate", &["UPS-RS Worklist"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/workitems/{uid}",
+        json!({ "delete": op("Delete a UPS workitem from the worklist", "admin", &["UPS-RS Worklist"], None) }),
+    );
+    add_path(
+        &mut paths,
+        "/api/workitems/{uid}/state",
+        json!({ "put": op("Claim, complete, or cancel a UPS workitem", "annotate", &["UPS-RS Worklist"], None) }),
+    );
+    add_path(
+        &mut paths,
+        "/api/workitems/{uid}/cancel",
+        json!({ "post": op("Cancel a SCHEDULED or request cancel on IN PROGRESS UPS workitem", "annotate", &["UPS-RS Worklist"], None) }),
+    );
+    add_path(
+        &mut paths,
         "/fhir/metadata",
         json!({ "get": op("HL7 FHIR R4 CapabilityStatement for ImagingStudy & DiagnosticReport bridge", "read", &["FHIR R4"], None) }),
     );

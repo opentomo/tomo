@@ -208,6 +208,8 @@ export interface StoreStats {
   dimse_port?: number | null;
   dimse_move_destinations?: string[];
   webhooks_configured?: number;
+  ups_auto_enqueue?: boolean;
+  ups_open_workitems?: number;
   blob_v2_kind_sample: string | null;
   blob_v2_inline_threshold_bytes: number;
   series_dataset: DatasetStats;
@@ -1373,4 +1375,121 @@ export async function importNiftiSegmentation(
     throw new Error(msg || `NIfTI SEG import failed (${res.status})`);
   }
   return (await res.json()) as NiftiSegImportResult;
+}
+
+export type UpsState = 'SCHEDULED' | 'IN PROGRESS' | 'COMPLETED' | 'CANCELED';
+export type UpsPriority = 'HIGH' | 'MEDIUM' | 'LOW';
+
+export interface UpsWorkitem {
+  workitem_uid: string;
+  state: UpsState;
+  transaction_uid: string | null;
+  priority: UpsPriority;
+  procedure_step_label: string;
+  worklist_label: string;
+  study_instance_uid: string;
+  series_instance_uid: string | null;
+  patient_id: string;
+  patient_name: string;
+  modality: string;
+  assigned_to: string | null;
+  output_summary: string | null;
+  cancellation_reason: string | null;
+  created_at_unix_secs: number;
+  updated_at_unix_secs: number;
+}
+
+export interface WorkitemsListResponse {
+  workitems: UpsWorkitem[];
+  total: number;
+  open_count: number;
+  auto_enqueue: boolean;
+  auto_label: string;
+}
+
+export interface CreateWorkitemRequest {
+  study_instance_uid: string;
+  series_instance_uid?: string;
+  priority?: UpsPriority;
+  procedure_step_label?: string;
+  worklist_label?: string;
+  patient_id?: string;
+  patient_name?: string;
+  modality?: string;
+}
+
+export interface TransitionWorkitemRequest {
+  state: UpsState;
+  transaction_uid?: string;
+  assigned_to?: string;
+  output_summary?: string;
+  cancellation_reason?: string;
+}
+
+export async function fetchWorkitems(state?: UpsState | 'ALL'): Promise<WorkitemsListResponse> {
+  const qs = state && state !== 'ALL' ? `?state=${encodeURIComponent(state)}` : '';
+  const res = await apiFetch(`/api/workitems${qs}`, {
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    const raw = await res.text();
+    throw new Error(`Worklist fetch failed (${res.status}): ${raw}`);
+  }
+  return (await res.json()) as WorkitemsListResponse;
+}
+
+export async function createWorkitem(req: CreateWorkitemRequest): Promise<UpsWorkitem> {
+  const res = await apiFetch('/api/workitems', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    const raw = await res.text();
+    throw new Error(`Create workitem failed (${res.status}): ${raw}`);
+  }
+  return (await res.json()) as UpsWorkitem;
+}
+
+export async function transitionWorkitemState(
+  workitemUid: string,
+  req: TransitionWorkitemRequest,
+): Promise<UpsWorkitem> {
+  const res = await apiFetch(`/api/workitems/${encodeURIComponent(workitemUid)}/state`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    const raw = await res.text();
+    throw new Error(`Workitem transition failed (${res.status}): ${raw}`);
+  }
+  return (await res.json()) as UpsWorkitem;
+}
+
+export async function cancelWorkitem(
+  workitemUid: string,
+  reason?: string,
+): Promise<UpsWorkitem> {
+  const res = await apiFetch(`/api/workitems/${encodeURIComponent(workitemUid)}/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(reason ? { reason } : {}),
+  });
+  if (!res.ok) {
+    const raw = await res.text();
+    throw new Error(`Workitem cancel failed (${res.status}): ${raw}`);
+  }
+  return (await res.json()) as UpsWorkitem;
+}
+
+export async function deleteWorkitem(workitemUid: string): Promise<UpsWorkitem> {
+  const res = await apiFetch(`/api/workitems/${encodeURIComponent(workitemUid)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) {
+    const raw = await res.text();
+    throw new Error(`Workitem delete failed (${res.status}): ${raw}`);
+  }
+  return (await res.json()) as UpsWorkitem;
 }
