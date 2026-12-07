@@ -625,7 +625,8 @@ select:focus-visible {
   white-space: nowrap;
 }
 
-.viewport-stage.mode-stack {
+.viewport-stage.mode-stack,
+.viewport-stage.mode-vr {
   grid-template-columns: 1fr;
 }
 
@@ -1966,6 +1967,29 @@ dialog.upload-dialog.sql-dialog {
   display: flex;
   gap: 0.45rem;
   flex-wrap: wrap;
+}
+
+.protocol-bar {
+  background-color: #111c2d;
+  border-bottom: 1px solid #334155;
+  padding: 0.35rem 0.85rem;
+}
+
+.protocol-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid #0284c7;
+  background-color: #0c4a6e;
+  color: #f0f9ff;
+  font-size: 0.74rem;
+  font-weight: 700;
+}
+
+.protocol-status-note {
+  color: #7dd3fc;
+  font-size: 0.75rem;
 }
 
 .audit-table.webhooks-targets-table {

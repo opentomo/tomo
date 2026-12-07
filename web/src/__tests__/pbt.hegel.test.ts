@@ -26,6 +26,11 @@ import {
 } from '../cornerstone/segOverlay';
 import { wrapDicomInMultipartRelated } from '../cornerstone/measurements';
 import { buildSqlCsvContent, formatSqlCellValue } from '../api/sqlPresets';
+import { getApplicableProtocols, matchHangingProtocol } from '../cornerstone/hangingProtocols';
+import {
+  getDefaultVolume3dPreset,
+  getVolume3dPresetsForModality,
+} from '../cornerstone/volume3d';
 
 const uidGen = gs.fromRegex('1\\.2\\.[0-9]{1,6}(\\.[0-9]{1,6}){1,5}');
 
@@ -382,6 +387,54 @@ describe('Hegel PBT — frontend helpers & Cornerstone frame mapping', () => {
       );
       expect(badges).toContain(`${mmVal}.5 mm`);
       expect(badges).toContain(`${huVal} HU`);
+    });
+  });
+
+  test('Hanging Protocols and 3D VR presets preserve applicability invariants', () => {
+    hegel.test((tc) => {
+      const modality = tc.draw(gs.sampledFrom(['CT', 'MR', 'OT', 'US']));
+      const bodyPart = tc.draw(gs.sampledFrom(['CHEST', 'BRAIN', 'ABDOMEN', 'BONE', '']));
+      const isVolumetric = tc.draw(gs.booleans());
+
+      const series = {
+        study_instance_uid: '1.2.826.0.1.1',
+        series_instance_uid: '1.2.826.0.1.1.1',
+        patient_id: 'PAT-PBT',
+        patient_name: 'Hegel^Test',
+        accession_number: 'ACC-PBT',
+        study_date: '20261115',
+        study_description: `${modality} ${bodyPart}`,
+        modality,
+        body_part_examined: bodyPart,
+        series_number: 1,
+        series_description: `${modality} ${bodyPart}`,
+        instance_count: isVolumetric ? 16 : 1,
+        frame_count: isVolumetric ? 16 : 1,
+        rows: 64,
+        columns: 64,
+        spacing_x_mm: 1,
+        spacing_y_mm: 1,
+        spacing_z_mm: 2.5,
+        window_center_default: 40,
+        window_width_default: 400,
+        is_volumetric: isVolumetric,
+        sr_text: '',
+        thumbnail_url: null,
+        score: null,
+      };
+
+      const matched = matchHangingProtocol(series);
+      const applicable = getApplicableProtocols(series);
+      expect(applicable.length).toBeGreaterThanOrEqual(1);
+      expect(applicable.some((p) => p.id === matched.id)).toBe(true);
+      if (!isVolumetric) {
+        expect(applicable.every((p) => !p.requiresVolumetric)).toBe(true);
+      }
+
+      const vrList = getVolume3dPresetsForModality(modality);
+      expect(vrList.length).toBeGreaterThanOrEqual(3);
+      const defPreset = getDefaultVolume3dPreset(modality, bodyPart);
+      expect(vrList.some((p) => p.id === defPreset)).toBe(true);
     });
   });
 });

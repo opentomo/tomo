@@ -15,6 +15,7 @@ import {
   LengthTool,
   PanTool,
   StackScrollTool,
+  TrackballRotateTool,
   WindowLevelTool,
   ZoomTool,
 } from '@cornerstonejs/tools';
@@ -62,6 +63,7 @@ export function initCornerstoneOnce(): Promise<void> {
         BidirectionalTool,
         EllipticalROITool,
         CrosshairsTool,
+        TrackballRotateTool,
       ].forEach((tool) => {
         try {
           addTool(tool);

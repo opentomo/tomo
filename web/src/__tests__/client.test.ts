@@ -79,6 +79,17 @@ import {
   MPR_PROJECTION_MODES,
 } from '../cornerstone/mprProjection';
 import {
+  BUILT_IN_HANGING_PROTOCOLS,
+  getApplicableProtocols,
+  matchHangingProtocol,
+} from '../cornerstone/hangingProtocols';
+import {
+  getDefaultVolume3dPreset,
+  getVolume3dPresetLabel,
+  getVolume3dPresetsForModality,
+  VOLUME_3D_PRESETS,
+} from '../cornerstone/volume3d';
+import {
   collectStudySrSummary,
   extractMeasurementBadges,
   findNearestSliceIndexForZ,
@@ -1367,6 +1378,62 @@ describe('DICOM Lance API helpers', () => {
     expect(deleted.id).toBe('wh-0001');
     expect(fetchMock.mock.calls[3][0]).toBe('/api/webhooks/wh-0001');
     expect(fetchMock.mock.calls[3][1]?.method).toBe('DELETE');
+  });
+
+  it('matches Hanging Protocols and resolves 3D Volume Rendering presets', () => {
+    expect(VOLUME_3D_PRESETS.length).toBeGreaterThanOrEqual(8);
+    expect(getDefaultVolume3dPreset('CT', 'CHEST')).toBe('CT-Pulmonary-Arteries');
+    expect(getDefaultVolume3dPreset('CT', 'BONE')).toBe('CT-Bone');
+    expect(getDefaultVolume3dPreset('MR', 'BRAIN')).toBe('MR-T2-Brain');
+    expect(getVolume3dPresetLabel('CT-Lung')).toBe('CT Lung Parenchyma');
+    expect(getVolume3dPresetsForModality('CT').every((p) => p.modality === 'CT')).toBe(true);
+    expect(getVolume3dPresetsForModality('MR').every((p) => p.modality === 'MR')).toBe(true);
+
+    const chestCtSeries = {
+      study_instance_uid: '1.2.3',
+      series_instance_uid: '1.2.3.1',
+      patient_id: 'PAT-1',
+      patient_name: 'Rivera^Elena',
+      accession_number: 'ACC-1',
+      study_date: '20261115',
+      study_description: 'CT Chest Pulmonary Nodule',
+      modality: 'CT',
+      body_part_examined: 'CHEST',
+      series_number: 1,
+      series_description: 'Axial Lung 2.5mm',
+      instance_count: 64,
+      frame_count: 64,
+      rows: 192,
+      columns: 192,
+      spacing_x_mm: 1,
+      spacing_y_mm: 1,
+      spacing_z_mm: 2.5,
+      window_center_default: -600,
+      window_width_default: 1500,
+      is_volumetric: true,
+      sr_text: '',
+      thumbnail_url: null,
+      score: null,
+    };
+
+    const matchedCt = matchHangingProtocol(chestCtSeries);
+    expect(matchedCt.id).toBe('ct-chest-oncology');
+    expect(matchedCt.enableSegOverlay).toBe(true);
+    expect(matchedCt.openReportsDrawer).toBe(true);
+    expect(getApplicableProtocols(chestCtSeries).some((p) => p.viewMode === 'vr')).toBe(true);
+
+    const flatMr = {
+      ...chestCtSeries,
+      modality: 'MR',
+      body_part_examined: 'BRAIN',
+      study_description: 'Brain MR Neuro',
+      series_description: 'Ax T1',
+      is_volumetric: false,
+      frame_count: 1,
+    };
+    expect(matchHangingProtocol(flatMr).id).toBe('mr-brain-neuro');
+    expect(getApplicableProtocols(flatMr).every((p) => !p.requiresVolumetric)).toBe(true);
+    expect(BUILT_IN_HANGING_PROTOCOLS.some((p) => p.id === 'ct-chest-vr')).toBe(true);
   });
 
   afterEach(() => {

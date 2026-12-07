@@ -1,5 +1,5 @@
 export interface ShortcutContext {
-  viewMode: 'stack' | 'mpr' | 'compare';
+  viewMode: 'stack' | 'mpr' | 'vr' | 'compare';
   isVolumetric: boolean;
   hasSegmentations: boolean;
   hasOpenDrawer: boolean;

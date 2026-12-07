@@ -1627,4 +1627,182 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
     expect(storageCounts).toEqual({ local: 0, session: 0 });
     expect(errors).toEqual([]);
   });
+
+  test('applies Hanging Protocol (CT Chest Oncology) and renders 3D Volume Rendering (VOLUME_3D) with Axe WCAG 2.2 AA', async ({
+    page,
+  }) => {
+    const VOL_STUDY = '1.2.826.0.1.3680043.10.5432.3001';
+    const VOL_SERIES = '1.2.826.0.1.3680043.10.5432.3001.1';
+    const VOL_SR_SERIES = '1.2.826.0.1.3680043.10.5432.3001.2';
+
+    const volumetricStudies = [
+      {
+        study_instance_uid: VOL_STUDY,
+        patient_id: 'PAT-VR-001',
+        patient_name: 'Solis^Mateo',
+        accession_number: 'ACC-VR-2026',
+        study_date: '20261120',
+        study_description: 'CT Chest w/ Contrast - Oncology VR Protocol',
+        modalities: ['CT', 'SR'],
+        max_score: 4.5,
+        series: [
+          {
+            study_instance_uid: VOL_STUDY,
+            series_instance_uid: VOL_SERIES,
+            patient_id: 'PAT-VR-001',
+            patient_name: 'Solis^Mateo',
+            accession_number: 'ACC-VR-2026',
+            study_date: '20261120',
+            study_description: 'CT Chest w/ Contrast - Oncology VR Protocol',
+            modality: 'CT',
+            body_part_examined: 'CHEST',
+            series_number: 1,
+            series_description: 'Axial Thin Lung 2.5mm',
+            instance_count: 3,
+            frame_count: 3,
+            rows: 64,
+            columns: 64,
+            spacing_x_mm: 1,
+            spacing_y_mm: 1,
+            spacing_z_mm: 2.5,
+            window_center_default: -600,
+            window_width_default: 1500,
+            is_volumetric: true,
+            sr_text: '',
+            cohort_tags: ['oncology'],
+            thumbnail_url: `/api/series/${VOL_STUDY}/${VOL_SERIES}/thumbnail`,
+            score: 4.5,
+          },
+          {
+            study_instance_uid: VOL_STUDY,
+            series_instance_uid: VOL_SR_SERIES,
+            patient_id: 'PAT-VR-001',
+            patient_name: 'Solis^Mateo',
+            accession_number: 'ACC-VR-2026',
+            study_date: '20261120',
+            study_description: 'CT Chest w/ Contrast - Oncology VR Protocol',
+            modality: 'SR',
+            body_part_examined: 'CHEST',
+            series_number: 2,
+            series_description: 'Oncology Chest CT Report',
+            instance_count: 1,
+            frame_count: 0,
+            rows: 0,
+            columns: 0,
+            spacing_x_mm: 1,
+            spacing_y_mm: 1,
+            spacing_z_mm: 1,
+            window_center_default: 40,
+            window_width_default: 400,
+            is_volumetric: false,
+            sr_text: 'Finding: 12.0 mm RUL nodule. Assessment: Lung-RADS 4A.',
+            cohort_tags: [],
+            thumbnail_url: null,
+            score: 3.1,
+          },
+        ],
+      },
+    ];
+
+    await page.route('**/api/search**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ studies: volumetricStudies }),
+      }),
+    );
+
+    await page.route(`**/api/studies/${VOL_STUDY}/series/${VOL_SERIES}/frames-manifest`, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          frames: [1, 2, 3].map((idx) => ({
+            sop_instance_uid: `${VOL_SERIES}.${idx}`,
+            sop_class_uid: '1.2.840.10008.5.1.4.1.1.2',
+            instance_number: idx,
+            frame_number: 1,
+            slice_sort_index: idx - 1,
+            rows: 64,
+            columns: 64,
+            window_center: -600,
+            window_width: 1500,
+            slice_location: (idx - 1) * 2.5,
+            ipp_z: (idx - 1) * 2.5,
+            transfer_syntax_uid: '1.2.840.10008.1.2.1',
+          })),
+        }),
+      }),
+    );
+
+    await page.route(`**/dicomweb/studies/${VOL_STUDY}/series/${VOL_SERIES}/metadata`, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/dicom+json',
+        body: JSON.stringify(
+          [1, 2, 3].map((idx) => ({
+            '00020010': { vr: 'UI', Value: ['1.2.840.10008.1.2.1'] },
+            '00080016': { vr: 'UI', Value: ['1.2.840.10008.5.1.4.1.1.2'] },
+            '00080018': { vr: 'UI', Value: [`${VOL_SERIES}.${idx}`] },
+            '00080060': { vr: 'CS', Value: ['CT'] },
+            '0020000D': { vr: 'UI', Value: [VOL_STUDY] },
+            '0020000E': { vr: 'UI', Value: [VOL_SERIES] },
+            '00200013': { vr: 'IS', Value: [idx] },
+            '00200032': { vr: 'DS', Value: [0, 0, (idx - 1) * 2.5] },
+            '00200037': { vr: 'DS', Value: [1, 0, 0, 0, 1, 0] },
+            '00280002': { vr: 'US', Value: [1] },
+            '00280004': { vr: 'CS', Value: ['MONOCHROME2'] },
+            '00280010': { vr: 'US', Value: [64] },
+            '00280011': { vr: 'US', Value: [64] },
+            '00280030': { vr: 'DS', Value: [1, 1] },
+            '00280100': { vr: 'US', Value: [16] },
+            '00280101': { vr: 'US', Value: [12] },
+            '00280102': { vr: 'US', Value: [11] },
+            '00280103': { vr: 'US', Value: [0] },
+            '00281050': { vr: 'DS', Value: [-600] },
+            '00281051': { vr: 'DS', Value: [1500] },
+            '00281052': { vr: 'DS', Value: [-1024] },
+            '00281053': { vr: 'DS', Value: [1] },
+          })),
+        ),
+      }),
+    );
+
+    const errors = collectErrors(page);
+    await page.goto('/');
+
+    const protocolRegion = page.getByRole('region', { name: 'Hanging Protocol Controls' });
+    await expect(protocolRegion).toBeVisible({ timeout: 15_000 });
+    await expect(protocolRegion.getByText('Protocol: CT Chest Oncology')).toBeVisible();
+
+    await protocolRegion.getByRole('button', { name: 'Apply Protocol' }).click();
+    await expect(protocolRegion.getByText('Applied CT Chest Oncology')).toBeVisible();
+    await expect(page.getByRole('complementary', { name: 'Clinical Reports' })).toBeVisible();
+    await page.getByRole('complementary', { name: 'Clinical Reports' }).getByRole('button', { name: 'Close' }).click();
+
+    const vrBtn = page.getByRole('button', { name: '3D VR', exact: true });
+    await expect(vrBtn).toBeEnabled();
+    await vrBtn.click();
+
+    const vrControls = page.getByRole('region', { name: '3D Volume Rendering Controls' });
+    await expect(vrControls).toBeVisible();
+    await expect(page.getByRole('region', { name: '3D Volume Rendering Viewport' })).toBeVisible();
+
+    await vrControls.getByLabel('VR Transfer Preset').selectOption('CT-Bone');
+    await expect(page.getByText(/3D VR · CT Bone \(CT-Bone\)/)).toBeVisible();
+    await vrControls.getByRole('button', { name: 'Reset 3D Camera' }).click();
+
+    const vrA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(vrA11y.violations).toEqual([]);
+
+    const storageCounts = await page.evaluate(() => ({
+      local: window.localStorage.length,
+      session: window.sessionStorage.length,
+    }));
+    expect(storageCounts).toEqual({ local: 0, session: 0 });
+    expect(errors).toEqual([]);
+  });
 });

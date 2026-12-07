@@ -17,6 +17,7 @@ import {
   PanTool,
   StackScrollTool,
   ToolGroupManager,
+  TrackballRotateTool,
   WindowLevelTool,
   ZoomTool,
 } from '@cornerstonejs/tools';
@@ -67,6 +68,16 @@ import {
   type SegSegmentVolume,
 } from './segOverlay';
 import { collectStudySrSummary, findNearestSliceIndexForZ } from './srReport';
+import {
+  getApplicableProtocols,
+  matchHangingProtocol,
+} from './hangingProtocols';
+import {
+  getDefaultVolume3dPreset,
+  getVolume3dPresetLabel,
+  getVolume3dPresetsForModality,
+  type Volume3dPresetId,
+} from './volume3d';
 import { isEditableEventTarget, resolveWorkstationShortcut } from './workstationShortcuts';
 
 function resolveCornerstoneBlendMode(mode: MprProjectionMode): Enums.BlendModes {
@@ -96,7 +107,7 @@ interface DicomWorkspaceProps {
   onCatalogUpdated?: () => Promise<void> | void;
 }
 
-type ViewMode = 'stack' | 'mpr' | 'compare';
+type ViewMode = 'stack' | 'mpr' | 'vr' | 'compare';
 
 const COHORT_TAG_PATTERN = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 
@@ -122,7 +133,7 @@ const ALL_PRIMARY_TOOLS: ToolMode[] = [
 
 function applyActiveTool(toolGroupId: string, active: ToolMode, mode: ViewMode): void {
   const tg = ToolGroupManager.getToolGroup(toolGroupId);
-  if (!tg) return;
+  if (!tg || mode === 'vr') return;
 
   for (const key of ALL_PRIMARY_TOOLS) {
     if (key === 'Crosshairs' && mode !== 'mpr') continue;
@@ -174,6 +185,13 @@ export function DicomWorkspace({
   const [mprSlabThicknessMm, setMprSlabThicknessMm] = useState<number>(
     DEFAULT_MPR_SLAB_THICKNESS_MM,
   );
+  const [vrPreset, setVrPreset] = useState<Volume3dPresetId>(() =>
+    getDefaultVolume3dPreset(series?.modality, series?.body_part_examined),
+  );
+  const [selectedProtocolId, setSelectedProtocolId] = useState<string>(() =>
+    series ? matchHangingProtocol(series).id : 'default-stack',
+  );
+  const [protocolStatus, setProtocolStatus] = useState<string | null>(null);
   const [wadoCopyStatus, setWadoCopyStatus] = useState<string>('');
   const wadoCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [compareSeriesUid, setCompareSeriesUid] = useState<string>('');
@@ -242,6 +260,7 @@ export function DicomWorkspace({
   const axialElRef = useRef<HTMLDivElement | null>(null);
   const sagittalElRef = useRef<HTMLDivElement | null>(null);
   const coronalElRef = useRef<HTMLDivElement | null>(null);
+  const vrElRef = useRef<HTMLDivElement | null>(null);
   const mprSegAxialCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const mprSegSagittalCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const mprSegCoronalCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -288,7 +307,7 @@ export function DicomWorkspace({
   }, [series?.series_instance_uid, series?.cohort_tags]);
 
   useEffect(() => {
-    if (series && !series.is_volumetric && viewMode === 'mpr') {
+    if (series && !series.is_volumetric && (viewMode === 'mpr' || viewMode === 'vr')) {
       setViewMode('stack');
       if (toolMode === 'Crosshairs') {
         setToolMode('WindowLevel');
@@ -298,6 +317,11 @@ export function DicomWorkspace({
       setViewMode('stack');
     }
     setPresetId('auto');
+    if (series) {
+      setVrPreset(getDefaultVolume3dPreset(series.modality, series.body_part_examined));
+      setSelectedProtocolId(matchHangingProtocol(series).id);
+    }
+    setProtocolStatus(null);
     setSeriesData({
       seriesUid: null,
       frames: EMPTY_FRAMES,
@@ -594,7 +618,7 @@ export function DicomWorkspace({
           setLoadStatus(
             `2-Up Compare ready (${activeSeries.modality} ${imageIds.length} vs ${compareSeries.modality} ${compareImageIds.length} frames)`,
           );
-        } else {
+        } else if (viewMode === 'mpr') {
           const axialEl = axialElRef.current;
           const sagittalEl = sagittalElRef.current;
           const coronalEl = coronalElRef.current;
@@ -688,6 +712,68 @@ export function DicomWorkspace({
           detachMprFocal = () => {
             axialEl.removeEventListener(Enums.Events.CAMERA_MODIFIED, syncFocal);
           };
+        } else if (viewMode === 'vr') {
+          const vrEl = vrElRef.current;
+          if (!vrEl) return;
+
+          const vpId = 'VR_3D';
+          viewportIdsRef.current = [vpId];
+
+          engine.setViewports([
+            {
+              viewportId: vpId,
+              type: Enums.ViewportType.VOLUME_3D,
+              element: vrEl,
+              defaultOptions: {
+                orientation: Enums.OrientationAxis.CORONAL,
+                background: [0, 0, 0],
+              },
+            },
+          ]);
+          tg.addViewport(vpId, engineId);
+          tg.addTool(TrackballRotateTool.toolName);
+          tg.setToolActive(TrackballRotateTool.toolName, {
+            bindings: [{ mouseButton: ToolEnums.MouseBindings.Primary }],
+          });
+          tg.setToolActive(ZoomTool.toolName, {
+            bindings: [{ mouseButton: ToolEnums.MouseBindings.Secondary }],
+          });
+          tg.setToolActive(PanTool.toolName, {
+            bindings: [{ mouseButton: ToolEnums.MouseBindings.Auxiliary }],
+          });
+
+          const volumeId = `cornerstoneStreamingImageVolume:${activeSeries.series_instance_uid}`;
+          const volume = await volumeLoader.createAndCacheVolume(volumeId, {
+            imageIds,
+          });
+          if (cancelled) return;
+
+          setLoadStatus(`Streaming ${imageIds.length} slices into 3D Volume Renderer...`);
+          const loadable = volume as unknown as { load: (cb?: () => void) => void };
+          loadable.load(() => {
+            if (cancelled) return;
+            try {
+              const vp = engine.getViewport(vpId) as Types.IVolumeViewport | undefined;
+              vp?.setProperties({ preset: vrPreset }, volumeId);
+              vp?.resetCamera();
+            } catch {
+              // Ignore preset application fallback in minimal headless renders
+            }
+            engine.renderViewports([vpId]);
+            setLoadStatus(`3D Volume Rendering ready (${imageIds.length} slices · ${vrPreset})`);
+          });
+
+          await setVolumesForViewports(engine, [{ volumeId }], [vpId]);
+          if (cancelled) return;
+
+          try {
+            const vp = engine.getViewport(vpId) as Types.IVolumeViewport | undefined;
+            vp?.setProperties({ preset: vrPreset }, volumeId);
+            vp?.resetCamera();
+          } catch {
+            // Keep default transfer function if WebGL preset is unavailable
+          }
+          engine.renderViewports([vpId]);
         }
       } catch (err) {
         if (!cancelled) {
@@ -720,6 +806,21 @@ export function DicomWorkspace({
   useEffect(() => {
     applyActiveTool(toolGroupId, toolMode, viewMode);
   }, [toolGroupId, toolMode, viewMode]);
+
+  useEffect(() => {
+    if (viewMode !== 'vr' || !engineRef.current || !series) return;
+    const engine = engineRef.current;
+    const volumeId = `cornerstoneStreamingImageVolume:${series.series_instance_uid}`;
+    const vp = engine.getViewport('VR_3D') as Types.IVolumeViewport | undefined;
+    if (!vp) return;
+    try {
+      vp.setProperties({ preset: vrPreset }, volumeId);
+      vp.render();
+      setLoadStatus(`3D Volume Rendering ready (${vrPreset})`);
+    } catch {
+      // ignore if volume is still streaming
+    }
+  }, [vrPreset, viewMode, series?.series_instance_uid]);
 
   useEffect(() => {
     if (viewMode !== 'mpr' || !engineRef.current || !series) return;
@@ -1564,6 +1665,20 @@ export function DicomWorkspace({
     [series?.modality],
   );
 
+  const matchedProtocol = useMemo(
+    () => (series ? matchHangingProtocol(series) : null),
+    [series],
+  );
+  const applicableProtocols = useMemo(
+    () => (series ? getApplicableProtocols(series) : []),
+    [series],
+  );
+  const vrPresets = useMemo(
+    () => getVolume3dPresetsForModality(series?.modality),
+    [series?.modality],
+  );
+  const pendingWindowPresetRef = useRef<string | null>(null);
+
   const handlePreset = useCallback(
     (id: string) => {
       setPresetId(id);
@@ -1600,6 +1715,20 @@ export function DicomWorkspace({
 
   const handleResetView = useCallback(() => {
     if (!engineRef.current) return;
+    if (viewMode === 'vr' && series) {
+      const vp = engineRef.current.getViewport('VR_3D') as Types.IVolumeViewport | undefined;
+      if (vp) {
+        const volumeId = `cornerstoneStreamingImageVolume:${series.series_instance_uid}`;
+        vp.resetCamera();
+        try {
+          vp.setProperties({ preset: vrPreset }, volumeId);
+        } catch {
+          // ignore if volume not loaded yet
+        }
+        vp.render();
+      }
+      return;
+    }
     setPresetId('auto');
     for (const vpId of viewportIdsRef.current) {
       const vp = engineRef.current.getViewport(vpId) as
@@ -1625,7 +1754,56 @@ export function DicomWorkspace({
       }
       vp?.render();
     }
-  }, [series, compareSeries]);
+  }, [series, compareSeries, viewMode, vrPreset]);
+
+  useEffect(() => {
+    const pendingId = pendingWindowPresetRef.current;
+    if (!pendingId || !series || frames.length === 0) return;
+    const timer = setTimeout(() => {
+      if (engineRef.current) {
+        handlePreset(pendingId);
+        pendingWindowPresetRef.current = null;
+      }
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [viewMode, series, frames.length, handlePreset]);
+
+  const handleApplyProtocol = useCallback(
+    (protocolIdToApply?: string) => {
+      const targetId = protocolIdToApply ?? selectedProtocolId;
+      const proto =
+        applicableProtocols.find((p) => p.id === targetId) ?? matchedProtocol;
+      if (!proto) return;
+
+      setSelectedProtocolId(proto.id);
+      if (proto.mprProjection) {
+        setMprProjectionMode(proto.mprProjection);
+      }
+      if (proto.vrPreset) {
+        setVrPreset(proto.vrPreset);
+      }
+      setSegOverlayEnabled(proto.enableSegOverlay && segmentations.length > 0);
+      setShowReports(proto.openReportsDrawer && srSiblingSeries.length > 0);
+
+      if (proto.viewMode !== viewMode) {
+        pendingWindowPresetRef.current = proto.windowPresetId;
+        setPresetId(proto.windowPresetId);
+        setViewMode(proto.viewMode);
+      } else {
+        handlePreset(proto.windowPresetId);
+      }
+      setProtocolStatus(`Applied ${proto.name}`);
+    },
+    [
+      selectedProtocolId,
+      applicableProtocols,
+      matchedProtocol,
+      segmentations.length,
+      srSiblingSeries.length,
+      viewMode,
+      handlePreset,
+    ],
+  );
 
   const handleSliceChange = useCallback(
     async (nextIdx: number) => {
@@ -1896,6 +2074,15 @@ export function DicomWorkspace({
           <button
             type="button"
             className="btn"
+            disabled={!series.is_volumetric}
+            aria-pressed={viewMode === 'vr'}
+            onClick={() => setViewMode('vr')}
+          >
+            3D VR
+          </button>
+          <button
+            type="button"
+            className="btn"
             disabled={compareCandidates.length === 0}
             aria-pressed={viewMode === 'compare'}
             onClick={() => setViewMode('compare')}
@@ -2047,6 +2234,71 @@ export function DicomWorkspace({
       >
         {wadoCopyStatus}
       </div>
+
+      {matchedProtocol && (
+        <div
+          className="compare-bar protocol-bar"
+          role="region"
+          aria-label="Hanging Protocol Controls"
+        >
+          <div className="compare-picker-group">
+            <span className="protocol-pill">Protocol: {matchedProtocol.name}</span>
+            <label htmlFor="hanging-protocol-select">Hanging Protocol</label>
+            <select
+              id="hanging-protocol-select"
+              name="hanging_protocol"
+              className="compare-select"
+              value={selectedProtocolId}
+              onChange={(e) => setSelectedProtocolId(e.target.value)}
+            >
+              {applicableProtocols.map((proto) => (
+                <option key={proto.id} value={proto.id}>
+                  {proto.name} ({proto.viewMode.toUpperCase()})
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => handleApplyProtocol()}
+            >
+              Apply Protocol
+            </button>
+          </div>
+          {protocolStatus && <span className="protocol-status-note">{protocolStatus}</span>}
+        </div>
+      )}
+
+      {viewMode === 'vr' && (
+        <div
+          className="compare-bar mpr-projection-bar"
+          role="region"
+          aria-label="3D Volume Rendering Controls"
+        >
+          <div className="compare-picker-group">
+            <label htmlFor="vr-preset-select">VR Transfer Preset</label>
+            <select
+              id="vr-preset-select"
+              name="vr_preset"
+              className="compare-select"
+              value={vrPreset}
+              onChange={(e) => setVrPreset(e.target.value as Volume3dPresetId)}
+            >
+              {vrPresets.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+            <button type="button" className="btn" onClick={handleResetView}>
+              Reset 3D Camera
+            </button>
+          </div>
+          <span className="mpr-slab-readout">
+            Drag: Trackball Rotate · Right-Drag: Zoom · Middle-Drag: Pan
+          </span>
+        </div>
+      )}
 
       {viewMode === 'mpr' && (
         <div
@@ -2293,6 +2545,21 @@ export function DicomWorkspace({
                 {syncScroll
                   ? `Sync: ${getCompareSyncBasis(frames, compareFrames, sliceIndex) === 'ipp_z' ? 'z-mm' : 'ratio'}`
                   : 'Independent'}
+              </div>
+            </div>
+          </div>
+        ) : viewMode === 'vr' ? (
+          <div className="viewport-stage mode-vr">
+            <div className="viewport-cell">
+              <div
+                ref={vrElRef}
+                role="region"
+                className="viewport-canvas-host"
+                aria-label="3D Volume Rendering Viewport"
+                onContextMenu={(e) => e.preventDefault()}
+              />
+              <div className="viewport-hud">
+                3D VR · {getVolume3dPresetLabel(vrPreset)} ({vrPreset}) · Trackball Rotate
               </div>
             </div>
           </div>
