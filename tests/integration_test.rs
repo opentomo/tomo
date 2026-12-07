@@ -6675,6 +6675,7 @@ async fn test_v011_deid_zip_export_series_archive_and_wado_thumbnails() {
             salt: "research-export-salt".to_string(),
             uid_root: "2.25".to_string(),
             keep_study_date_year: true,
+            ..DeidConfig::default()
         },
         ..ServerConfig::default()
     };
@@ -8718,4 +8719,203 @@ async fn test_api_docs_self_contained_explorer_is_public_and_cdn_free() {
     let spec: serde_json::Value =
         serde_json::from_slice(&spec_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(spec["paths"]["/api/docs"]["get"]["x-required-role"], "public");
+}
+
+#[tokio::test]
+async fn test_deid_profiles_longitudinal_safe_private_and_preview_api() {
+    use dicom_lance::deid::{shift_dicom_date, DeidProfile};
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+    let metrics = Arc::new(AppMetrics::new());
+    let read_tok = "deid-read-tok";
+    let ann_tok = "deid-ann-tok";
+    let admin_tok = "deid-admin-tok";
+
+    let cfg = ServerConfig {
+        read_tokens: vec![read_tok.to_string()],
+        annotate_tokens: vec![ann_tok.to_string()],
+        admin_tokens: vec![admin_tok.to_string()],
+        deid: DeidConfig::enabled_with_salt("site-longitudinal-salt")
+            .with_profile(DeidProfile::RetainLongitudinalDates),
+        ..ServerConfig::default()
+    };
+    let app = build_router_with_metrics(store, None, cfg, metrics);
+
+    // 1. /api/stats exposes deid_profile
+    let stats_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stats_res.status(), StatusCode::OK);
+    let stats_json: serde_json::Value =
+        serde_json::from_slice(&stats_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(stats_json["deidentify_enabled"], true);
+    assert_eq!(stats_json["deid_profile"], "retain_longitudinal_dates");
+
+    // 2. RBAC blocks read and annotate callers from /api/deid/preview
+    for tok in [read_tok, ann_tok] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/deid/preview")
+                    .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"dicom_json":{"00100010":{"vr":"PN","Value":[{"Alphabetic":"Doe^Jane"}]}}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    // 3. RetainLongitudinalDates shifts StudyDate across two visits by identical patient offset
+    let sample_baseline = serde_json::json!({
+        "00100020": { "vr": "LO", "Value": ["PAT-LONG-42"] },
+        "00100010": { "vr": "PN", "Value": [{"Alphabetic": "Doe^Jane"}] },
+        "00100040": { "vr": "CS", "Value": ["F"] },
+        "00080020": { "vr": "DA", "Value": ["20240228"] },
+        "00080070": { "vr": "LO", "Value": ["SIEMENS"] },
+        "00080080": { "vr": "LO", "Value": ["General Hospital"] },
+        "0020000D": { "vr": "UI", "Value": ["1.2.826.0.1.500.1"] }
+    });
+    let sample_followup = serde_json::json!({
+        "00100020": { "vr": "LO", "Value": ["PAT-LONG-42"] },
+        "00100010": { "vr": "PN", "Value": [{"Alphabetic": "Doe^Jane"}] },
+        "00080020": { "vr": "DA", "Value": ["20240305"] },
+        "0020000D": { "vr": "UI", "Value": ["1.2.826.0.1.500.2"] }
+    });
+
+    let p1_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/deid/preview")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "dicom_json": sample_baseline,
+                        "profile": "retain_longitudinal_dates"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p1_res.status(), StatusCode::OK);
+    let p1: serde_json::Value =
+        serde_json::from_slice(&p1_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(p1["profile"], "retain_longitudinal_dates");
+    assert_eq!(p1["date_strategy"], "shift_longitudinal");
+    let shifted_d1 = p1["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["tag"] == "00080020")
+        .unwrap()["after"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(shifted_d1, "20240228");
+
+    let p2_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/deid/preview")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "dicom_json": sample_followup,
+                        "profile": "retain_longitudinal_dates"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p2_res.status(), StatusCode::OK);
+    let p2: serde_json::Value =
+        serde_json::from_slice(&p2_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let shifted_d2 = p2["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["tag"] == "00080020")
+        .unwrap()["after"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(shift_dicom_date(&shifted_d1, 6).unwrap(), shifted_d2);
+
+    // 4. research_custom honors keep_tags & remove_tags overrides + OpenAPI documents /api/deid/preview
+    let custom_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/deid/preview")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "dicom_json": sample_baseline,
+                        "profile": "research_custom",
+                        "date_strategy": "generalize_year",
+                        "keep_tags": ["00100040"],
+                        "remove_tags": ["00080070"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(custom_res.status(), StatusCode::OK);
+    let custom: serde_json::Value =
+        serde_json::from_slice(&custom_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let sex_entry = custom["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["tag"] == "00100040")
+        .unwrap();
+    assert_eq!(sex_entry["action"], "retained");
+    assert_eq!(sex_entry["after"], "F");
+    let mfg_entry = custom["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["tag"] == "00080070")
+        .unwrap();
+    assert_eq!(mfg_entry["action"], "removed");
+
+    let spec_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/openapi.json")
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let spec: serde_json::Value =
+        serde_json::from_slice(&spec_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(spec["paths"]["/api/deid/preview"].is_object());
 }

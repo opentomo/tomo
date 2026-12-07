@@ -49,6 +49,14 @@ spec:
               value: {{ .Values.allowDirectoryIngest | quote }}
             - name: DEIDENTIFY
               value: {{ .Values.deidentify.enabled | quote }}
+            {{- if .Values.deidentify.profile }}
+            - name: DEID_PROFILE
+              value: {{ .Values.deidentify.profile | quote }}
+            {{- end }}
+            {{- if .Values.deidentify.policyPath }}
+            - name: DEID_POLICY
+              value: {{ .Values.deidentify.policyPath | quote }}
+            {{- end }}
             {{- if .Values.corsOrigins }}
             - name: CORS_ORIGINS
               value: {{ .Values.corsOrigins | quote }}

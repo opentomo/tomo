@@ -91,6 +91,7 @@ jobs:
           helm template dicom-lance deploy/helm/dicom-lance --set webhooks.url=https://ai.example.org/hook --set webhooks.secret=hook-secret | grep -q 'WEBHOOK_URL'
           helm template dicom-lance deploy/helm/dicom-lance --set webhooks.url=https://ai.example.org/hook --set webhooks.secret=hook-secret | grep -q 'WEBHOOK_EVENTS'
           helm template dicom-lance deploy/helm/dicom-lance --set webhooks.url=https://ai.example.org/hook --set webhooks.secret=hook-secret | grep -q 'WEBHOOK_SECRET'
+          helm template dicom-lance deploy/helm/dicom-lance --set deidentify.profile=retain_longitudinal_dates | grep -q 'DEID_PROFILE'
 
       - name: Validate Docker Compose (default, MinIO S3 profile, and OHIF v3 example)
         run: |

@@ -16,7 +16,10 @@ use dicom_lance::codecs::{
     encode_rle_lossless_frame, negotiate_wado_accept, NegotiatedTransferSyntax,
     TS_DEFLATED_IMAGE_FRAME, TS_EXPLICIT_VR_LE, TS_IMPLICIT_VR_LE, TS_RLE_LOSSLESS,
 };
-use dicom_lance::deid::DeidConfig;
+use dicom_lance::deid::{
+    parse_dicom_tag_hex, shift_dicom_date, DeidConfig, DeidDateStrategy, DeidPolicyFile,
+    DeidProfile,
+};
 use dicom_lance::dicom_ingest::{
     decode_query_image_to_frame, extract_sr_text, parse_dicom_instances, render_thumbnail_png,
     slice_normal_projection,
@@ -3328,4 +3331,93 @@ fn prop_webhook_hmac_and_validation_invariants(tc: TestCase) {
     let wildcard_events = validate_webhook_events(&["*".to_string()]).unwrap();
     assert_eq!(wildcard_events.len(), SUPPORTED_WEBHOOK_EVENTS.len());
     assert!(validate_webhook_events(&["unknown.event".to_string()]).is_err());
+}
+
+#[hegel::test]
+fn prop_deid_profiles_longitudinal_dates_and_safe_private_invariants(tc: TestCase) {
+    let salt1 = tc.draw(gs::from_regex(r"[A-Za-z0-9_-]{4,20}"));
+    let salt2 = tc.draw(gs::from_regex(r"[A-Za-z0-9_-]{4,20}"));
+    tc.assume(salt1 != salt2);
+    let pid = tc.draw(gs::from_regex(r"PAT-[A-Z0-9]{4,10}"));
+
+    let cfg_long =
+        DeidConfig::enabled_with_salt(&salt1).with_profile(DeidProfile::RetainLongitudinalDates);
+    let shift1 = cfg_long.patient_date_shift_days(&pid);
+    assert!(shift1 != 0 && (-365..=365).contains(&shift1));
+    assert_eq!(cfg_long.patient_date_shift_days(&pid), shift1);
+
+    let y = tc.draw(gs::integers::<u16>().min_value(1940).max_value(2050));
+    let m = tc.draw(gs::integers::<u8>().min_value(1).max_value(12));
+    let d = tc.draw(gs::integers::<u8>().min_value(1).max_value(28));
+    let date_raw = format!("{y:04}{m:02}{d:02}");
+    let shifted = shift_dicom_date(&date_raw, shift1).unwrap();
+    assert_eq!(shift_dicom_date(&shifted, -shift1), Some(date_raw.clone()));
+
+    let delta_study = tc.draw(gs::integers::<i32>().min_value(1).max_value(90));
+    let date_followup = shift_dicom_date(&date_raw, delta_study).unwrap();
+    let shifted_followup = shift_dicom_date(&date_followup, shift1).unwrap();
+    assert_eq!(
+        shift_dicom_date(&shifted, delta_study),
+        Some(shifted_followup)
+    );
+
+    let g = tc.draw(gs::integers::<u16>());
+    let e = tc.draw(gs::integers::<u16>());
+    assert_eq!(
+        parse_dicom_tag_hex(&format!("({g:04X},{e:04X})")).unwrap(),
+        Tag(g, e)
+    );
+    assert_eq!(
+        parse_dicom_tag_hex(&format!("{g:04x}{e:04x}")).unwrap(),
+        Tag(g, e)
+    );
+
+    // Verify safe private blocks survive RetainSafePrivate while unknown private tags strip
+    let mut obj = InMemDicomObject::new_empty();
+    put_str(&mut obj, tags::PATIENT_ID, VR::LO, &pid);
+    obj.put_element(DataElement::new(
+        Tag(0x0019, 0x0010),
+        VR::LO,
+        PrimitiveValue::from("TOMO_RESEARCH"),
+    ));
+    obj.put_element(DataElement::new(
+        Tag(0x0019, 0x1001),
+        VR::LO,
+        PrimitiveValue::from("SafeScore=0.92"),
+    ));
+    obj.put_element(DataElement::new(
+        Tag(0x0029, 0x0010),
+        VR::LO,
+        PrimitiveValue::from("UNTRUSTED_CREATOR"),
+    ));
+    obj.put_element(DataElement::new(
+        Tag(0x0029, 0x1002),
+        VR::LO,
+        PrimitiveValue::from("SensitiveRaw"),
+    ));
+
+    let mut safe_obj = obj.clone();
+    let cfg_safe = DeidConfig::enabled_with_salt(&salt2).with_profile(DeidProfile::RetainSafePrivate);
+    cfg_safe.deidentify_dataset(&mut safe_obj, true);
+    assert!(safe_obj.element_opt(Tag(0x0019, 0x0010)).unwrap().is_some());
+    assert!(safe_obj.element_opt(Tag(0x0019, 0x1001)).unwrap().is_some());
+    assert!(safe_obj.element_opt(Tag(0x0029, 0x0010)).unwrap().is_none());
+    assert!(safe_obj.element_opt(Tag(0x0029, 0x1002)).unwrap().is_none());
+
+    let mut basic_obj = obj;
+    let cfg_basic = DeidConfig::enabled_with_salt(&salt2);
+    cfg_basic.deidentify_dataset(&mut basic_obj, true);
+    assert!(basic_obj.element_opt(Tag(0x0019, 0x1001)).unwrap().is_none());
+
+    // Research custom policy parsing preserves explicit keep_tags/remove_tags overrides
+    let policy = DeidPolicyFile::from_json_str(
+        r#"{"profile":"research_custom","date_strategy":"retain","keep_tags":["00100040"],"remove_tags":["00080070"]}"#,
+    )
+    .unwrap();
+    let mut cfg_custom = DeidConfig::enabled_with_salt(&salt1);
+    policy.apply_to_config(&mut cfg_custom).unwrap();
+    assert_eq!(cfg_custom.profile, DeidProfile::ResearchCustom);
+    assert_eq!(cfg_custom.date_strategy, DeidDateStrategy::Retain);
+    assert_eq!(cfg_custom.keep_tags, vec![Tag(0x0010, 0x0040)]);
+    assert_eq!(cfg_custom.remove_tags, vec![Tag(0x0008, 0x0070)]);
 }

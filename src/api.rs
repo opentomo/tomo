@@ -36,7 +36,7 @@ use crate::codecs::{
     negotiate_wado_accept, transcode_frame_bytes_for_wado, validate_wado_transcode_params,
     NegotiatedTransferSyntax, SUPPORTED_WADO_TRANSFER_SYNTAXES,
 };
-use crate::deid::DeidConfig;
+use crate::deid::{DeidConfig, DeidDateStrategy, DeidPolicyFile, DeidProfile};
 use crate::dicom_ingest::{
     decode_query_image_to_frame, parse_dicom_instances, parse_dicom_instances_with_deid,
     IngestError, MAX_QUERY_IMAGE_BYTES,
@@ -525,6 +525,7 @@ pub struct ApiStatsResponse {
     #[serde(flatten)]
     pub stats: StoreStats,
     pub deidentify_enabled: bool,
+    pub deid_profile: String,
     pub auth_enabled: bool,
     pub oidc_enabled: bool,
     pub rbac_enabled: bool,
@@ -638,6 +639,7 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
         .route("/api/openapi.json", get(get_openapi))
         .route("/api/stats", get(get_stats))
         .route("/api/audit", get(get_audit))
+        .route("/api/deid/preview", post(preview_deid))
         .route("/api/webhooks", get(list_webhooks).post(create_webhook))
         .route("/api/webhooks/{id}", delete(delete_webhook))
         .route("/api/webhooks/{id}/test", post(test_webhook))
@@ -847,6 +849,7 @@ fn build_api_stats_response(
     ApiStatsResponse {
         stats,
         deidentify_enabled: cfg.deid.enabled,
+        deid_profile: cfg.deid.profile.as_str().to_string(),
         auth_enabled: cfg.auth_enabled(),
         oidc_enabled: cfg.oidc.is_some(),
         rbac_enabled: cfg.rbac_enabled(),
@@ -892,6 +895,70 @@ async fn get_audit(
 ) -> impl IntoResponse {
     let report = state.audit.read_tail_and_verify(query.limit.unwrap_or(100));
     Json(report)
+}
+
+#[derive(Debug, Deserialize)]
+struct DeidPreviewRequest {
+    #[serde(default)]
+    dicom_json: Option<serde_json::Value>,
+    #[serde(default)]
+    study_uid: Option<String>,
+    #[serde(default)]
+    series_uid: Option<String>,
+    #[serde(default)]
+    profile: Option<DeidProfile>,
+    #[serde(default)]
+    date_strategy: Option<DeidDateStrategy>,
+    #[serde(default)]
+    salt: Option<String>,
+    #[serde(default)]
+    keep_study_date_year: Option<bool>,
+    #[serde(default)]
+    keep_tags: Vec<String>,
+    #[serde(default)]
+    remove_tags: Vec<String>,
+    #[serde(default)]
+    retain_safe_private_creators: Vec<String>,
+}
+
+async fn preview_deid(
+    State(state): State<AppState>,
+    Json(req): Json<DeidPreviewRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let mut cfg = state.config.deid.clone();
+    if let Some(salt) = req.salt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cfg.salt = salt.to_string();
+    }
+    let policy = DeidPolicyFile {
+        profile: req.profile,
+        date_strategy: req.date_strategy,
+        keep_study_date_year: req.keep_study_date_year,
+        keep_tags: req.keep_tags,
+        remove_tags: req.remove_tags,
+        retain_safe_private_creators: req.retain_safe_private_creators,
+    };
+    policy.apply_to_config(&mut cfg).map_err(ApiError::BadRequest)?;
+
+    let sample_json = if let Some(raw) = req.dicom_json {
+        raw
+    } else if let (Some(study_uid), Some(series_uid)) = (req.study_uid.as_deref(), req.series_uid.as_deref()) {
+        let instances = state
+            .store
+            .get_series_wado_metadata(study_uid, series_uid)
+            .await?;
+        instances.into_iter().next().ok_or_else(|| {
+            ApiError::NotFound(format!("series not found: {study_uid}/{series_uid}"))
+        })?
+    } else {
+        return Err(ApiError::BadRequest(
+            "provide either dicom_json object or both study_uid and series_uid".to_string(),
+        ));
+    };
+
+    let report = cfg
+        .preview_dicom_json(&sample_json)
+        .map_err(ApiError::BadRequest)?;
+    Ok(Json(report))
 }
 
 #[derive(Debug, Deserialize)]

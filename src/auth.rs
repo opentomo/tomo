@@ -117,6 +117,7 @@ pub fn required_role_for_request(method: &Method, path: &str) -> Role {
     }
 
     if path == "/api/audit"
+        || path == "/api/deid/preview"
         || path == "/api/webhooks"
         || path.starts_with("/api/webhooks/")
         || path.starts_with("/api/maintenance/")

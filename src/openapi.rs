@@ -94,6 +94,18 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/deid/preview",
+        json!({
+            "post": op(
+                "Dry-run preview PS3.15 de-identification diff over DICOM+JSON or a stored series",
+                "admin",
+                &["Security"],
+                None,
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/webhooks",
         json!({
             "get": op("List configured pipeline webhook targets and recent delivery attempts", "admin", &["Webhooks"], None),

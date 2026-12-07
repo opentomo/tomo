@@ -7,7 +7,7 @@ use crate::api::{
 };
 use crate::audit::AuditSink;
 use crate::auth::{OidcConfig, Role};
-use crate::deid::DeidConfig;
+use crate::deid::{DeidConfig, DeidPolicyFile, DeidProfile};
 use crate::dimse::{
     build_dimse_tls_acceptor, build_dimse_tls_connector, parse_move_destinations,
     serve_dimse_scp_with_audit_and_shutdown, validate_ae_title, DimseConfig,
@@ -194,7 +194,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --webhook-url <URL>        Register signed event webhook endpoint (repeatable)\n  \
                        --webhook-secret <SECRET>  Shared HMAC-SHA256 signing secret for CLI webhooks\n  \
                        --webhook-events <LIST>    Comma-separated webhook events (default: all study/SR/retention)\n  \
-                       --deidentify               Enable PS3.15 Basic Profile de-identification on ingest\n  \
+                       --deidentify               Enable PS3.15 de-identification on ingest\n  \
+                       --deidentify-salt <SALT>   HMAC/UID salt for deterministic de-identification\n  \
+                       --deid-profile <PROFILE>   PS3.15 profile (basic, retain_longitudinal_dates, retain_safe_private, research_custom)\n  \
+                       --deid-policy <PATH>       Optional JSON policy file defining custom keep/remove tags & private creators\n  \
                        -V, --version              Print version and exit\n  \
                        -h, --help                 Print help and exit",
                     env!("CARGO_PKG_VERSION")
@@ -317,6 +320,15 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut deid_salt = std::env::var("DEIDENTIFY_SALT")
         .ok()
         .filter(|s| !s.trim().is_empty());
+    let mut deid_profile_raw = std::env::var("DEID_PROFILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut deid_policy_path = std::env::var("DEID_POLICY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     let mut allow_dir_ingest_override = parse_bool_env("ALLOW_DIRECTORY_INGEST");
     let mut dimse_host: Option<IpAddr> = std::env::var("DIMSE_HOST")
         .ok()
@@ -557,6 +569,20 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+            "--deid-profile" => {
+                if let Some(v) = args.next() {
+                    if !v.trim().is_empty() {
+                        deid_profile_raw = Some(v);
+                    }
+                }
+            }
+            "--deid-policy" => {
+                if let Some(v) = args.next() {
+                    if !v.trim().is_empty() {
+                        deid_policy_path = Some(PathBuf::from(v));
+                    }
+                }
+            }
             "--allow-directory-ingest" => {
                 allow_dir_ingest_override = Some(true);
             }
@@ -697,11 +723,18 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let allow_directory_ingest = allow_dir_ingest_override.unwrap_or_else(|| host.is_loopback());
 
     let default_deid = DeidConfig::default();
-    let deid = DeidConfig {
+    let mut deid = DeidConfig {
         enabled: deid_enabled,
         salt: deid_salt.unwrap_or(default_deid.salt),
         ..default_deid
     };
+    if let Some(profile_str) = deid_profile_raw {
+        deid = deid.with_profile(DeidProfile::parse(&profile_str)?);
+    }
+    if let Some(policy_path) = deid_policy_path {
+        let policy = DeidPolicyFile::load_from_path(&policy_path)?;
+        policy.apply_to_config(&mut deid)?;
+    }
 
     if !static_dir.exists() {
         let crate_dist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web/dist");
@@ -881,6 +914,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         cors_allowlist_count = server_config.cors_origins.len(),
         allow_directory_ingest = server_config.allow_directory_ingest,
         deidentify_enabled = server_config.deid.enabled,
+        deid_profile = server_config.deid.profile.as_str(),
         dimse_port = ?server_config.dimse_port,
         dimse_ae_title = ?server_config.dimse_ae_title,
         dimse_tls_enabled = server_config.dimse_tls_enabled,
