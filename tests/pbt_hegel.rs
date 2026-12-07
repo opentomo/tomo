@@ -37,6 +37,7 @@ use dicom_lance::export::{
     escape_csv_field, format_cohort_ndjson, format_series_cohort_csv, negotiate_cohort_format,
     parse_csv_records_rfc4180, parse_csv_row_rfc4180, CohortFormat,
 };
+use dicom_lance::fhir::{dicom_date_to_fhir, match_fhir_date_param};
 use dicom_lance::jobs::{JobCancelError, JobKind, JobManager, JobStatus};
 use dicom_lance::metrics::{
     classify_http_route, escape_prom_label_value, AppMetrics, LATENCY_BUCKETS_SECS,
@@ -3527,4 +3528,21 @@ fn pbt_nifti_volume_and_seg_roundtrip(tc: TestCase) {
     assert_eq!(res.seg_frames_written, 1);
     let parsed = parse_dicom_instances(&[Bytes::from(seg_dcm)]).unwrap();
     assert_eq!(parsed[0].series.modality, "SEG");
+}
+
+#[hegel::test(test_cases = 30)]
+fn pbt_fhir_date_mapping_and_range_operators(tc: TestCase) {
+    let year = tc.draw(gs::integers::<u16>().min_value(1990).max_value(2035));
+    let month = tc.draw(gs::integers::<u8>().min_value(1).max_value(12));
+    let day = tc.draw(gs::integers::<u8>().min_value(1).max_value(28));
+    let ymd = format!("{year:04}{month:02}{day:02}");
+    let iso = dicom_date_to_fhir(&ymd).expect("valid FHIR date");
+    assert_eq!(iso, format!("{year:04}-{month:02}-{day:02}"));
+
+    assert!(match_fhir_date_param(&ymd, &iso).unwrap());
+    assert!(match_fhir_date_param(&ymd, &format!("ge{year:04}")).unwrap());
+    assert!(match_fhir_date_param(&ymd, &format!("le{year:04}")).unwrap());
+    assert!(!match_fhir_date_param(&ymd, &format!("ne{year:04}")).unwrap());
+    assert!(match_fhir_date_param(&ymd, &format!("eq{year:04}-{month:02}")).unwrap());
+    assert!(!match_fhir_date_param(&ymd, "gt2099-12-31").unwrap());
 }

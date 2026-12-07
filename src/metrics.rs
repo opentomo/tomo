@@ -53,7 +53,12 @@ pub fn classify_http_route(path: &str) -> &'static str {
         "/dicomweb/studies" => "/dicomweb/studies",
         "/dicomweb/series" => "/dicomweb/series",
         "/dicomweb/instances" => "/dicomweb/instances",
+        "/fhir/metadata" => "/fhir/metadata",
+        "/fhir/ImagingStudy" => "/fhir/ImagingStudy",
+        "/fhir/DiagnosticReport" => "/fhir/DiagnosticReport",
         "/wado" => "/wado",
+        p if p.starts_with("/fhir/ImagingStudy/") => "/fhir/ImagingStudy/{id}",
+        p if p.starts_with("/fhir/DiagnosticReport/") => "/fhir/DiagnosticReport/{id}",
         p if p.starts_with("/api/jobs/") => {
             if p.ends_with("/cancel") {
                 "/api/jobs/{id}/cancel"
@@ -230,6 +235,7 @@ pub struct AppMetrics {
     webhook_deliveries: RwLock<BTreeMap<(String, &'static str), u64>>,
     nifti_exports_total: AtomicU64,
     nifti_seg_imports_total: AtomicU64,
+    fhir_requests_total: AtomicU64,
 }
 
 impl Default for AppMetrics {
@@ -267,6 +273,7 @@ impl AppMetrics {
             webhook_deliveries: RwLock::new(BTreeMap::new()),
             nifti_exports_total: AtomicU64::new(0),
             nifti_seg_imports_total: AtomicU64::new(0),
+            fhir_requests_total: AtomicU64::new(0),
         }
     }
 
@@ -394,6 +401,10 @@ impl AppMetrics {
 
     pub fn record_nifti_seg_import(&self) {
         self.nifti_seg_imports_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_fhir_request(&self) {
+        self.fhir_requests_total.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Renders all counters, gauges, and latency histograms in Prometheus text exposition format (`0.0.4`).
@@ -720,6 +731,17 @@ impl AppMetrics {
             out,
             "dicom_lance_nifti_seg_imports_total {}",
             self.nifti_seg_imports_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_fhir_requests_total Total HL7 FHIR R4 API requests handled."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_fhir_requests_total counter");
+        let _ = writeln!(
+            out,
+            "dicom_lance_fhir_requests_total {}",
+            self.fhir_requests_total.load(Ordering::Relaxed)
         );
 
         if let Some(st) = stats {

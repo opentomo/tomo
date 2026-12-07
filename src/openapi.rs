@@ -509,6 +509,63 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/fhir/metadata",
+        json!({ "get": op("HL7 FHIR R4 CapabilityStatement for ImagingStudy & DiagnosticReport bridge", "read", &["FHIR R4"], None) }),
+    );
+    add_path(
+        &mut paths,
+        "/fhir/ImagingStudy",
+        json!({
+            "get": op(
+                "HL7 FHIR R4 search ImagingStudy resources mapped from Lance studies with WADO-RS Endpoint links",
+                "read",
+                &["FHIR R4"],
+                Some(json!({
+                    "parameters": [
+                        { "name": "patient", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "modality", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "started", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "identifier", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "_count", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200 } },
+                        { "name": "_offset", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } }
+                    ]
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/fhir/ImagingStudy/{id}",
+        json!({ "get": op("HL7 FHIR R4 read ImagingStudy resource by StudyInstanceUID", "read", &["FHIR R4"], None) }),
+    );
+    add_path(
+        &mut paths,
+        "/fhir/DiagnosticReport",
+        json!({
+            "get": op(
+                "HL7 FHIR R4 search DiagnosticReport resources mapped from DICOM Structured Reports (SR)",
+                "read",
+                &["FHIR R4"],
+                Some(json!({
+                    "parameters": [
+                        { "name": "patient", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "imaging_study", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "study", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "date", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "_count", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200 } },
+                        { "name": "_offset", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } }
+                    ]
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/fhir/DiagnosticReport/{id}",
+        json!({ "get": op("HL7 FHIR R4 read DiagnosticReport resource by SR SeriesInstanceUID or StudyInstanceUID", "read", &["FHIR R4"], None) }),
+    );
+    add_path(
+        &mut paths,
         "/wado",
         json!({
             "get": op(

@@ -45,6 +45,10 @@ use crate::export::{
     format_cohort_ndjson, format_frames_cohort_csv, format_series_cohort_csv,
     negotiate_cohort_format, CohortFormat,
 };
+use crate::fhir::{
+    build_capability_statement, build_diagnostic_report, build_imaging_study,
+    build_searchset_bundle, fhir_operation_outcome, match_fhir_date_param, FHIR_JSON_CONTENT_TYPE,
+};
 use crate::jobs::{JobCancelError, JobKind, JobManager};
 use crate::metrics::{
     audit_auth_failure, audit_auth_forbidden, audit_bulk_tags_updated, audit_cohort_export,
@@ -781,6 +785,11 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
             "/dicomweb/studies/{study}/series/{series}/instances/{sop}/frames/{frames}/rendered",
             get(wado_frames_rendered),
         )
+        .route("/fhir/metadata", get(fhir_metadata))
+        .route("/fhir/ImagingStudy", get(fhir_search_imaging_studies))
+        .route("/fhir/ImagingStudy/{id}", get(fhir_get_imaging_study))
+        .route("/fhir/DiagnosticReport", get(fhir_search_diagnostic_reports))
+        .route("/fhir/DiagnosticReport/{id}", get(fhir_get_diagnostic_report))
         .route("/wado", get(wado_uri_retrieve))
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
         .route_layer(middleware::from_fn_with_state(
@@ -4020,6 +4029,247 @@ async fn run_sql_query(
     } else {
         Ok(Json(result).into_response())
     }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct FhirImagingStudyQuery {
+    patient: Option<String>,
+    modality: Option<String>,
+    started: Option<String>,
+    identifier: Option<String>,
+    _count: Option<usize>,
+    _offset: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct FhirDiagnosticReportQuery {
+    patient: Option<String>,
+    imaging_study: Option<String>,
+    study: Option<String>,
+    date: Option<String>,
+    _count: Option<usize>,
+    _offset: Option<usize>,
+}
+
+fn fhir_json_response(status: StatusCode, payload: serde_json::Value) -> Result<Response, ApiError> {
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, FHIR_JSON_CONTENT_TYPE)
+        .body(Body::from(serde_json::to_vec(&payload).unwrap_or_default()))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+fn matches_fhir_patient_filter(patient_id: &str, patient_name: &str, filter: Option<&str>) -> bool {
+    let Some(raw) = filter.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let clean = raw
+        .strip_prefix("Patient/")
+        .unwrap_or(raw)
+        .to_ascii_lowercase();
+    patient_id.to_ascii_lowercase().contains(&clean)
+        || patient_name.to_ascii_lowercase().contains(&clean)
+}
+
+fn matches_fhir_identifier_filter(study: &StudySummary, filter: Option<&str>) -> bool {
+    let Some(raw) = filter.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let clean = raw
+        .split('|')
+        .next_back()
+        .unwrap_or(raw)
+        .trim();
+    let stripped = clean.strip_prefix("urn:oid:").unwrap_or(clean);
+    study.study_instance_uid == stripped
+        || (!study.accession_number.is_empty()
+            && study.accession_number.eq_ignore_ascii_case(stripped))
+}
+
+async fn fhir_metadata(State(state): State<AppState>) -> Result<Response, ApiError> {
+    state.metrics.record_fhir_request();
+    fhir_json_response(
+        StatusCode::OK,
+        build_capability_statement(env!("CARGO_PKG_VERSION")),
+    )
+}
+
+async fn fhir_search_imaging_studies(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FhirImagingStudyQuery>,
+) -> Result<Response, ApiError> {
+    state.metrics.record_fhir_request();
+    let base_url = extract_request_origin(&headers).unwrap_or_default();
+    let rows = state.store.query_series_rows(None, None, None).await?;
+    let mut studies = DicomLanceStore::group_studies(rows);
+    studies.sort_by(|a, b| a.study_instance_uid.cmp(&b.study_instance_uid));
+
+    let mod_filter = query
+        .modality
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split('|').next_back().unwrap_or(s).to_ascii_uppercase());
+
+    let mut matched = Vec::new();
+    for st in &studies {
+        if !matches_fhir_patient_filter(&st.patient_id, &st.patient_name, query.patient.as_deref()) {
+            continue;
+        }
+        if !matches_fhir_identifier_filter(st, query.identifier.as_deref()) {
+            continue;
+        }
+        if let Some(m) = mod_filter.as_deref() {
+            if !st.modalities.iter().any(|sm| sm.eq_ignore_ascii_case(m)) {
+                continue;
+            }
+        }
+        if let Some(started) = query.started.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            match match_fhir_date_param(&st.study_date, started) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(msg) => {
+                    return fhir_json_response(
+                        StatusCode::BAD_REQUEST,
+                        fhir_operation_outcome("error", "invalid", &msg),
+                    );
+                }
+            }
+        }
+        let full_url = if base_url.is_empty() {
+            format!("/fhir/ImagingStudy/{}", st.study_instance_uid)
+        } else {
+            format!("{base_url}/fhir/ImagingStudy/{}", st.study_instance_uid)
+        };
+        matched.push((full_url, build_imaging_study(st, &base_url)));
+    }
+
+    let total = matched.len();
+    let offset = query._offset.unwrap_or(0).min(total);
+    let count = query._count.unwrap_or(50).clamp(1, 200);
+    let paged = matched.into_iter().skip(offset).take(count).collect();
+    fhir_json_response(StatusCode::OK, build_searchset_bundle(paged, total))
+}
+
+async fn fhir_get_imaging_study(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    state.metrics.record_fhir_request();
+    let base_url = extract_request_origin(&headers).unwrap_or_default();
+    let rows = state.store.query_series_rows(Some(&id), None, None).await?;
+    let studies = DicomLanceStore::group_studies(rows);
+    let Some(study) = studies.into_iter().next() else {
+        return fhir_json_response(
+            StatusCode::NOT_FOUND,
+            fhir_operation_outcome(
+                "error",
+                "not-found",
+                &format!("ImagingStudy/{id} not found"),
+            ),
+        );
+    };
+    fhir_json_response(StatusCode::OK, build_imaging_study(&study, &base_url))
+}
+
+async fn fhir_search_diagnostic_reports(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FhirDiagnosticReportQuery>,
+) -> Result<Response, ApiError> {
+    state.metrics.record_fhir_request();
+    let base_url = extract_request_origin(&headers).unwrap_or_default();
+    let rows = state.store.query_series_rows(None, None, None).await?;
+    let mut studies = DicomLanceStore::group_studies(rows);
+    studies.sort_by(|a, b| a.study_instance_uid.cmp(&b.study_instance_uid));
+
+    let study_filter = query
+        .imaging_study
+        .as_deref()
+        .or(query.study.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.strip_prefix("ImagingStudy/").unwrap_or(s));
+
+    let mut matched = Vec::new();
+    for st in &studies {
+        if let Some(target_study) = study_filter {
+            if st.study_instance_uid != target_study {
+                continue;
+            }
+        }
+        if !matches_fhir_patient_filter(&st.patient_id, &st.patient_name, query.patient.as_deref()) {
+            continue;
+        }
+        if let Some(date_param) = query.date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            match match_fhir_date_param(&st.study_date, date_param) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(msg) => {
+                    return fhir_json_response(
+                        StatusCode::BAD_REQUEST,
+                        fhir_operation_outcome("error", "invalid", &msg),
+                    );
+                }
+            }
+        }
+        for ser in &st.series {
+            if ser.modality.eq_ignore_ascii_case("SR") || !ser.sr_text.trim().is_empty() {
+                let full_url = if base_url.is_empty() {
+                    format!("/fhir/DiagnosticReport/{}", ser.series_instance_uid)
+                } else {
+                    format!("{base_url}/fhir/DiagnosticReport/{}", ser.series_instance_uid)
+                };
+                matched.push((full_url, build_diagnostic_report(st, ser)));
+            }
+        }
+    }
+
+    let total = matched.len();
+    let offset = query._offset.unwrap_or(0).min(total);
+    let count = query._count.unwrap_or(50).clamp(1, 200);
+    let paged = matched.into_iter().skip(offset).take(count).collect();
+    fhir_json_response(StatusCode::OK, build_searchset_bundle(paged, total))
+}
+
+async fn fhir_get_diagnostic_report(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    state.metrics.record_fhir_request();
+    let rows = state.store.query_series_rows(None, None, None).await?;
+    let studies = DicomLanceStore::group_studies(rows);
+
+    for st in &studies {
+        if let Some(sr) = st.series.iter().find(|s| {
+            s.series_instance_uid == id
+                && (s.modality.eq_ignore_ascii_case("SR") || !s.sr_text.trim().is_empty())
+        }) {
+            return fhir_json_response(StatusCode::OK, build_diagnostic_report(st, sr));
+        }
+    }
+    for st in &studies {
+        if st.study_instance_uid == id {
+            if let Some(sr) = st
+                .series
+                .iter()
+                .find(|s| s.modality.eq_ignore_ascii_case("SR") || !s.sr_text.trim().is_empty())
+            {
+                return fhir_json_response(StatusCode::OK, build_diagnostic_report(st, sr));
+            }
+        }
+    }
+
+    fhir_json_response(
+        StatusCode::NOT_FOUND,
+        fhir_operation_outcome(
+            "error",
+            "not-found",
+            &format!("DiagnosticReport/{id} not found"),
+        ),
+    )
 }
 
 async fn wado_uri_retrieve(

@@ -9115,3 +9115,181 @@ async fn test_nifti_volume_export_and_seg_import() {
     assert!(spec["paths"]["/api/studies/{study}/series/{series}/nifti"]["get"].is_object());
     assert!(spec["paths"]["/api/studies/{study}/series/{series}/segmentations/nifti"]["post"].is_object());
 }
+
+#[tokio::test]
+async fn test_fhir_r4_imaging_study_and_diagnostic_report_bridge() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DicomLanceStore::new(temp_dir.path().to_path_buf()));
+    seed_phantoms_into_store(&store).await.unwrap();
+
+    let metrics = Arc::new(AppMetrics::new());
+    let cfg = ServerConfig {
+        read_tokens: vec!["fhir-reader".to_string()],
+        ..ServerConfig::default()
+    };
+    let app = build_router_with_metrics(store, None, cfg, metrics);
+
+    // Unauthenticated request rejected (401)
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fhir/metadata")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 1. CapabilityStatement (/fhir/metadata)
+    let meta_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fhir/metadata")
+                .header(header::AUTHORIZATION, "Bearer fhir-reader")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta_res.status(), StatusCode::OK);
+    assert_eq!(
+        meta_res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(""),
+        "application/fhir+json; charset=utf-8"
+    );
+    let cap: serde_json::Value =
+        serde_json::from_slice(&meta_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(cap["resourceType"], "CapabilityStatement");
+    assert_eq!(cap["fhirVersion"], "4.0.1");
+
+    // 2. Search ImagingStudy filtered by modality & FHIR date operator
+    let search_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fhir/ImagingStudy?modality=CT&started=ge2026-01-01")
+                .header(header::AUTHORIZATION, "Bearer fhir-reader")
+                .header(header::HOST, "pacs.hospital.org")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search_res.status(), StatusCode::OK);
+    let bundle: serde_json::Value =
+        serde_json::from_slice(&search_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(bundle["resourceType"], "Bundle");
+    assert_eq!(bundle["type"], "searchset");
+    assert_eq!(bundle["total"], 1);
+    let img_study = &bundle["entry"][0]["resource"];
+    assert_eq!(img_study["id"], CT_STUDY_UID);
+    assert_eq!(
+        img_study["contained"][0]["address"],
+        format!("http://pacs.hospital.org/dicomweb/studies/{CT_STUDY_UID}")
+    );
+
+    // 3. Direct read ImagingStudy/{id} & 404 OperationOutcome for unknown ID
+    let get_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/fhir/ImagingStudy/{MR_STUDY_UID}"))
+                .header(header::AUTHORIZATION, "Bearer fhir-reader")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_res.status(), StatusCode::OK);
+    let mr_study: serde_json::Value =
+        serde_json::from_slice(&get_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(mr_study["id"], MR_STUDY_UID);
+    assert_eq!(mr_study["series"][0]["bodySite"]["display"], "BRAIN");
+
+    let missing_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/fhir/ImagingStudy/1.2.3.4.does.not.exist")
+                .header(header::AUTHORIZATION, "Bearer fhir-reader")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_res.status(), StatusCode::NOT_FOUND);
+    let outcome: serde_json::Value =
+        serde_json::from_slice(&missing_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(outcome["resourceType"], "OperationOutcome");
+
+    // 4. Search DiagnosticReport for Chest CT Lung-RADS SR
+    let dr_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/fhir/DiagnosticReport?imaging_study={CT_STUDY_UID}"))
+                .header(header::AUTHORIZATION, "Bearer fhir-reader")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dr_res.status(), StatusCode::OK);
+    let dr_bundle: serde_json::Value =
+        serde_json::from_slice(&dr_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(dr_bundle["total"].as_u64().unwrap() >= 1);
+    let dr = &dr_bundle["entry"][0]["resource"];
+    assert_eq!(dr["resourceType"], "DiagnosticReport");
+    assert!(dr["conclusion"].as_str().unwrap().contains("Lung-RADS"));
+
+    // Read direct DiagnosticReport by SR SeriesInstanceUID + verify metrics/OpenAPI
+    let dr_direct = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/fhir/DiagnosticReport/{CT_SR_SERIES_UID}"))
+                .header(header::AUTHORIZATION, "Bearer fhir-reader")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dr_direct.status(), StatusCode::OK);
+
+    let metrics_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header(header::AUTHORIZATION, "Bearer fhir-reader")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let metrics_text =
+        String::from_utf8(metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
+    assert!(metrics_text.contains("dicom_lance_fhir_requests_total 6"));
+
+    let spec_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/openapi.json")
+                .header(header::AUTHORIZATION, "Bearer fhir-reader")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let spec: serde_json::Value =
+        serde_json::from_slice(&spec_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(spec["paths"]["/fhir/ImagingStudy"]["get"].is_object());
+    assert!(spec["paths"]["/fhir/DiagnosticReport"]["get"].is_object());
+}
