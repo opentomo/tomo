@@ -4,6 +4,20 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 2026-12-06
+
+### Added
+- **Event-Driven AI Pipeline Webhooks (`src/webhooks.rs`, `src/api.rs`, `src/auth.rs`, `src/dimse.rs`, `src/metrics.rs`, `src/openapi.rs`, `src/cli.rs`, `deploy/helm/`, `web/`)**:
+  - Added asynchronous HTTP webhook dispatcher emitting `study.ingested` (HTTP upload, directory, STOW-RS, seed, and DIMSE `C-STORE`), `sr.created`, `study.deleted`, `series.deleted`, `retention.completed`, and `webhook.test` events with RFC 2104 `X-Tomo-Signature-256: sha256=<hex>` HMAC-SHA256 signatures, exponential backoff retries, Admin `/api/webhooks` CRUD + `/test` endpoints, `dicom_lance_webhook_deliveries_total` Prometheus metric, `--webhook-url`/`--webhook-secret`/`--webhook-events` (`WEBHOOK_URL`, `WEBHOOK_SECRET`, `WEBHOOK_EVENTS`), and Workstation **Webhooks** modal.
+- **Self-Contained Interactive OpenAPI Docs (`GET /api/docs`), Installer & Packaging (`src/openapi.rs`, `scripts/install.sh`, `packaging/homebrew/tomo.rb`, `docs/preview.png`)**:
+  - Added CDN-free interactive OpenAPI 3.1 API explorer at `GET /api/docs` (Zero Browser Storage, RAM-only Bearer token input, route/tag filters, 1-click Copy `curl`, and live `GET` execution).
+  - Added SHA-256 verified cross-platform CLI installer `scripts/install.sh`, Homebrew formula `packaging/homebrew/tomo.rb`, and refreshed `1600×900` workstation `docs/preview.png`.
+- **Configurable PS3.15 De-Identification Profiles (`src/deid.rs`, `src/api.rs`, `src/cli.rs`, `deploy/helm/`)**:
+  - Added `DeidProfile` (`basic`, `retain_longitudinal_dates`, `retain_safe_private`, `research_custom`), `DeidDateStrategy`, and JSON `DeidPolicyFile` (`--deid-profile` / `DEID_PROFILE`, `--deid-policy` / `DEID_POLICY`) with deterministic salted per-patient calendar date shifting, allowlisted private creator block retention, custom `keep_tags`/`remove_tags` overrides, `deid_profile` in `/api/stats`, and Admin `POST /api/deid/preview` dry-run tag diff endpoint.
+- **Workstation 3D Volume Rendering & Clinical Hanging Protocols (`web/src/cornerstone/`)**:
+  - Added Cornerstone3D `ViewportType.VOLUME_3D` mode (**3D VR**) with `TrackballRotateTool` (`web/src/cornerstone/volume3d.ts`, `init.ts`) and CT/MR transfer-function presets (`CT-Bone`, `CT-Pulmonary-Arteries`, `CT-Chest-Contrast-Enhanced`, `CT-Lung`, `CT-AAA`, `CT-Soft-Tissue`, `CT-MIP`, `MR-Default`, `MR-Angio`, `MR-T2-Brain`).
+  - Added modality and body-part **Hanging Protocols** (`web/src/cornerstone/hangingProtocols.ts`, including `CT Chest Oncology`, `CT Chest 3D VR`, `CT Bone 3D VR`, `Brain MR Review`, `Brain MR 3D VR`, `3D MPR Orthogonal`, and `Standard 2D Stack`) with `Protocol:` indicator and 1-click **Apply Protocol** workflow.
+
 ## [0.14.0] - 2026-12-05
 
 ### Added

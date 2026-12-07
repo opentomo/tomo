@@ -1,6 +1,6 @@
 [project]
 name = "dicom-lance-embed"
-version = "0.14.0"
+version = "0.15.0"
 description = "Read Lance v2.2 Blob V2 DICOM frames into NumPy/PyTorch, compute 768-d multimodal embeddings, and update Lance datasets live"
 readme = "README.md"
 license = "Apache-2.0"
