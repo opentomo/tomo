@@ -32,6 +32,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::dicom_ingest::IngestedSeries;
 use crate::embedding::{rrf_fuse, EmbedError, Embedder, LocalMultimodalEmbedder};
+use crate::nifti::NiftiSliceInput;
 use crate::part10::InstanceReconstructionInput;
 use crate::schema::{
     build_frames_batch, build_series_batch, decode_cohort_tags, encode_cohort_tags, FrameRecord,
@@ -2911,6 +2912,148 @@ impl DicomLanceStore {
         }
 
         Ok(results)
+    }
+
+    /// Loads ordered grayscale slices and pixel buffers for NIfTI-1 volume export or SEG alignment.
+    pub async fn read_series_volume_for_nifti(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+    ) -> Result<(SeriesSummary, Vec<NiftiSliceInput>), StoreError> {
+        let series = self
+            .get_series_summary(study_uid, series_uid)
+            .await?
+            .ok_or_else(|| StoreError::NotFound(format!("series not found: {study_uid}/{series_uid}")))?;
+
+        if series.modality.eq_ignore_ascii_case("SR") || series.frame_count <= 0 {
+            return Err(StoreError::InvalidInput(format!(
+                "series {series_uid} (modality {}) has no volumetric pixel frames",
+                series.modality
+            )));
+        }
+
+        let Some(dataset) = self.get_frames_dataset().await? else {
+            return Err(StoreError::NotFound("frames dataset does not exist".to_string()));
+        };
+        let safe_study = validate_sql_literal(study_uid, "study_instance_uid")?;
+        let safe_series = validate_sql_literal(series_uid, "series_instance_uid")?;
+
+        let mut scanner = dataset.scan();
+        scanner.project(&[
+            "sop_instance_uid",
+            "sop_class_uid",
+            "instance_number",
+            "frame_number",
+            "slice_sort_index",
+            "rows",
+            "columns",
+            "samples_per_pixel",
+            "bits_allocated",
+            "pixel_representation",
+            "rescale_slope",
+            "rescale_intercept",
+            "pixel_spacing_row_mm",
+            "pixel_spacing_col_mm",
+            "slice_thickness",
+            "ipp_x",
+            "ipp_y",
+            "ipp_z",
+            "iop",
+        ])?;
+        scanner.with_row_id();
+        scanner.filter(&format!(
+            "study_instance_uid = '{safe_study}' AND series_instance_uid = '{safe_series}'"
+        ))?;
+
+        let batches: Vec<RecordBatch> = scanner.try_into_stream().await?.try_collect().await?;
+        let mut items: Vec<(i32, i32, i32, u64, NiftiSliceInput)> = Vec::new();
+        for batch in batches {
+            let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+            let sops = batch["sop_instance_uid"].as_string::<i32>();
+            let classes = batch["sop_class_uid"].as_string::<i32>();
+            let inst_nums = batch["instance_number"].as_primitive::<Int32Type>();
+            let frame_nums = batch["frame_number"].as_primitive::<Int32Type>();
+            let sort_idxs = batch["slice_sort_index"].as_primitive::<Int32Type>();
+            let rows_col = batch["rows"].as_primitive::<Int32Type>();
+            let cols_col = batch["columns"].as_primitive::<Int32Type>();
+            let spp_col = batch["samples_per_pixel"].as_primitive::<Int32Type>();
+            let bits_col = batch["bits_allocated"].as_primitive::<Int32Type>();
+            let rep_col = batch["pixel_representation"].as_primitive::<Int32Type>();
+            let slope_col = batch["rescale_slope"].as_primitive::<Float64Type>();
+            let inter_col = batch["rescale_intercept"].as_primitive::<Float64Type>();
+            let ps_r_col = batch["pixel_spacing_row_mm"].as_primitive::<Float64Type>();
+            let ps_c_col = batch["pixel_spacing_col_mm"].as_primitive::<Float64Type>();
+            let sthick_col = batch["slice_thickness"].as_primitive::<Float64Type>();
+            let ix_col = batch["ipp_x"].as_primitive::<Float64Type>();
+            let iy_col = batch["ipp_y"].as_primitive::<Float64Type>();
+            let iz_col = batch["ipp_z"].as_primitive::<Float64Type>();
+            let iop_col = batch["iop"].as_fixed_size_list();
+
+            for i in 0..batch.num_rows() {
+                let mut iop = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+                let list_val = iop_col.value(i);
+                let floats = list_val.as_primitive::<Float64Type>();
+                if floats.len() >= 6 {
+                    for (k, slot) in iop.iter_mut().enumerate() {
+                        *slot = floats.value(k);
+                    }
+                }
+                items.push((
+                    sort_idxs.value(i),
+                    inst_nums.value(i),
+                    frame_nums.value(i),
+                    row_ids.value(i),
+                    NiftiSliceInput {
+                        sop_instance_uid: sops.value(i).to_string(),
+                        sop_class_uid: classes.value(i).to_string(),
+                        rows: rows_col.value(i),
+                        columns: cols_col.value(i),
+                        samples_per_pixel: spp_col.value(i),
+                        bits_allocated: bits_col.value(i),
+                        pixel_representation: rep_col.value(i),
+                        rescale_slope: slope_col.value(i),
+                        rescale_intercept: inter_col.value(i),
+                        pixel_spacing_row_mm: ps_r_col.value(i),
+                        pixel_spacing_col_mm: ps_c_col.value(i),
+                        slice_thickness: sthick_col.value(i),
+                        ipp: [ix_col.value(i), iy_col.value(i), iz_col.value(i)],
+                        iop,
+                        bytes: Vec::new(),
+                    },
+                ));
+            }
+        }
+
+        if items.is_empty() {
+            return Err(StoreError::NotFound(format!(
+                "no frames stored for series {series_uid}"
+            )));
+        }
+
+        items.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+
+        let mut unique_row_ids = Vec::with_capacity(items.len());
+        let mut seen = HashSet::with_capacity(items.len());
+        for (_, _, _, rid, _) in &items {
+            if seen.insert(*rid) {
+                unique_row_ids.push(*rid);
+            }
+        }
+        let payloads = Self::read_unique_frame_blobs(&dataset, &series.series_instance_uid, &unique_row_ids, None).await?;
+        let mut slices = Vec::with_capacity(items.len());
+        for (_, _, _, rid, mut meta) in items {
+            let (_, _, bytes) = payloads
+                .get(&rid)
+                .ok_or_else(|| StoreError::NotFound(format!("missing blob payload for row {rid}")))?;
+            meta.bytes = bytes.clone();
+            slices.push(meta);
+        }
+
+        Ok((series, slices))
     }
 
     pub async fn read_series_middle_frame_for_render(

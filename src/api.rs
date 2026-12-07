@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path as AxumPath, Query, State};
 use axum::http::header::{
     ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, RANGE, VARY,
     WWW_AUTHENTICATE,
@@ -52,6 +52,10 @@ use crate::metrics::{
     audit_retention_run, audit_series_archive_export, audit_series_deleted,
     audit_series_tags_updated, audit_study_archive_export, audit_study_deleted, audit_study_routed,
     classify_http_route, AppMetrics, PROMETHEUS_CONTENT_TYPE,
+};
+use crate::nifti::{
+    build_dicom_seg_from_nifti_mask, decode_nifti_volume, encode_nifti_volume, NiftiError,
+    NiftiSegImportOptions,
 };
 use crate::part10::{
     build_zip_archive, encode_reconstructed_part10, encode_reconstructed_part10_with_deid,
@@ -194,6 +198,15 @@ impl From<WebhookError> for ApiError {
             WebhookError::InvalidConfig(msg) => Self::BadRequest(msg),
             WebhookError::NotFound(msg) => Self::NotFound(msg),
             WebhookError::TooManyTargets => Self::BadRequest(err.to_string()),
+        }
+    }
+}
+
+impl From<NiftiError> for ApiError {
+    fn from(err: NiftiError) -> Self {
+        match err {
+            NiftiError::Invalid(msg) => Self::BadRequest(msg),
+            other => Self::BadRequest(other.to_string()),
         }
     }
 }
@@ -674,6 +687,14 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
         .route(
             "/api/studies/{study}/series/{series}/segmentations",
             get(get_series_segmentations),
+        )
+        .route(
+            "/api/studies/{study}/series/{series}/nifti",
+            get(export_series_nifti),
+        )
+        .route(
+            "/api/studies/{study}/series/{series}/segmentations/nifti",
+            post(import_nifti_segmentation),
         )
         .route(
             "/api/studies/{study}/series/{series}/measurements/sr",
@@ -2341,6 +2362,272 @@ async fn get_series_segmentations(
         "referenced_series_instance_uid": series,
         "segmentations": segmentations,
     })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct NiftiExportQuery {
+    gzip: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct NiftiSegImportQuery {
+    series_description: Option<String>,
+    labels: Option<String>,
+    deidentify: Option<bool>,
+}
+
+fn sanitize_filename_token(raw: &str) -> String {
+    let out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        "series".to_string()
+    } else {
+        out
+    }
+}
+
+fn parse_nifti_labels_map(raw: &str) -> Result<BTreeMap<u16, String>, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    if trimmed.starts_with('{') {
+        let parsed: BTreeMap<String, String> = serde_json::from_str(trimmed)
+            .map_err(|e| ApiError::BadRequest(format!("invalid labels JSON: {e}")))?;
+        let mut out = BTreeMap::new();
+        for (k, v) in parsed {
+            let num: u16 = k.trim().parse().map_err(|_| {
+                ApiError::BadRequest(format!("invalid segment number {k:?} in labels JSON"))
+            })?;
+            let clean = v.trim();
+            if !clean.is_empty() {
+                out.insert(num, clean.to_string());
+            }
+        }
+        return Ok(out);
+    }
+
+    let mut out = BTreeMap::new();
+    for pair in trimmed.split([',', ';']) {
+        let part = pair.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (k, v) = part
+            .split_once(':')
+            .or_else(|| part.split_once('='))
+            .ok_or_else(|| {
+                ApiError::BadRequest(format!(
+                    "invalid label entry {part:?}: expected '1:Label' or JSON object"
+                ))
+            })?;
+        let num: u16 = k.trim().parse().map_err(|_| {
+            ApiError::BadRequest(format!("invalid segment number {:?} in labels", k.trim()))
+        })?;
+        let clean = v.trim();
+        if !clean.is_empty() {
+            out.insert(num, clean.to_string());
+        }
+    }
+    Ok(out)
+}
+
+async fn export_series_nifti(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath((study, series)): AxumPath<(String, String)>,
+    Query(query): Query<NiftiExportQuery>,
+) -> Result<Response, ApiError> {
+    let gzip = query.gzip.unwrap_or(true);
+    let (summary, slices) = state
+        .store
+        .read_series_volume_for_nifti(&study, &series)
+        .await?;
+    let frame_count = slices.len();
+    let payload = tokio::task::spawn_blocking(move || encode_nifti_volume(&slices, gzip))
+        .await
+        .map_err(|e| ApiError::BadRequest(e.to_string()))??;
+
+    state.metrics.record_nifti_export();
+    state.audit.record(
+        "nifti_exported",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "study_instance_uid": summary.study_instance_uid,
+            "series_instance_uid": summary.series_instance_uid,
+            "frames": frame_count,
+            "gzip": gzip,
+            "bytes": payload.len(),
+        }),
+    );
+
+    let ext = if gzip { "nii.gz" } else { "nii" };
+    let content_type = if gzip {
+        "application/gzip"
+    } else {
+        "application/octet-stream"
+    };
+    let filename = format!(
+        "tomo-{}.{ext}",
+        sanitize_filename_token(&summary.series_instance_uid)
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, content_type)
+        .header(
+            CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .body(Body::from(payload))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+async fn import_nifti_segmentation(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath((study, series)): AxumPath<(String, String)>,
+    Query(query): Query<NiftiSegImportQuery>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+) -> Result<Response, ApiError> {
+    let is_multipart = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("multipart/form-data"));
+
+    let mut nifti_bytes = Vec::new();
+    let mut series_description = query.series_description.clone();
+    let mut labels_raw = query.labels.clone();
+
+    if is_multipart {
+        let mut multipart = Multipart::from_request(req, &state)
+            .await
+            .map_err(|e| ApiError::BadRequest(format!("multipart error: {e}")))?;
+        while let Some(field) = multipart
+            .next_field()
+            .await
+            .map_err(|e| ApiError::BadRequest(format!("multipart field error: {e}")))?
+        {
+            let name = field.name().unwrap_or("").to_string();
+            match name.as_str() {
+                "series_description" => {
+                    let text = field
+                        .text()
+                        .await
+                        .map_err(|e| ApiError::BadRequest(format!("invalid series_description: {e}")))?;
+                    if !text.trim().is_empty() {
+                        series_description = Some(text);
+                    }
+                }
+                "labels" => {
+                    let text = field
+                        .text()
+                        .await
+                        .map_err(|e| ApiError::BadRequest(format!("invalid labels: {e}")))?;
+                    if !text.trim().is_empty() {
+                        labels_raw = Some(text);
+                    }
+                }
+                _ => {
+                    let bytes = field
+                        .bytes()
+                        .await
+                        .map_err(|e| ApiError::BadRequest(format!("failed reading NIfTI file: {e}")))?;
+                    if !bytes.is_empty() {
+                        nifti_bytes = bytes.to_vec();
+                    }
+                }
+            }
+        }
+    } else {
+        let body = Bytes::from_request(req, &state)
+            .await
+            .map_err(|e| ApiError::BadRequest(format!("failed reading request body: {e}")))?;
+        nifti_bytes = body.to_vec();
+    }
+
+    if nifti_bytes.is_empty() {
+        return Err(ApiError::BadRequest(
+            "empty NIfTI segmentation mask payload".to_string(),
+        ));
+    }
+
+    let labels = match labels_raw.as_deref() {
+        Some(raw) => parse_nifti_labels_map(raw)?,
+        None => BTreeMap::new(),
+    };
+    let (ref_series, ref_slices) = state
+        .store
+        .read_series_volume_for_nifti(&study, &series)
+        .await?;
+    let deid = effective_deid(&state.config.deid, query.deidentify);
+    let deid_enabled = deid.is_some();
+
+    let (parsed, mut result) = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+        let mask = decode_nifti_volume(&nifti_bytes)?;
+        let (dcm_bytes, res) = build_dicom_seg_from_nifti_mask(
+            &mask,
+            &ref_series,
+            &ref_slices,
+            &NiftiSegImportOptions {
+                series_description,
+                labels,
+            },
+        )?;
+        let parsed = parse_dicom_instances_with_deid(&[Bytes::from(dcm_bytes)], deid.as_ref())?;
+        Ok((parsed, res))
+    })
+    .await
+    .map_err(|e| ApiError::BadRequest(e.to_string()))??;
+
+    if let Some(first) = parsed.first() {
+        result.seg_series_instance_uid = first.series.series_instance_uid.clone();
+    }
+    let report = state.store.ingest(&parsed).await?;
+    state.store.invalidate_cache().await;
+    state
+        .metrics
+        .record_ingest(report.series_ingested, report.frames_ingested);
+    state.metrics.record_nifti_seg_import();
+    audit_ingest(
+        "nifti_seg",
+        deid_enabled,
+        report.series_ingested,
+        report.frames_ingested,
+    );
+    state.audit.record(
+        "nifti_seg_imported",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "referenced_study_uid": study,
+            "referenced_series_uid": series,
+            "seg_series_instance_uid": result.seg_series_instance_uid,
+            "segments_created": result.segments_created,
+            "seg_frames_written": result.seg_frames_written,
+        }),
+    );
+    state.webhooks.dispatch_event(
+        "seg.imported",
+        serde_json::json!({
+            "study_instance_uid": study,
+            "referenced_series_uid": series,
+            "seg_series_instance_uid": result.seg_series_instance_uid,
+            "segments_created": result.segments_created,
+            "seg_frames_written": result.seg_frames_written,
+        }),
+    );
+
+    Ok((StatusCode::CREATED, Json(result)).into_response())
 }
 
 async fn create_measurement_sr(

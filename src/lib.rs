@@ -10,6 +10,7 @@ pub mod embedding;
 pub mod export;
 pub mod jobs;
 pub mod metrics;
+pub mod nifti;
 pub mod onnx_embed;
 pub mod openapi;
 pub mod part10;

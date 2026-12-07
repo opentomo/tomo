@@ -41,6 +41,10 @@ use dicom_lance::jobs::{JobCancelError, JobKind, JobManager, JobStatus};
 use dicom_lance::metrics::{
     classify_http_route, escape_prom_label_value, AppMetrics, LATENCY_BUCKETS_SECS,
 };
+use dicom_lance::nifti::{
+    build_dicom_seg_from_nifti_mask, decode_nifti_volume, encode_nifti_volume,
+    NiftiSegImportOptions, NiftiSliceInput,
+};
 use dicom_lance::onnx_embed::{
     adapt_embedding_to_768, parse_image_norm_preset, pool_sequence_output,
     preprocess_frame_to_nchw_rgb, ImageNormPreset,
@@ -3420,4 +3424,107 @@ fn prop_deid_profiles_longitudinal_dates_and_safe_private_invariants(tc: TestCas
     assert_eq!(cfg_custom.date_strategy, DeidDateStrategy::Retain);
     assert_eq!(cfg_custom.keep_tags, vec![Tag(0x0010, 0x0040)]);
     assert_eq!(cfg_custom.remove_tags, vec![Tag(0x0008, 0x0070)]);
+}
+
+#[hegel::test(test_cases = 25)]
+fn pbt_nifti_volume_and_seg_roundtrip(tc: TestCase) {
+    let cols = tc.draw(gs::integers::<usize>().min_value(4).max_value(16));
+    let rows = tc.draw(gs::integers::<usize>().min_value(4).max_value(16));
+    let slices_n = tc.draw(gs::integers::<usize>().min_value(2).max_value(6));
+    let gzip = tc.draw(gs::booleans());
+    let slope = tc.draw(gs::sampled_from(&[1.0_f64, 2.0]));
+    let inter = tc.draw(gs::sampled_from(&[0.0_f64, -1024.0]));
+    let sx = 0.75_f64;
+    let sy = 1.25_f64;
+    let sz = 3.0_f64;
+
+    let mut slices = Vec::with_capacity(slices_n);
+    for z in 0..slices_n {
+        let mut bytes = Vec::with_capacity(cols * rows * 2);
+        for y in 0..rows {
+            for x in 0..cols {
+                let raw: i16 = ((x + y * 3 + z * 7) % 1000) as i16 - 200;
+                bytes.extend_from_slice(&raw.to_le_bytes());
+            }
+        }
+        slices.push(NiftiSliceInput {
+            sop_instance_uid: format!("1.2.3.4.{z}"),
+            sop_class_uid: uids::CT_IMAGE_STORAGE.to_string(),
+            rows: rows as i32,
+            columns: cols as i32,
+            samples_per_pixel: 1,
+            bits_allocated: 16,
+            pixel_representation: 1,
+            rescale_slope: slope,
+            rescale_intercept: inter,
+            pixel_spacing_row_mm: sy,
+            pixel_spacing_col_mm: sx,
+            slice_thickness: sz,
+            ipp: [-12.0, -24.0, -30.0 + (z as f64) * sz],
+            iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            bytes,
+        });
+    }
+
+    let nifti_bytes = encode_nifti_volume(&slices, gzip).unwrap();
+    let decoded = decode_nifti_volume(&nifti_bytes).unwrap();
+    assert_eq!(decoded.dims, [cols, rows, slices_n]);
+    assert_eq!(decoded.voxels_f32.len(), cols * rows * slices_n);
+    assert!((decoded.srow_x[0] + sx as f32).abs() < 1e-4);
+    assert!((decoded.srow_y[1] + sy as f32).abs() < 1e-4);
+    assert!((decoded.srow_z[2] - sz as f32).abs() < 1e-4);
+
+    // Mask round-trip with binary foreground voxel -> valid DICOM SEG
+    let mut mask_slices = slices.clone();
+    for (z, sl) in mask_slices.iter_mut().enumerate() {
+        sl.bits_allocated = 8;
+        sl.pixel_representation = 0;
+        sl.rescale_slope = 1.0;
+        sl.rescale_intercept = 0.0;
+        let mut buf = vec![0u8; cols * rows];
+        if z == 0 {
+            buf[0] = 1;
+        }
+        sl.bytes = buf;
+    }
+    let mask_nii = encode_nifti_volume(&mask_slices, gzip).unwrap();
+    let decoded_mask = decode_nifti_volume(&mask_nii).unwrap();
+    let summary = dicom_lance::store::SeriesSummary {
+        study_instance_uid: "1.2.3".to_string(),
+        series_instance_uid: "1.2.3.4".to_string(),
+        patient_id: "P".to_string(),
+        patient_name: "N".to_string(),
+        accession_number: String::new(),
+        study_date: "20261206".to_string(),
+        study_description: "CT".to_string(),
+        modality: "CT".to_string(),
+        body_part_examined: "CHEST".to_string(),
+        series_number: 1,
+        series_description: "Axial".to_string(),
+        instance_count: slices_n as i32,
+        frame_count: slices_n as i32,
+        rows: rows as i32,
+        columns: cols as i32,
+        spacing_x_mm: sx,
+        spacing_y_mm: sy,
+        spacing_z_mm: sz,
+        window_center_default: 40.0,
+        window_width_default: 400.0,
+        is_volumetric: true,
+        sr_text: String::new(),
+        cohort_tags: vec![],
+        thumbnail_url: None,
+        score: None,
+    };
+    let (seg_dcm, res) = build_dicom_seg_from_nifti_mask(
+        &decoded_mask,
+        &summary,
+        &slices,
+        &NiftiSegImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(res.segments_created, 1);
+    assert_eq!(res.seg_frames_written, 1);
+    let parsed = parse_dicom_instances(&[Bytes::from(seg_dcm)]).unwrap();
+    assert_eq!(parsed[0].series.modality, "SEG");
 }

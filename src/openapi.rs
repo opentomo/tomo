@@ -278,6 +278,42 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/studies/{study}/series/{series}/nifti",
+        json!({
+            "get": op(
+                "Export an imaging series as a NIfTI-1 (.nii.gz or .nii) 3D volume with LPS-to-RAS affine header",
+                "read",
+                &["AI Interop"],
+                Some(json!({
+                    "parameters": [
+                        { "name": "gzip", "in": "query", "required": false, "schema": { "type": "boolean" } }
+                    ]
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/studies/{study}/series/{series}/segmentations/nifti",
+        json!({
+            "post": op(
+                "Import a NIfTI-1 (.nii or .nii.gz) discrete label mask into a paired bit-packed DICOM SEG series",
+                "annotate",
+                &["AI Interop"],
+                Some(json!({
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "multipart/form-data": { "schema": { "type": "object" } },
+                            "application/octet-stream": { "schema": { "type": "string", "format": "binary" } }
+                        }
+                    }
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/studies/{study}/series/{series}/measurements/sr",
         json!({ "post": op("Serialize viewer measurements into DICOM SR (TID 1500)", "annotate", &["Annotations"], None) }),
     );

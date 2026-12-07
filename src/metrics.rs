@@ -72,8 +72,12 @@ pub fn classify_http_route(path: &str) -> &'static str {
         p if p.starts_with("/api/studies/") => {
             if p.ends_with("/frames-manifest") {
                 "/api/studies/{study}/series/{series}/frames-manifest"
+            } else if p.ends_with("/segmentations/nifti") {
+                "/api/studies/{study}/series/{series}/segmentations/nifti"
             } else if p.ends_with("/segmentations") {
                 "/api/studies/{study}/series/{series}/segmentations"
+            } else if p.ends_with("/nifti") {
+                "/api/studies/{study}/series/{series}/nifti"
             } else if p.ends_with("/measurements/sr") {
                 "/api/studies/{study}/series/{series}/measurements/sr"
             } else if p.ends_with("/tags") {
@@ -224,6 +228,8 @@ pub struct AppMetrics {
     study_routes: RwLock<BTreeMap<&'static str, u64>>,
     retention_runs: RwLock<BTreeMap<&'static str, u64>>,
     webhook_deliveries: RwLock<BTreeMap<(String, &'static str), u64>>,
+    nifti_exports_total: AtomicU64,
+    nifti_seg_imports_total: AtomicU64,
 }
 
 impl Default for AppMetrics {
@@ -259,6 +265,8 @@ impl AppMetrics {
             study_routes: RwLock::new(BTreeMap::new()),
             retention_runs: RwLock::new(BTreeMap::new()),
             webhook_deliveries: RwLock::new(BTreeMap::new()),
+            nifti_exports_total: AtomicU64::new(0),
+            nifti_seg_imports_total: AtomicU64::new(0),
         }
     }
 
@@ -378,6 +386,14 @@ impl AppMetrics {
             let key = (event.to_string(), outcome);
             *map.entry(key).or_insert(0) += 1;
         }
+    }
+
+    pub fn record_nifti_export(&self) {
+        self.nifti_exports_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_nifti_seg_import(&self) {
+        self.nifti_seg_imports_total.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Renders all counters, gauges, and latency histograms in Prometheus text exposition format (`0.0.4`).
@@ -683,6 +699,28 @@ impl AppMetrics {
                 );
             }
         }
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_nifti_exports_total Total NIfTI-1 3D volume exports served."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_nifti_exports_total counter");
+        let _ = writeln!(
+            out,
+            "dicom_lance_nifti_exports_total {}",
+            self.nifti_exports_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_nifti_seg_imports_total Total NIfTI-1 segmentation masks converted to DICOM SEG."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_nifti_seg_imports_total counter");
+        let _ = writeln!(
+            out,
+            "dicom_lance_nifti_seg_imports_total {}",
+            self.nifti_seg_imports_total.load(Ordering::Relaxed)
+        );
 
         if let Some(st) = stats {
             let _ = writeln!(

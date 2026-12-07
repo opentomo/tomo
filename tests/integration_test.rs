@@ -33,6 +33,7 @@ use dicom_lance::embedding::{
 };
 use dicom_lance::export::parse_csv_records_rfc4180;
 use dicom_lance::metrics::{AppMetrics, PROMETHEUS_CONTENT_TYPE};
+use dicom_lance::nifti::{decode_nifti_volume, encode_nifti_volume, NiftiSliceInput};
 use dicom_lance::phantom::{
     generate_phantom_dicom_files, CT_DIM, CT_SEG_FRAMES, CT_SEG_SERIES_UID, CT_SERIES_UID,
     CT_SLICES, CT_SR_SERIES_UID, CT_STUDY_UID, MR_SERIES_UID, MR_SLICES, MR_STUDY_UID,
@@ -8918,4 +8919,199 @@ async fn test_deid_profiles_longitudinal_safe_private_and_preview_api() {
     let spec: serde_json::Value =
         serde_json::from_slice(&spec_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert!(spec["paths"]["/api/deid/preview"].is_object());
+}
+
+#[tokio::test]
+async fn test_nifti_volume_export_and_seg_import() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DicomLanceStore::new(temp_dir.path().to_path_buf()));
+    seed_phantoms_into_store(&store).await.unwrap();
+
+    let metrics = Arc::new(AppMetrics::new());
+    let cfg = ServerConfig {
+        read_tokens: vec!["tok-read".to_string()],
+        annotate_tokens: vec!["tok-annotate".to_string()],
+        ..ServerConfig::default()
+    };
+    let app = build_router_with_metrics(store, None, cfg, metrics);
+
+    // 1. Export seeded Chest CT series as gzipped NIfTI-1 (.nii.gz)
+    let export_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/nifti"))
+                .header(header::AUTHORIZATION, "Bearer tok-read")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(export_res.status(), StatusCode::OK);
+    let content_type = export_res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert_eq!(content_type, "application/gzip");
+    let nii_gz_bytes = export_res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&nii_gz_bytes[..2], &[0x1f, 0x8b]);
+
+    let decoded = decode_nifti_volume(&nii_gz_bytes).unwrap();
+    assert_eq!(decoded.dims, [CT_DIM, CT_DIM, CT_SLICES]);
+    assert!((decoded.pixdim[0] - 1.25).abs() < 1e-3);
+    assert!((decoded.pixdim[1] - 1.25).abs() < 1e-3);
+    assert!((decoded.pixdim[2] - 2.50).abs() < 1e-3);
+    // DICOM LPS -> NIfTI RAS negates X and Y orientation components
+    assert!(decoded.srow_x[0] < 0.0);
+    assert!(decoded.srow_y[1] < 0.0);
+    assert!(decoded.srow_z[2] > 0.0);
+
+    // 2. Build a synthetic 2-label NIfTI mask matching Chest CT dimensions and test RBAC
+    let mut mask_slices = Vec::with_capacity(CT_SLICES);
+    for z in 0..CT_SLICES {
+        let mut bytes = vec![0u8; CT_DIM * CT_DIM];
+        if z == 20 {
+            bytes[10] = 1;
+            bytes[20] = 2;
+        } else if z == 21 {
+            bytes[15] = 2;
+        }
+        mask_slices.push(NiftiSliceInput {
+            sop_instance_uid: format!("mask.{z}"),
+            sop_class_uid: uids::CT_IMAGE_STORAGE.to_string(),
+            rows: CT_DIM as i32,
+            columns: CT_DIM as i32,
+            samples_per_pixel: 1,
+            bits_allocated: 8,
+            pixel_representation: 0,
+            rescale_slope: 1.0,
+            rescale_intercept: 0.0,
+            pixel_spacing_row_mm: 1.25,
+            pixel_spacing_col_mm: 1.25,
+            slice_thickness: 2.5,
+            ipp: [0.0, 0.0, (z as f64) * 2.5],
+            iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            bytes,
+        });
+    }
+    let mask_nii_gz = encode_nifti_volume(&mask_slices, true).unwrap();
+
+    // Read-only token must get 403 Forbidden
+    let forbidden_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/segmentations/nifti"
+                ))
+                .header(header::AUTHORIZATION, "Bearer tok-read")
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .body(Body::from(mask_nii_gz.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(forbidden_res.status(), StatusCode::FORBIDDEN);
+
+    // Annotate token succeeds (multipart upload with custom labels)
+    let boundary = "nifti-seg-boundary";
+    let mut mp_body = Vec::new();
+    mp_body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"series_description\"\r\n\r\nTotalSegmentator Mask\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"labels\"\r\n\r\n1:Core, 2:Halo\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"mask.nii.gz\"\r\nContent-Type: application/gzip\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    mp_body.extend_from_slice(&mask_nii_gz);
+    mp_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let import_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/segmentations/nifti"
+                ))
+                .header(header::AUTHORIZATION, "Bearer tok-annotate")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(mp_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(import_res.status(), StatusCode::CREATED);
+    let import_json: serde_json::Value =
+        serde_json::from_slice(&import_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(import_json["segments_created"], 2);
+    assert_eq!(import_json["seg_frames_written"], 3);
+    assert_eq!(import_json["series_description"], "TotalSegmentator Mask");
+    let imported_seg_uid = import_json["seg_series_instance_uid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3. Verify newly imported DICOM SEG appears on GET .../segmentations and metrics/OpenAPI exist
+    let seg_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/segmentations"
+                ))
+                .header(header::AUTHORIZATION, "Bearer tok-read")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seg_res.status(), StatusCode::OK);
+    let seg_body: serde_json::Value =
+        serde_json::from_slice(&seg_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let seg_list = seg_body["segmentations"].as_array().unwrap();
+    let found = seg_list
+        .iter()
+        .find(|s| s["seg_series_instance_uid"] == imported_seg_uid)
+        .expect("imported NIfTI SEG must appear in /segmentations");
+    assert_eq!(found["segments"][0]["segment_label"], "Core");
+    assert_eq!(found["segments"][1]["segment_label"], "Halo");
+
+    let metrics_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header(header::AUTHORIZATION, "Bearer tok-read")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let metrics_text =
+        String::from_utf8(metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec())
+            .unwrap();
+    assert!(metrics_text.contains("dicom_lance_nifti_exports_total 1"));
+    assert!(metrics_text.contains("dicom_lance_nifti_seg_imports_total 1"));
+
+    let spec_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/openapi.json")
+                .header(header::AUTHORIZATION, "Bearer tok-read")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let spec: serde_json::Value =
+        serde_json::from_slice(&spec_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert!(spec["paths"]["/api/studies/{study}/series/{series}/nifti"]["get"].is_object());
+    assert!(spec["paths"]["/api/studies/{study}/series/{series}/segmentations/nifti"]["post"].is_object());
 }

@@ -1305,3 +1305,72 @@ export async function testWebhookTarget(id: string): Promise<WebhookDeliveryReco
   }
   return (await res.json()) as WebhookDeliveryRecord;
 }
+
+export interface NiftiSegImportResult {
+  seg_series_instance_uid: string;
+  seg_sop_instance_uid: string;
+  referenced_series_uid: string;
+  series_description: string;
+  segments_created: number;
+  seg_frames_written: number;
+}
+
+export async function downloadSeriesNifti(
+  studyUid: string,
+  seriesUid: string,
+  opts?: { gzip?: boolean },
+): Promise<{ blob: Blob; filename: string }> {
+  const gzip = opts?.gzip ?? true;
+  const qs = gzip ? '' : '?gzip=false';
+  const ext = gzip ? 'nii.gz' : 'nii';
+  const res = await apiFetch(
+    `/api/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}/nifti${qs}`,
+  );
+  if (!res.ok) {
+    const msg = await res.text();
+    throw new Error(`NIfTI export failed (${res.status}): ${msg}`);
+  }
+  const contentDisp = res.headers.get('content-disposition');
+  const filename = parseContentDispositionFilename(
+    contentDisp,
+    `tomo-${seriesUid}.${ext}`,
+  );
+  const blob = await res.blob();
+  return { blob, filename };
+}
+
+export async function importNiftiSegmentation(
+  studyUid: string,
+  seriesUid: string,
+  file: File | Blob,
+  opts?: { seriesDescription?: string; labels?: string },
+): Promise<NiftiSegImportResult> {
+  const form = new FormData();
+  if (opts?.seriesDescription?.trim()) {
+    form.append('series_description', opts.seriesDescription.trim());
+  }
+  if (opts?.labels?.trim()) {
+    form.append('labels', opts.labels.trim());
+  }
+  form.append('file', file, file instanceof File ? file.name : 'mask.nii.gz');
+
+  const res = await apiFetch(
+    `/api/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}/segmentations/nifti`,
+    {
+      method: 'POST',
+      body: form,
+    },
+  );
+  if (!res.ok) {
+    const raw = await res.text();
+    let msg = raw;
+    try {
+      const parsed = JSON.parse(raw) as { error?: string };
+      if (parsed.error) msg = parsed.error;
+    } catch {
+      // keep raw message
+    }
+    throw new Error(msg || `NIfTI SEG import failed (${res.status})`);
+  }
+  return (await res.json()) as NiftiSegImportResult;
+}
