@@ -31,6 +31,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
         "/healthz" => "/healthz",
         "/metrics" => "/metrics",
         "/api/openapi.json" => "/api/openapi.json",
+        "/api/docs" => "/api/docs",
         "/api/stats" => "/api/stats",
         "/api/audit" => "/api/audit",
         "/api/cache/invalidate" => "/api/cache/invalidate",

@@ -5,7 +5,7 @@
 
 **Tomo — Open Medical Imaging Lakehouse** powered by **Rust**, **Lance v2.2 (`Blob V2`)** multimodal storage + Hybrid BM25 & 768-d Vector Search, **DICOMweb (`STOW-RS`, `QIDO-RS`, `WADO-RS`, `WADO-URI`)** & **DIMSE/TLS**, and a **React 19 + TypeScript + Cornerstone3D v4** 2D Stack, 2-Up Compare, & 3D MPR (Composite / MIP / MinIP / Average + slab thickness) workstation with quantitative SR badges, 1-click WADO URL copy, and SQL Explorer *(runs as `tomo` or `dicom-lance` CLI binaries for full backwards compatibility)*.
 
-![Tomo (dicom-lance) Chest CT DICOM SEG Overlay and DICOM Header Inspector](docs/preview.png)
+![Tomo (dicom-lance) Chest CT DICOM SEG Overlay and Clinical Reports Drawer](docs/preview.png)
 
 ## Architecture
 
@@ -95,8 +95,13 @@ cargo run --release -- --seed-on-start --port 8090 --data-dir ./data
 # Run the published multi-arch container image from GHCR (linux/amd64 & linux/arm64, CPU-only)
 docker run --rm -p 8090:8090 -e SEED_ON_START=true ghcr.io/opentomo/tomo:latest
 
-# Or download a prebuilt `tomo` CLI binary (Linux/macOS x86_64 & arm64) and verify SHA-256 checksums
-# See GitHub Releases -> Assets (tomo-<tag>-<target>.tar.gz + tomo-<tag>-SHA256SUMS.txt)
+# Or install the prebuilt `tomo` CLI binary (Linux/macOS x86_64 & arm64, SHA-256 verified):
+curl -fsSL https://raw.githubusercontent.com/opentomo/tomo/main/scripts/install.sh | bash
+# Or via Homebrew:
+brew install ./packaging/homebrew/tomo.rb
+
+# Browse interactive self-contained OpenAPI 3.1 API docs at:
+#   http://127.0.0.1:8090/api/docs
 
 # Or start HTTP (:8090) + DIMSE SCP (:11112) with persistent storage via Docker Compose
 docker compose up -d

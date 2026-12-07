@@ -59,6 +59,20 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/docs",
+        json!({
+            "get": {
+                "summary": "Interactive self-contained OpenAPI 3.1 API explorer UI",
+                "tags": ["Operations"],
+                "x-required-role": "public",
+                "responses": {
+                    "200": { "description": "Self-contained interactive HTML API documentation explorer" }
+                }
+            }
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/stats",
         json!({ "get": op("Store telemetry, Lance v2.2 stats, RBAC role, and DIMSE config", "read", &["Operations"], None) }),
     );
@@ -496,4 +510,382 @@ pub fn build_openapi_spec() -> Value {
         },
         "paths": Value::Object(paths)
     })
+}
+
+/// Self-contained, CDN-free interactive HTML explorer for `GET /api/openapi.json` (Zero Browser Storage).
+pub fn render_openapi_docs_html() -> &'static str {
+    r###"<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tomo API Explorer (OpenAPI 3.1)</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg: #0c121b;
+      --surface: #131c29;
+      --elevated: #1b2738;
+      --border: #2a3950;
+      --text: #eef3fa;
+      --muted: #9eb0c7;
+      --accent: #38bdf8;
+      --get: #10b981;
+      --post: #38bdf8;
+      --put: #f59e0b;
+      --del: #ef4444;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f5f7fb;
+        --surface: #ffffff;
+        --elevated: #edf2f8;
+        --border: #cbd5e1;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #0284c7;
+        --get: #059669;
+        --post: #0284c7;
+        --put: #d97706;
+        --del: #dc2626;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      padding: 1.25rem 1.5rem;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+    }
+    header h1 { margin: 0; font-size: 1.25rem; }
+    header p { margin: 0.2rem 0 0; color: var(--muted); font-size: 0.9rem; }
+    .controls {
+      max-width: 1120px;
+      margin: 1rem auto;
+      padding: 0 1.5rem;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 0.75rem;
+      align-items: end;
+    }
+    label { display: block; font-size: 0.8rem; font-weight: 600; color: var(--muted); margin-bottom: 0.25rem; }
+    input[type="text"], input[type="password"] {
+      width: 100%;
+      padding: 0.5rem 0.65rem;
+      border: 1px solid var(--border);
+      border-radius: 0.4rem;
+      background: var(--surface);
+      color: var(--text);
+      font-size: 0.9rem;
+    }
+    button {
+      padding: 0.5rem 0.85rem;
+      border: 1px solid var(--border);
+      border-radius: 0.4rem;
+      background: var(--elevated);
+      color: var(--text);
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.85rem;
+    }
+    button.primary {
+      background: var(--accent);
+      color: #06121e;
+      border-color: transparent;
+    }
+    main { max-width: 1120px; margin: 0 auto 3rem; padding: 0 1.5rem; }
+    .tag-bar { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 1rem; }
+    .tag-pill.active { background: var(--accent); color: #06121e; border-color: transparent; }
+    details.op-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 0.5rem;
+      margin-bottom: 0.65rem;
+      overflow: hidden;
+    }
+    details.op-card summary {
+      list-style: none;
+      cursor: pointer;
+      padding: 0.65rem 0.9rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.65rem;
+    }
+    .method {
+      display: inline-block;
+      min-width: 4.1rem;
+      text-align: center;
+      padding: 0.15rem 0.45rem;
+      border-radius: 0.3rem;
+      font-size: 0.75rem;
+      font-weight: 700;
+      color: #06121e;
+      text-transform: uppercase;
+    }
+    .m-get { background: var(--get); }
+    .m-post { background: var(--post); }
+    .m-put { background: var(--put); }
+    .m-delete { background: var(--del); color: #ffffff; }
+    .path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9rem; font-weight: 600; }
+    .summary-txt { color: var(--muted); font-size: 0.85rem; flex: 1 1 240px; }
+    .role-badge {
+      font-size: 0.72rem;
+      padding: 0.12rem 0.45rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--elevated);
+      color: var(--text);
+    }
+    .op-body {
+      padding: 0.85rem 0.95rem 1rem;
+      border-top: 1px solid var(--border);
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      gap: 0.65rem;
+    }
+    .op-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+    pre.resp {
+      margin: 0;
+      padding: 0.75rem;
+      border-radius: 0.4rem;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      overflow: auto;
+      max-height: 280px;
+      font-size: 0.8rem;
+    }
+    .status-banner {
+      padding: 0.6rem 0.85rem;
+      border-radius: 0.4rem;
+      border: 1px solid var(--border);
+      background: var(--elevated);
+      margin-bottom: 1rem;
+      font-size: 0.88rem;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1 id="api-title">Tomo (dicom-lance) OpenAPI 3.1 Explorer</h1>
+      <p id="api-desc">Self-contained interactive API docs &middot; Zero external CDNs &middot; Zero browser storage</p>
+    </div>
+    <div style="display:flex;gap:0.5rem;flex-wrap:wrap">
+      <a href="/" style="color:var(--accent);font-weight:600;text-decoration:none">Open Workstation UI</a>
+      <a href="/api/openapi.json" style="color:var(--accent);font-weight:600;text-decoration:none">Raw openapi.json</a>
+    </div>
+  </header>
+
+  <section class="controls" aria-label="Explorer Controls">
+    <div>
+      <label for="filter-input">Filter endpoints</label>
+      <input id="filter-input" type="text" placeholder="Search path, summary, role, tag..." />
+    </div>
+    <div>
+      <label for="bearer-input">Bearer Token (RAM-only)</label>
+      <input id="bearer-input" type="password" autocomplete="off" placeholder="Optional API_TOKEN or OIDC JWT" />
+    </div>
+    <div>
+      <button id="reload-btn" type="button" class="primary">Reload OpenAPI Spec</button>
+    </div>
+  </section>
+
+  <main>
+    <div id="status-banner" class="status-banner" role="status">Loading OpenAPI 3.1 specification...</div>
+    <div id="tag-bar" class="tag-bar" role="group" aria-label="Filter by API tag"></div>
+    <div id="ops-root"></div>
+  </main>
+
+  <script>
+    const filterEl = document.getElementById('filter-input');
+    const bearerEl = document.getElementById('bearer-input');
+    const reloadBtn = document.getElementById('reload-btn');
+    const statusEl = document.getElementById('status-banner');
+    const tagBarEl = document.getElementById('tag-bar');
+    const opsRootEl = document.getElementById('ops-root');
+    const titleEl = document.getElementById('api-title');
+    const descEl = document.getElementById('api-desc');
+
+    let operations = [];
+    let activeTag = 'ALL';
+
+    function authHeaders() {
+      const tok = bearerEl.value.trim();
+      return tok ? { Authorization: 'Bearer ' + tok } : {};
+    }
+
+    function escHtml(raw) {
+      return String(raw)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    }
+
+    function buildCurl(op) {
+      const url = window.location.origin + op.path;
+      const tokFlag = bearerEl.value.trim() ? ' -H "Authorization: Bearer $API_TOKEN"' : '';
+      return op.method === 'get'
+        ? `curl -sS${tokFlag} "${url}"`
+        : `curl -sS -X ${op.method.toUpperCase()}${tokFlag} "${url}"`;
+    }
+
+    function renderTags() {
+      const tags = new Set(['ALL']);
+      operations.forEach((o) => (o.tags || []).forEach((t) => tags.add(t)));
+      tagBarEl.innerHTML = '';
+      Array.from(tags).forEach((t) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'tag-pill' + (activeTag === t ? ' active' : '');
+        b.textContent = t;
+        b.onclick = () => { activeTag = t; renderTags(); renderOps(); };
+        tagBarEl.appendChild(b);
+      });
+    }
+
+    function renderOps() {
+      const q = filterEl.value.trim().toLowerCase();
+      const filtered = operations.filter((o) => {
+        if (activeTag !== 'ALL' && !(o.tags || []).includes(activeTag)) return false;
+        if (!q) return true;
+        return (
+          o.path.toLowerCase().includes(q) ||
+          o.method.includes(q) ||
+          (o.summary || '').toLowerCase().includes(q) ||
+          (o.role || '').toLowerCase().includes(q) ||
+          (o.tags || []).some((t) => t.toLowerCase().includes(q))
+        );
+      });
+
+      opsRootEl.innerHTML = '';
+      filtered.forEach((op) => {
+        const card = document.createElement('details');
+        card.className = 'op-card';
+
+        const summary = document.createElement('summary');
+        summary.innerHTML = `
+          <span class="method m-${escHtml(op.method)}">${escHtml(op.method)}</span>
+          <span class="path">${escHtml(op.path)}</span>
+          <span class="summary-txt">${escHtml(op.summary || '')}</span>
+          <span class="role-badge">role: ${escHtml(op.role || 'read')}</span>
+        `;
+        card.appendChild(summary);
+
+        const body = document.createElement('div');
+        body.className = 'op-body';
+
+        if (op.parameters && op.parameters.length > 0) {
+          const pTxt = op.parameters.map((p) => `${p.name} (${p.in}${p.required ? ', required' : ''})`).join(', ');
+          const pEl = document.createElement('div');
+          pEl.style.fontSize = '0.84rem';
+          pEl.innerHTML = `<strong>Parameters:</strong> ${escHtml(pTxt)}`;
+          body.appendChild(pEl);
+        }
+
+        const reqRow = document.createElement('div');
+        reqRow.className = 'op-actions';
+        const urlInput = document.createElement('input');
+        urlInput.type = 'text';
+        urlInput.value = op.path;
+        urlInput.style.flex = '1 1 260px';
+        reqRow.appendChild(urlInput);
+
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.textContent = 'Copy curl';
+        copyBtn.onclick = async () => {
+          const cmd = buildCurl({ ...op, path: urlInput.value.trim() || op.path });
+          if (navigator.clipboard) await navigator.clipboard.writeText(cmd);
+          copyBtn.textContent = 'Copied';
+          setTimeout(() => { copyBtn.textContent = 'Copy curl'; }, 1200);
+        };
+        reqRow.appendChild(copyBtn);
+
+        const respPre = document.createElement('pre');
+        respPre.className = 'resp';
+        respPre.hidden = true;
+
+        if (op.method === 'get') {
+          const tryBtn = document.createElement('button');
+          tryBtn.type = 'button';
+          tryBtn.className = 'primary';
+          tryBtn.textContent = 'Try GET';
+          tryBtn.onclick = async () => {
+            respPre.hidden = false;
+            respPre.textContent = 'Executing GET request...';
+            try {
+              const target = urlInput.value.trim() || op.path;
+              const r = await fetch(target, { headers: authHeaders() });
+              const text = await r.text();
+              let formatted = text;
+              try { formatted = JSON.stringify(JSON.parse(text), null, 2); } catch {}
+              respPre.textContent = `HTTP ${r.status} ${r.statusText}\n\n${formatted.slice(0, 8000)}`;
+            } catch (err) {
+              respPre.textContent = 'Request failed: ' + err;
+            }
+          };
+          reqRow.appendChild(tryBtn);
+        }
+
+        body.appendChild(reqRow);
+        body.appendChild(respPre);
+        card.appendChild(body);
+        opsRootEl.appendChild(card);
+      });
+    }
+
+    async function loadSpec() {
+      statusEl.textContent = 'Loading /api/openapi.json...';
+      try {
+        const r = await fetch('/api/openapi.json', { headers: authHeaders() });
+        if (!r.ok) {
+          statusEl.textContent = r.status === 401
+            ? 'HTTP 401 Unauthorized: enter a Bearer token above and click Reload OpenAPI Spec.'
+            : `Failed to fetch /api/openapi.json (HTTP ${r.status}).`;
+          return;
+        }
+        const spec = await r.json();
+        titleEl.textContent = `${spec.info?.title || 'Tomo API'} v${spec.info?.version || ''}`;
+        descEl.textContent = spec.info?.description || descEl.textContent;
+        operations = [];
+        for (const [path, methods] of Object.entries(spec.paths || {})) {
+          for (const [method, details] of Object.entries(methods || {})) {
+            operations.push({
+              path,
+              method: method.toLowerCase(),
+              summary: details.summary || '',
+              tags: details.tags || ['General'],
+              role: details['x-required-role'] || 'read',
+              parameters: details.parameters || [],
+            });
+          }
+        }
+        statusEl.textContent = `Loaded OpenAPI ${spec.openapi || '3.1.0'} with ${operations.length} operations.`;
+        renderTags();
+        renderOps();
+      } catch (err) {
+        statusEl.textContent = 'Error loading /api/openapi.json: ' + err;
+      }
+    }
+
+    filterEl.addEventListener('input', renderOps);
+    reloadBtn.addEventListener('click', loadSpec);
+    loadSpec();
+  </script>
+</body>
+</html>
+"###
 }

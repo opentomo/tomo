@@ -8662,3 +8662,60 @@ async fn test_webhooks_signed_dispatch_retry_rbac_metrics_and_openapi() {
 
     hook_task.abort();
 }
+
+#[tokio::test]
+async fn test_api_docs_self_contained_explorer_is_public_and_cdn_free() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+    let cfg = ServerConfig {
+        api_token: Some("docs-secret-token".to_string()),
+        ..ServerConfig::default()
+    };
+    let app = build_router_with_config(store, None, cfg);
+
+    // 1. /api/docs HTML shell stays public without Bearer auth
+    let docs_res = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/docs").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(docs_res.status(), StatusCode::OK);
+    let ct = docs_res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.starts_with("text/html"));
+    let html = String::from_utf8(
+        docs_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(html.contains("OpenAPI 3.1 Explorer"));
+    assert!(html.contains("/api/openapi.json"));
+    assert!(!html.contains("cdn."));
+    assert!(!html.contains("unpkg.com"));
+    assert!(!html.contains("localStorage"));
+    assert!(!html.contains("sessionStorage"));
+
+    // 2. OpenAPI spec advertises /api/docs as public while protected routes remain authenticated
+    let spec_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/openapi.json")
+                .header(header::AUTHORIZATION, "Bearer docs-secret-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spec_res.status(), StatusCode::OK);
+    let spec: serde_json::Value =
+        serde_json::from_slice(&spec_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(spec["paths"]["/api/docs"]["get"]["x-required-role"], "public");
+}

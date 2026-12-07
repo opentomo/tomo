@@ -768,6 +768,7 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
 
     let base_router = Router::new()
         .route("/healthz", get(healthz))
+        .route("/api/docs", get(get_api_docs))
         .merge(protected_router);
 
     let router = if let Some(dir) = static_dir.filter(|p| p.exists()) {
@@ -864,6 +865,10 @@ fn build_api_stats_response(
 
 async fn get_openapi() -> impl IntoResponse {
     Json(crate::openapi::build_openapi_spec())
+}
+
+async fn get_api_docs() -> impl IntoResponse {
+    axum::response::Html(crate::openapi::render_openapi_docs_html())
 }
 
 async fn get_stats(

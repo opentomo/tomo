@@ -98,6 +98,12 @@ jobs:
           docker compose --profile s3 config >/dev/null
           docker compose -f examples/ohif-v3/docker-compose.yml config >/dev/null
 
+      - name: Validate CLI installer script and Homebrew formula syntax
+        run: |
+          bash -n scripts/install.sh
+          ./scripts/install.sh --dry-run --version v0.14.0 | grep -q 'tomo-v0.14.0-'
+          ruby -c packaging/homebrew/tomo.rb || true
+
   s3-minio:
     runs-on: ubuntu-latest
     steps:
@@ -269,7 +275,8 @@ jobs:
           curl -sf -H 'Accept: image/png' "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/thumbnail" -o /tmp/thumb.png
           test "$(od -An -N4 -tx1 /tmp/thumb.png | tr -d ' \n')" = "89504e47"
           curl -sf "http://127.0.0.1:18095/api/audit?limit=20" | jq -e '.enabled == true and .chain_valid == true and .total_entries >= 2'
-          curl -sf http://127.0.0.1:18095/api/openapi.json | jq -e '.openapi == "3.1.0" and .info.version == "0.14.0" and (.paths["/api/studies/{study}/route"] != null) and (.paths["/api/maintenance/retention"] != null) and (.paths["/wado"] != null) and (.paths["/api/sql"] != null) and (.paths["/dicomweb/studies/{study}/series/{series}/instances/{sop}/bulkdata/{tag}"] != null)'
+          curl -sf http://127.0.0.1:18095/api/docs | grep -q 'Tomo'
+          curl -sf http://127.0.0.1:18095/api/openapi.json | jq -e '.openapi == "3.1.0" and .info.version == "0.14.0" and (.paths["/api/docs"] != null) and (.paths["/api/studies/{study}/route"] != null) and (.paths["/api/maintenance/retention"] != null) and (.paths["/wado"] != null) and (.paths["/api/sql"] != null) and (.paths["/dicomweb/studies/{study}/series/{series}/instances/{sop}/bulkdata/{tag}"] != null)'
           curl -sf -X POST -H 'Content-Type: application/json' -d '{"older_than_date":"2027-01-01","exclude_tags":["baseline"],"dry_run":true}' "http://127.0.0.1:18095/api/maintenance/retention" | jq -e '.dry_run == true and .matched_studies == 1 and .protected_by_tags == 1 and .deleted_studies == 0'
           curl -sf -H 'Accept: application/dicom' "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1/instances/1.2.826.0.1.3680043.10.5432.1001.1.1" -o /tmp/instance.dcm
           test "$(od -An -j128 -N4 -tx1 /tmp/instance.dcm | tr -d ' \n')" = "4449434d"
