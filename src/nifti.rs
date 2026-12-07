@@ -412,8 +412,8 @@ fn slice_to_rescaled_f32(slice: &NiftiSliceInput) -> Result<Vec<f32>, NiftiError
             }
         }
         16 => {
-            for chunk in slice.bytes[..px_count * 2].chunks_exact(2) {
-                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+            for i in 0..px_count {
+                let bits = u16::from_le_bytes([slice.bytes[i * 2], slice.bytes[i * 2 + 1]]);
                 let raw = if slice.pixel_representation == 1 {
                     f64::from(bits as i16)
                 } else {
