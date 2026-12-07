@@ -9,7 +9,6 @@ use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
-use axum::Extension;
 use axum::http::header::{
     ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, RANGE, VARY,
     WWW_AUTHENTICATE,
@@ -18,6 +17,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
+use axum::Extension;
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures::stream;
@@ -27,10 +27,10 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::set_header::SetResponseHeaderLayer;
 
 pub use crate::audit::{AuditEntry, AuditSink, AuditTailReport};
+use crate::auth::{authenticate_token, required_role_for_request, token_fingerprint};
 pub use crate::auth::{
     constant_time_token_eq, AuthContext, OidcAuthError, OidcConfig, OidcVerifier, Role,
 };
-use crate::auth::{authenticate_token, required_role_for_request, token_fingerprint};
 
 use crate::codecs::{
     negotiate_wado_accept, transcode_frame_bytes_for_wado, validate_wado_transcode_params,
@@ -50,8 +50,8 @@ use crate::metrics::{
     audit_auth_failure, audit_auth_forbidden, audit_bulk_tags_updated, audit_cohort_export,
     audit_compaction, audit_directory_ingest_blocked, audit_ingest, audit_job_event, audit_reembed,
     audit_retention_run, audit_series_archive_export, audit_series_deleted,
-    audit_series_tags_updated, audit_study_archive_export, audit_study_deleted,
-    audit_study_routed, classify_http_route, AppMetrics, PROMETHEUS_CONTENT_TYPE,
+    audit_series_tags_updated, audit_study_archive_export, audit_study_deleted, audit_study_routed,
+    classify_http_route, AppMetrics, PROMETHEUS_CONTENT_TYPE,
 };
 use crate::part10::{
     build_zip_archive, encode_reconstructed_part10, encode_reconstructed_part10_with_deid,
@@ -67,8 +67,8 @@ use crate::render::{
     parse_window_param, render_frame_image, RenderFrameInput, RenderOptions, RenderedImageFormat,
 };
 use crate::sql::{
-    execute_store_sql, format_sql_result_csv, SqlQueryError, StoreSqlOptions,
-    DEFAULT_SQL_MAX_ROWS, DEFAULT_SQL_TIMEOUT_MS,
+    execute_store_sql, format_sql_result_csv, SqlQueryError, StoreSqlOptions, DEFAULT_SQL_MAX_ROWS,
+    DEFAULT_SQL_TIMEOUT_MS,
 };
 use crate::sr::{build_tid1500_measurement_sr, MeasurementSrRequest};
 use crate::store::{
@@ -78,6 +78,7 @@ use crate::store::{
     StoreStats, StudySummary,
 };
 use crate::wado_uri::{parse_wado_uri_request, WadoUriError, WadoUriQuery, WadoUriTarget};
+use crate::webhooks::{WebhookDispatcher, WebhookError, WebhookTargetConfig};
 
 const WADO_BOUNDARY: &str = "dicom-lance-boundary";
 const WADO_STREAM_CHUNK_FRAMES: usize = 8;
@@ -98,6 +99,7 @@ pub struct ServerConfig {
     pub dimse_outbound_tls: Option<crate::dimse::DimseOutboundTlsConfig>,
     pub dimse_move_destinations: BTreeMap<String, String>,
     pub audit_log_path: Option<PathBuf>,
+    pub webhooks: Vec<WebhookTargetConfig>,
 }
 
 impl ServerConfig {
@@ -136,6 +138,7 @@ impl Default for ServerConfig {
             dimse_outbound_tls: None,
             dimse_move_destinations: BTreeMap::new(),
             audit_log_path: None,
+            webhooks: Vec::new(),
         }
     }
 }
@@ -148,6 +151,7 @@ pub struct AppState {
     pub metrics: Arc<AppMetrics>,
     pub jobs: Arc<JobManager>,
     pub audit: Arc<AuditSink>,
+    pub webhooks: Arc<WebhookDispatcher>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -181,6 +185,16 @@ pub enum ApiError {
 impl From<PhantomError> for ApiError {
     fn from(err: PhantomError) -> Self {
         Self::Phantom(Box::new(err))
+    }
+}
+
+impl From<WebhookError> for ApiError {
+    fn from(err: WebhookError) -> Self {
+        match err {
+            WebhookError::InvalidConfig(msg) => Self::BadRequest(msg),
+            WebhookError::NotFound(msg) => Self::NotFound(msg),
+            WebhookError::TooManyTargets => Self::BadRequest(err.to_string()),
+        }
     }
 }
 
@@ -221,7 +235,9 @@ impl IntoResponse for ApiError {
             ApiError::Store(StoreError::Cancelled(m)) => (StatusCode::CONFLICT, m),
             ApiError::Ingest(IngestError::Invalid(m)) => (StatusCode::BAD_REQUEST, m),
             ApiError::Ingest(IngestError::Parse(e)) => (StatusCode::BAD_REQUEST, e.to_string()),
-            ApiError::Ingest(IngestError::PixelDecode(e)) => (StatusCode::BAD_REQUEST, e.to_string()),
+            ApiError::Ingest(IngestError::PixelDecode(e)) => {
+                (StatusCode::BAD_REQUEST, e.to_string())
+            }
             other => (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
         };
         (status, Json(serde_json::json!({ "error": msg }))).into_response()
@@ -234,7 +250,9 @@ pub fn parse_cors_origins(origins: &[String]) -> Result<Vec<HeaderValue>, String
     for raw in origins {
         let trimmed = raw.trim();
         if trimmed.is_empty()
-            || trimmed.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            || trimmed
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
         {
             return Err(format!("invalid CORS origin: {raw:?}"));
         }
@@ -265,7 +283,12 @@ async fn observe_http_metrics(
     let route = classify_http_route(req.uri().path());
     let started = Instant::now();
     let response = next.run(req).await;
-    metrics.record_http_request(&method, route, response.status().as_u16(), started.elapsed());
+    metrics.record_http_request(
+        &method,
+        route,
+        response.status().as_u16(),
+        started.elapsed(),
+    );
     response
 }
 
@@ -356,7 +379,8 @@ async fn require_bearer_auth(
             None,
             serde_json::json!({ "method": method, "route": route }),
         );
-        return ApiError::Unauthorized("missing or invalid bearer token".to_string()).into_response();
+        return ApiError::Unauthorized("missing or invalid bearer token".to_string())
+            .into_response();
     };
 
     let auth_ctx = AuthContext {
@@ -513,6 +537,7 @@ pub struct ApiStatsResponse {
     pub dimse_tls_enabled: bool,
     pub dimse_outbound_tls_enabled: bool,
     pub dimse_move_destinations: Vec<String>,
+    pub webhooks_configured: usize,
 }
 
 pub fn build_router(store: Arc<DicomLanceStore>, static_dir: Option<PathBuf>) -> Router {
@@ -550,9 +575,8 @@ pub fn build_router_with_metrics_and_jobs(
     jobs: Arc<JobManager>,
 ) -> Router {
     let audit = match &config.audit_log_path {
-        Some(path) => AuditSink::open(path).unwrap_or_else(|e| {
-            panic!("failed to open durable audit log {}: {e}", path.display())
-        }),
+        Some(path) => AuditSink::open(path)
+            .unwrap_or_else(|e| panic!("failed to open durable audit log {}: {e}", path.display())),
         None => AuditSink::noop(),
     };
     build_router_with_metrics_jobs_and_audit(
@@ -573,6 +597,24 @@ pub fn build_router_with_metrics_jobs_and_audit(
     jobs: Arc<JobManager>,
     audit: Arc<AuditSink>,
 ) -> Router {
+    let webhooks = Arc::new(WebhookDispatcher::new(
+        config.webhooks.clone(),
+        Arc::clone(&metrics),
+    ));
+    build_router_with_metrics_jobs_audit_and_webhooks(
+        store, static_dir, config, metrics, jobs, audit, webhooks,
+    )
+}
+
+pub fn build_router_with_metrics_jobs_audit_and_webhooks(
+    store: Arc<DicomLanceStore>,
+    static_dir: Option<PathBuf>,
+    config: ServerConfig,
+    metrics: Arc<AppMetrics>,
+    jobs: Arc<JobManager>,
+    audit: Arc<AuditSink>,
+    webhooks: Arc<WebhookDispatcher>,
+) -> Router {
     let parsed_origins = parse_cors_origins(&config.cors_origins)
         .expect("CORS origins should be validated at server startup");
     let has_cors_allowlist = !parsed_origins.is_empty();
@@ -588,6 +630,7 @@ pub fn build_router_with_metrics_jobs_and_audit(
         metrics: Arc::clone(&metrics),
         jobs,
         audit,
+        webhooks,
     };
 
     let protected_router = Router::new()
@@ -595,6 +638,9 @@ pub fn build_router_with_metrics_jobs_and_audit(
         .route("/api/openapi.json", get(get_openapi))
         .route("/api/stats", get(get_stats))
         .route("/api/audit", get(get_audit))
+        .route("/api/webhooks", get(list_webhooks).post(create_webhook))
+        .route("/api/webhooks/{id}", delete(delete_webhook))
+        .route("/api/webhooks/{id}/test", post(test_webhook))
         .route("/api/datasets/versions", get(get_dataset_versions))
         .route("/api/export/series", get(export_series_cohort))
         .route("/api/export/frames", get(export_frames_cohort))
@@ -757,7 +803,10 @@ pub fn build_router_with_metrics_jobs_and_audit(
     };
 
     router
-        .layer(middleware::from_fn_with_state(metrics, observe_http_metrics))
+        .layer(middleware::from_fn_with_state(
+            metrics,
+            observe_http_metrics,
+        ))
         .layer(cors)
         .layer(SetResponseHeaderLayer::overriding(
             axum::http::header::HeaderName::from_static("cross-origin-opener-policy"),
@@ -792,6 +841,7 @@ fn build_api_stats_response(
     cfg: &ServerConfig,
     audit: &AuditSink,
     role: Role,
+    webhooks_configured: usize,
 ) -> ApiStatsResponse {
     ApiStatsResponse {
         stats,
@@ -808,6 +858,7 @@ fn build_api_stats_response(
         dimse_tls_enabled: cfg.dimse_tls_enabled,
         dimse_outbound_tls_enabled: cfg.dimse_outbound_tls.is_some(),
         dimse_move_destinations: cfg.dimse_move_destinations.keys().cloned().collect(),
+        webhooks_configured,
     }
 }
 
@@ -826,6 +877,7 @@ async fn get_stats(
         &state.config,
         &state.audit,
         role,
+        state.webhooks.configured_count(),
     )))
 }
 
@@ -835,6 +887,92 @@ async fn get_audit(
 ) -> impl IntoResponse {
     let report = state.audit.read_tail_and_verify(query.limit.unwrap_or(100));
     Json(report)
+}
+
+#[derive(Debug, Deserialize)]
+struct WebhookRegisterRequest {
+    url: String,
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    events: Vec<String>,
+    #[serde(default)]
+    max_retries: Option<u32>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+async fn list_webhooks(State(state): State<AppState>) -> impl IntoResponse {
+    Json(serde_json::json!({
+        "targets": state.webhooks.list_targets_public(),
+        "deliveries": state.webhooks.list_deliveries(50),
+        "supported_events": crate::webhooks::SUPPORTED_WEBHOOK_EVENTS,
+    }))
+}
+
+async fn create_webhook(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    Json(req): Json<WebhookRegisterRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let target = state.webhooks.add_target(
+        &req.url,
+        req.secret,
+        req.events,
+        req.max_retries,
+        req.timeout_ms,
+    )?;
+    state.audit.record(
+        "webhook_registered",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "target_id": target.id,
+            "url": target.url,
+            "events": target.events,
+            "has_secret": target.has_secret,
+        }),
+    );
+    Ok((StatusCode::CREATED, Json(target)))
+}
+
+async fn delete_webhook(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let removed = state.webhooks.remove_target(&id)?;
+    state.audit.record(
+        "webhook_deleted",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "target_id": removed.id,
+            "url": removed.url,
+        }),
+    );
+    Ok(Json(removed))
+}
+
+async fn test_webhook(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let record = state.webhooks.test_target(&id, &state.metrics).await?;
+    state.audit.record(
+        "webhook_tested",
+        if record.ok { "ok" } else { "error" },
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "target_id": record.target_id,
+            "delivery_id": record.delivery_id,
+            "status_code": record.status_code,
+            "attempts": record.attempts,
+            "ok": record.ok,
+        }),
+    );
+    Ok(Json(record))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -859,7 +997,9 @@ pub struct FramesExportQuery {
     pub limit: Option<usize>,
 }
 
-async fn get_dataset_versions(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+async fn get_dataset_versions(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, ApiError> {
     let versions = state.store.list_dataset_versions().await?;
     Ok(Json(versions))
 }
@@ -894,7 +1034,12 @@ async fn export_series_cohort(
     {
         rows.retain(|r| match_dicom_date_range(date_filter, &r.study_date));
     }
-    if let Some(tag_raw) = query.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(tag_raw) = query
+        .tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let safe_tag = validate_cohort_tag(tag_raw)?;
         rows.retain(|r| r.cohort_tags.iter().any(|t| t == &safe_tag));
     }
@@ -1008,18 +1153,16 @@ async fn invalidate_cache(
     state.store.invalidate_cache().await;
     let stats = state.store.get_stats().await?;
     let actor = auth_ext.as_ref().map(|Extension(c)| c);
-    state.audit.record(
-        "cache_invalidate",
-        "ok",
-        actor,
-        serde_json::json!({}),
-    );
+    state
+        .audit
+        .record("cache_invalidate", "ok", actor, serde_json::json!({}));
     let role = actor.map_or(Role::Admin, |c| c.role);
     Ok(Json(build_api_stats_response(
         stats,
         &state.config,
         &state.audit,
         role,
+        state.webhooks.configured_count(),
     )))
 }
 
@@ -1039,6 +1182,14 @@ async fn delete_study(
         "study_deleted",
         "ok",
         auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "study_instance_uid": report.study_instance_uid,
+            "series_deleted": report.series_deleted,
+            "frames_deleted": report.frames_deleted,
+        }),
+    );
+    state.webhooks.dispatch_event(
+        "study.deleted",
         serde_json::json!({
             "study_instance_uid": report.study_instance_uid,
             "series_deleted": report.series_deleted,
@@ -1065,6 +1216,15 @@ async fn delete_series(
         "series_deleted",
         "ok",
         auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "study_instance_uid": report.study_instance_uid,
+            "series_instance_uid": report.series_instance_uid,
+            "series_deleted": report.series_deleted,
+            "frames_deleted": report.frames_deleted,
+        }),
+    );
+    state.webhooks.dispatch_event(
+        "series.deleted",
         serde_json::json!({
             "study_instance_uid": report.study_instance_uid,
             "series_instance_uid": report.series_instance_uid,
@@ -1225,8 +1385,8 @@ async fn download_archive_zip(
             );
         }
     }
-    let manifest_bytes =
-        serde_json::to_vec_pretty(&manifest_obj).map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest_obj)
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     let mut ordered_entries = Vec::with_capacity(zip_entries.len() + 1);
     ordered_entries.push(ZipEntryInput {
@@ -1415,30 +1575,30 @@ async fn route_study_to_pacs(
     )
     .await
     .map_err(|e| {
-            state.metrics.record_study_route("failure");
-            audit_study_routed(
-                &clean_study,
-                clean_series.as_deref(),
-                &dest_ae,
-                0,
-                total,
-                "failure",
-            );
-            state.audit.record(
-                "study_routed",
-                "failure",
-                auth_ext.as_ref().map(|Extension(c)| c),
-                serde_json::json!({
-                    "study_instance_uid": clean_study,
-                    "series_instance_uid": clean_series,
-                    "destination_ae": dest_ae,
-                    "instances_total": total,
-                    "instances_sent": 0,
-                    "instances_failed": total,
-                }),
-            );
-            ApiError::BadGateway(format!("DIMSE C-STORE forwarding to {dest_ae} failed: {e}"))
-        })?;
+        state.metrics.record_study_route("failure");
+        audit_study_routed(
+            &clean_study,
+            clean_series.as_deref(),
+            &dest_ae,
+            0,
+            total,
+            "failure",
+        );
+        state.audit.record(
+            "study_routed",
+            "failure",
+            auth_ext.as_ref().map(|Extension(c)| c),
+            serde_json::json!({
+                "study_instance_uid": clean_study,
+                "series_instance_uid": clean_series,
+                "destination_ae": dest_ae,
+                "instances_total": total,
+                "instances_sent": 0,
+                "instances_failed": total,
+            }),
+        );
+        ApiError::BadGateway(format!("DIMSE C-STORE forwarding to {dest_ae} failed: {e}"))
+    })?;
 
     let mut sent = 0usize;
     let mut failed = 0usize;
@@ -1530,6 +1690,18 @@ async fn run_retention_policy(
             "compacted": report.compacted,
         }),
     );
+    if !report.dry_run {
+        state.webhooks.dispatch_event(
+            "retention.completed",
+            serde_json::json!({
+                "cutoff_date": report.cutoff_date,
+                "deleted_studies": report.deleted_studies,
+                "deleted_series": report.deleted_series,
+                "deleted_frames": report.deleted_frames,
+                "compacted": report.compacted,
+            }),
+        );
+    }
     Ok(Json(report))
 }
 
@@ -1555,7 +1727,12 @@ async fn compact_datasets(
     if job_query.run_async == Some(true) {
         let (job, cancel) = state.jobs.create_job(JobKind::Compact, "queued");
         let job_id = job.id.clone();
-        audit_job_event(&job_id, JobKind::Compact.as_str(), "queued", "compact requested");
+        audit_job_event(
+            &job_id,
+            JobKind::Compact.as_str(),
+            "queued",
+            "compact requested",
+        );
         state.audit.record(
             "async_maintenance_job",
             "queued",
@@ -1571,7 +1748,12 @@ async fn compact_datasets(
                 state_bg
                     .metrics
                     .record_job_outcome(JobKind::Compact.as_str(), "cancelled");
-                audit_job_event(&job_id, JobKind::Compact.as_str(), "cancelled", "cancelled while queued");
+                audit_job_event(
+                    &job_id,
+                    JobKind::Compact.as_str(),
+                    "cancelled",
+                    "cancelled while queued",
+                );
                 return;
             }
             state_bg.jobs.mark_running(&job_id, "compacting_series");
@@ -1598,7 +1780,12 @@ async fn compact_datasets(
                     state_bg
                         .metrics
                         .record_job_outcome(JobKind::Compact.as_str(), "succeeded");
-                    audit_job_event(&job_id, JobKind::Compact.as_str(), "succeeded", "compaction finished");
+                    audit_job_event(
+                        &job_id,
+                        JobKind::Compact.as_str(),
+                        "succeeded",
+                        "compaction finished",
+                    );
                 }
                 Err(StoreError::Cancelled(msg)) => {
                     state_bg.jobs.mark_cancelled(&job_id, "cancelled");
@@ -1657,12 +1844,22 @@ async fn reembed_datasets(
     };
 
     if job_query.run_async == Some(true) {
-        if let Some(raw) = opts.study_uid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(raw) = opts
+            .study_uid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             validate_sql_literal(raw, "study_instance_uid")?;
         }
         let (job, cancel) = state.jobs.create_job(JobKind::Reembed, "queued");
         let job_id = job.id.clone();
-        audit_job_event(&job_id, JobKind::Reembed.as_str(), "queued", "reembed requested");
+        audit_job_event(
+            &job_id,
+            JobKind::Reembed.as_str(),
+            "queued",
+            "reembed requested",
+        );
 
         let state_bg = state.clone();
         tokio::spawn(async move {
@@ -1672,7 +1869,12 @@ async fn reembed_datasets(
                 state_bg
                     .metrics
                     .record_job_outcome(JobKind::Reembed.as_str(), "cancelled");
-                audit_job_event(&job_id, JobKind::Reembed.as_str(), "cancelled", "cancelled while queued");
+                audit_job_event(
+                    &job_id,
+                    JobKind::Reembed.as_str(),
+                    "cancelled",
+                    "cancelled while queued",
+                );
                 return;
             }
             state_bg.jobs.mark_running(&job_id, "scanning_datasets");
@@ -1701,7 +1903,12 @@ async fn reembed_datasets(
                     state_bg
                         .metrics
                         .record_job_outcome(JobKind::Reembed.as_str(), "succeeded");
-                    audit_job_event(&job_id, JobKind::Reembed.as_str(), "succeeded", "reembed finished");
+                    audit_job_event(
+                        &job_id,
+                        JobKind::Reembed.as_str(),
+                        "succeeded",
+                        "reembed finished",
+                    );
                 }
                 Err(StoreError::Cancelled(msg)) => {
                     state_bg.jobs.mark_cancelled(&job_id, "cancelled");
@@ -1790,7 +1997,9 @@ async fn cancel_job(
             }
             Ok(Json(job))
         }
-        Err(JobCancelError::NotFound(id)) => Err(ApiError::NotFound(format!("job not found: {id}"))),
+        Err(JobCancelError::NotFound(id)) => {
+            Err(ApiError::NotFound(format!("job not found: {id}")))
+        }
         Err(JobCancelError::AlreadyFinished(st)) => Err(ApiError::Conflict(format!(
             "job already finished with status {}",
             st.as_str()
@@ -1926,10 +2135,9 @@ async fn search_by_image(
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
             "file" | "image" => {
-                let data = field
-                    .bytes()
-                    .await
-                    .map_err(|e| ApiError::BadRequest(format!("failed reading image bytes: {e}")))?;
+                let data = field.bytes().await.map_err(|e| {
+                    ApiError::BadRequest(format!("failed reading image bytes: {e}"))
+                })?;
                 if data.len() > MAX_QUERY_IMAGE_BYTES {
                     return Err(ApiError::BadRequest(format!(
                         "query image exceeds {} MiB limit",
@@ -2052,7 +2260,10 @@ async fn get_series_segmentations(
     State(state): State<AppState>,
     AxumPath((study, series)): AxumPath<(String, String)>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let segmentations = state.store.get_series_segmentations(&study, &series).await?;
+    let segmentations = state
+        .store
+        .get_series_segmentations(&study, &series)
+        .await?;
     Ok(Json(serde_json::json!({
         "study_instance_uid": study,
         "referenced_series_instance_uid": series,
@@ -2120,6 +2331,15 @@ async fn create_measurement_sr(
             "series_instance_uid": generated.series_instance_uid,
             "series_ingested": report.series_ingested,
             "frames_ingested": report.frames_ingested,
+        }),
+    );
+    state.webhooks.dispatch_event(
+        "sr.created",
+        serde_json::json!({
+            "study_instance_uid": generated.study_instance_uid,
+            "series_instance_uid": generated.series_instance_uid,
+            "sop_instance_uid": generated.sop_instance_uid,
+            "series_ingested": report.series_ingested,
         }),
     );
 
@@ -2213,6 +2433,16 @@ async fn seed_phantoms(
             "frames": report.frames_ingested,
         }),
     );
+    state.webhooks.dispatch_event(
+        "study.ingested",
+        serde_json::json!({
+            "source": "seed_phantoms",
+            "deidentify": deid_enabled,
+            "study_uids": report.study_uids,
+            "series_ingested": report.series_ingested,
+            "frames_ingested": report.frames_ingested,
+        }),
+    );
     Ok(Json(report))
 }
 
@@ -2243,10 +2473,11 @@ async fn ingest_upload(
     }
     let deid = effective_deid(&state.config.deid, query.deidentify);
     let deid_enabled = deid.is_some();
-    let parsed =
-        tokio::task::spawn_blocking(move || parse_dicom_instances_with_deid(&buffers, deid.as_ref()))
-            .await
-            .map_err(|e| ApiError::BadRequest(e.to_string()))??;
+    let parsed = tokio::task::spawn_blocking(move || {
+        parse_dicom_instances_with_deid(&buffers, deid.as_ref())
+    })
+    .await
+    .map_err(|e| ApiError::BadRequest(e.to_string()))??;
     let report = state.store.ingest(&parsed).await?;
     state
         .metrics
@@ -2268,6 +2499,16 @@ async fn ingest_upload(
             "frames": report.frames_ingested,
         }),
     );
+    state.webhooks.dispatch_event(
+        "study.ingested",
+        serde_json::json!({
+            "source": "upload",
+            "deidentify": deid_enabled,
+            "study_uids": report.study_uids,
+            "series_ingested": report.series_ingested,
+            "frames_ingested": report.frames_ingested,
+        }),
+    );
     Ok(Json(report))
 }
 
@@ -2283,7 +2524,11 @@ fn collect_dcm_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(),
                 .and_then(|e| e.to_str())
                 .map(|e| e.eq_ignore_ascii_case("dcm") || e.eq_ignore_ascii_case("dicom"))
                 .unwrap_or(true);
-            if ext_ok && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+            if ext_ok
+                && !p
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+            {
                 out.push(p);
             }
         }
@@ -2371,6 +2616,16 @@ async fn ingest_directory(
             "frames": report.frames_ingested,
         }),
     );
+    state.webhooks.dispatch_event(
+        "study.ingested",
+        serde_json::json!({
+            "source": "directory",
+            "deidentify": deid_enabled,
+            "study_uids": report.study_uids,
+            "series_ingested": report.series_ingested,
+            "frames_ingested": report.frames_ingested,
+        }),
+    );
     Ok(Json(report))
 }
 
@@ -2439,9 +2694,7 @@ pub fn split_multipart_related(body: &[u8], boundary: &str) -> Vec<Bytes> {
 
         let next_match = find_bytes(&body[header_start..], &delim);
         let has_next_delim = next_match.is_some();
-        let next_delim = next_match
-            .map(|r| header_start + r)
-            .unwrap_or(body.len());
+        let next_delim = next_match.map(|r| header_start + r).unwrap_or(body.len());
 
         let segment = &body[header_start..next_delim];
         let payload_start = if let Some(idx) = find_bytes(segment, b"\r\n\r\n") {
@@ -2500,10 +2753,11 @@ async fn stow_studies(
 
     let deid = effective_deid(&state.config.deid, query.deidentify);
     let deid_enabled = deid.is_some();
-    let parsed =
-        tokio::task::spawn_blocking(move || parse_dicom_instances_with_deid(&buffers, deid.as_ref()))
-            .await
-            .map_err(|e| ApiError::BadRequest(e.to_string()))??;
+    let parsed = tokio::task::spawn_blocking(move || {
+        parse_dicom_instances_with_deid(&buffers, deid.as_ref())
+    })
+    .await
+    .map_err(|e| ApiError::BadRequest(e.to_string()))??;
     let report = state.store.ingest(&parsed).await?;
     state
         .metrics
@@ -2525,6 +2779,16 @@ async fn stow_studies(
             "frames": report.frames_ingested,
         }),
     );
+    state.webhooks.dispatch_event(
+        "study.ingested",
+        serde_json::json!({
+            "source": "stow_rs",
+            "deidentify": deid_enabled,
+            "study_uids": report.study_uids,
+            "series_ingested": report.series_ingested,
+            "frames_ingested": report.frames_ingested,
+        }),
+    );
 
     let resp_json = serde_json::json!({
         "00081190": { "vr": "UR", "Value": report.study_uids.iter().map(|u| format!("/dicomweb/studies/{u}")).collect::<Vec<_>>() },
@@ -2534,7 +2798,9 @@ async fn stow_studies(
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/dicom+json")
-        .body(Body::from(serde_json::to_vec(&resp_json).unwrap_or_default()))
+        .body(Body::from(
+            serde_json::to_vec(&resp_json).unwrap_or_default(),
+        ))
         .map_err(|e| ApiError::BadRequest(e.to_string()))
 }
 
@@ -2701,7 +2967,13 @@ fn extract_request_origin(headers: &HeaderMap) -> Option<String> {
     let scheme = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(',').next().unwrap_or("").trim().to_ascii_lowercase())
+        .map(|s| {
+            s.split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
         .filter(|s| s == "https" || s == "http")
         .unwrap_or_else(|| "http".to_string());
     Some(format!("{scheme}://{host}"))
@@ -2748,7 +3020,10 @@ async fn wado_series_metadata(
     AxumPath((study, series)): AxumPath<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let mut meta = state.store.get_series_wado_metadata(&study, &series).await?;
+    let mut meta = state
+        .store
+        .get_series_wado_metadata(&study, &series)
+        .await?;
     if meta.is_empty() {
         return Err(ApiError::NotFound(format!(
             "no metadata found for series {series}"
@@ -2888,9 +3163,10 @@ pub fn parse_frame_numbers(frames_str: &str) -> Result<Vec<i32>, ApiError> {
     }
     let mut out = Vec::new();
     for seg in trimmed.split(',') {
-        let n = seg.trim().parse::<i32>().map_err(|_| {
-            ApiError::BadRequest(format!("invalid frame list: {frames_str}"))
-        })?;
+        let n = seg
+            .trim()
+            .parse::<i32>()
+            .map_err(|_| ApiError::BadRequest(format!("invalid frame list: {frames_str}")))?;
         if n < 1 {
             return Err(ApiError::BadRequest(format!(
                 "invalid frame number {n} in frame list: {frames_str}"
@@ -2938,10 +3214,11 @@ async fn wado_retrieve_instances(
             .ok_or_else(|| ApiError::NotFound("DICOM instance not found".to_string()))?;
         let input = DicomLanceStore::read_resolved_instance(&dataset, &handle).await?;
         let syntax = negotiated.syntax;
-        let part10 = tokio::task::spawn_blocking(move || encode_reconstructed_part10(&input, syntax))
-            .await
-            .map_err(|e| ApiError::BadRequest(e.to_string()))?
-            .map_err(ApiError::BadRequest)?;
+        let part10 =
+            tokio::task::spawn_blocking(move || encode_reconstructed_part10(&input, syntax))
+                .await
+                .map_err(|e| ApiError::BadRequest(e.to_string()))?
+                .map_err(ApiError::BadRequest)?;
         state.metrics.record_wado_part10_bytes(part10.len() as u64);
         return Response::builder()
             .status(StatusCode::OK)
@@ -2951,9 +3228,8 @@ async fn wado_retrieve_instances(
             .map_err(|e| ApiError::BadRequest(e.to_string()));
     }
 
-    let ct_header = format!(
-        "multipart/related; type=\"application/dicom\"; boundary=\"{WADO_BOUNDARY}\""
-    );
+    let ct_header =
+        format!("multipart/related; type=\"application/dicom\"; boundary=\"{WADO_BOUNDARY}\"");
     let stream_state = WadoInstanceStreamState {
         dataset,
         metrics: Arc::clone(&state.metrics),
@@ -3164,11 +3440,21 @@ async fn wado_instance_frames(
 
 fn parse_rendered_options(query: &RenderedQuery) -> Result<RenderOptions, ApiError> {
     parse_iccprofile_param(query.iccprofile.as_deref()).map_err(ApiError::BadRequest)?;
-    let window = match query.window.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let window = match query
+        .window
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => Some(parse_window_param(raw).map_err(ApiError::BadRequest)?),
         None => None,
     };
-    let viewport = match query.viewport.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let viewport = match query
+        .viewport
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(raw) => Some(parse_viewport_param(raw).map_err(ApiError::BadRequest)?),
         None => None,
     };
@@ -3232,9 +3518,8 @@ async fn render_blobs_to_response(
             .map(|bytes| (part_ct, bytes.as_slice()))
             .collect();
         let body = encode_multipart_related(WADO_BOUNDARY, &refs);
-        let ct_header = format!(
-            "multipart/related; type=\"{part_ct}\"; boundary=\"{WADO_BOUNDARY}\""
-        );
+        let ct_header =
+            format!("multipart/related; type=\"{part_ct}\"; boundary=\"{WADO_BOUNDARY}\"");
         Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, ct_header)
@@ -3538,7 +3823,14 @@ pub async fn serve_with_store(
     static_dir: Option<PathBuf>,
     seed_on_start: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    serve_with_config(addr, store, static_dir, seed_on_start, ServerConfig::default()).await
+    serve_with_config(
+        addr,
+        store,
+        static_dir,
+        seed_on_start,
+        ServerConfig::default(),
+    )
+    .await
 }
 
 pub async fn serve_with_config(
@@ -3620,6 +3912,38 @@ pub async fn serve_with_config_metrics_audit_and_shutdown(
     metrics: Arc<AppMetrics>,
     jobs: Arc<JobManager>,
     audit: Arc<AuditSink>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let webhooks = Arc::new(WebhookDispatcher::new(
+        config.webhooks.clone(),
+        Arc::clone(&metrics),
+    ));
+    serve_with_config_metrics_audit_webhooks_and_shutdown(
+        addr,
+        store,
+        static_dir,
+        seed_on_start,
+        config,
+        metrics,
+        jobs,
+        audit,
+        webhooks,
+        shutdown,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_config_metrics_audit_webhooks_and_shutdown(
+    addr: SocketAddr,
+    store: Arc<DicomLanceStore>,
+    static_dir: Option<PathBuf>,
+    seed_on_start: bool,
+    config: ServerConfig,
+    metrics: Arc<AppMetrics>,
+    jobs: Arc<JobManager>,
+    audit: Arc<AuditSink>,
+    webhooks: Arc<WebhookDispatcher>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     parse_cors_origins(&config.cors_origins)?;
@@ -3647,6 +3971,16 @@ pub async fn serve_with_config_metrics_audit_and_shutdown(
                     "frames": report.frames_ingested,
                 }),
             );
+            webhooks.dispatch_event(
+                "study.ingested",
+                serde_json::json!({
+                    "source": "seed_on_start",
+                    "deidentify": deid_enabled,
+                    "study_uids": report.study_uids,
+                    "series_ingested": report.series_ingested,
+                    "frames_ingested": report.frames_ingested,
+                }),
+            );
             tracing::info!(
                 series = report.series_ingested,
                 frames = report.frames_ingested,
@@ -3655,13 +3989,14 @@ pub async fn serve_with_config_metrics_audit_and_shutdown(
         }
     }
 
-    let router = build_router_with_metrics_jobs_and_audit(
+    let router = build_router_with_metrics_jobs_audit_and_webhooks(
         store,
         static_dir,
         config,
         metrics,
         Arc::clone(&jobs),
         audit,
+        webhooks,
     );
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "dicom-lance server listening");

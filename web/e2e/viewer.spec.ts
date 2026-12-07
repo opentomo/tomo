@@ -1484,4 +1484,147 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
     expect(storageCounts).toEqual({ local: 0, session: 0 });
     expect(errors).toEqual([]);
   });
+
+  test('manages Admin Event Webhooks modal (register, test, remove) with Axe WCAG 2.2 AA and Zero Browser Storage', async ({
+    page,
+  }) => {
+    const targets: Array<{
+      id: string;
+      url: string;
+      has_secret: boolean;
+      events: string[];
+      max_retries: number;
+      timeout_ms: number;
+    }> = [];
+    const deliveries: Array<{
+      delivery_id: string;
+      target_id: string;
+      url: string;
+      event: string;
+      status_code: number | null;
+      attempts: number;
+      ok: boolean;
+      error: string | null;
+      timestamp_unix_secs: number;
+    }> = [];
+
+    await page.route('**/api/webhooks/*/test', (route) => {
+      const url = new URL(route.request().url());
+      const id = decodeURIComponent(url.pathname.split('/')[3] ?? 'wh-0001');
+      const target = targets.find((t) => t.id === id);
+      const rec = {
+        delivery_id: `dlv-00000${deliveries.length + 1}`,
+        target_id: id,
+        url: target?.url ?? 'https://ai.example.org/hooks/tomo',
+        event: 'webhook.test',
+        status_code: 200,
+        attempts: 1,
+        ok: true,
+        error: null,
+        timestamp_unix_secs: 1700000000,
+      };
+      deliveries.unshift(rec);
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(rec),
+      });
+    });
+
+    await page.route('**/api/webhooks/*', (route) => {
+      if (route.request().method() === 'DELETE') {
+        const url = new URL(route.request().url());
+        const id = decodeURIComponent(url.pathname.split('/')[3] ?? '');
+        const idx = targets.findIndex((t) => t.id === id);
+        const removed = idx >= 0 ? targets.splice(idx, 1)[0] : null;
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify(removed),
+        });
+      }
+      return route.continue();
+    });
+
+    await page.route('**/api/webhooks', async (route) => {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON() as {
+          url: string;
+          secret?: string;
+          events?: string[];
+        };
+        const created = {
+          id: `wh-000${targets.length + 1}`,
+          url: body.url,
+          has_secret: Boolean(body.secret),
+          events: body.events ?? ['study.ingested'],
+          max_retries: 3,
+          timeout_ms: 5000,
+        };
+        targets.push(created);
+        return route.fulfill({
+          status: 201,
+          contentType: 'application/json',
+          body: JSON.stringify(created),
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          targets,
+          deliveries,
+          supported_events: [
+            'study.ingested',
+            'sr.created',
+            'study.deleted',
+            'series.deleted',
+            'retention.completed',
+            'webhook.test',
+          ],
+        }),
+      });
+    });
+
+    const errors = collectErrors(page);
+    await page.goto('/');
+
+    const openBtn = page.getByRole('button', { name: /^Webhooks/ });
+    await expect(openBtn).toBeEnabled({ timeout: 15_000 });
+    await openBtn.click();
+
+    const dialog = page.getByRole('dialog', { name: 'Event-Driven AI Pipeline Webhooks' });
+    await expect(dialog).toBeVisible();
+
+    await dialog.getByLabel(/Endpoint URL/i).fill('https://ai.example.org/hooks/tomo');
+    await dialog.getByLabel(/HMAC-SHA256 Secret/i).fill('super-secret-signing-key');
+    await dialog.getByRole('button', { name: 'Register Webhook' }).click();
+
+    await expect(dialog.getByRole('rowheader', { name: 'wh-0001' })).toBeVisible();
+    await expect(dialog.getByText('https://ai.example.org/hooks/tomo')).toBeVisible();
+    await expect(dialog.getByText('HMAC-SHA256', { exact: true })).toBeVisible();
+
+    await dialog.getByRole('button', { name: 'Test', exact: true }).click();
+    await expect(dialog.getByRole('rowheader', { name: 'dlv-000001' })).toBeVisible();
+    await expect(dialog.getByText('OK (200)')).toBeVisible();
+
+    const webhooksA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(webhooksA11y.violations).toEqual([]);
+
+    await dialog.getByRole('button', { name: 'Remove', exact: true }).click();
+    await expect(dialog.getByText('No webhook endpoints registered.')).toBeVisible();
+
+    await dialog.getByRole('button', { name: 'Close' }).click();
+    await expect(dialog).toBeHidden();
+
+    const storageCounts = await page.evaluate(() => ({
+      local: window.localStorage.length,
+      session: window.sessionStorage.length,
+    }));
+    expect(storageCounts).toEqual({ local: 0, session: 0 });
+    expect(errors).toEqual([]);
+  });
 });

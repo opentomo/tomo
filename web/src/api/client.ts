@@ -207,6 +207,7 @@ export interface StoreStats {
   dimse_ae_title?: string | null;
   dimse_port?: number | null;
   dimse_move_destinations?: string[];
+  webhooks_configured?: number;
   blob_v2_kind_sample: string | null;
   blob_v2_inline_threshold_bytes: number;
   series_dataset: DatasetStats;
@@ -1215,4 +1216,92 @@ export async function runLakehouseSql(req: SqlQueryRequest): Promise<SqlQueryRes
     throw new Error(msg || `SQL query failed (${res.status})`);
   }
   return (await res.json()) as SqlQueryResponse;
+}
+
+export interface WebhookTargetPublic {
+  id: string;
+  url: string;
+  has_secret: boolean;
+  events: string[];
+  max_retries: number;
+  timeout_ms: number;
+}
+
+export interface WebhookDeliveryRecord {
+  delivery_id: string;
+  target_id: string;
+  url: string;
+  event: string;
+  status_code: number | null;
+  attempts: number;
+  ok: boolean;
+  error: string | null;
+  timestamp_unix_secs: number;
+}
+
+export interface WebhooksListResponse {
+  targets: WebhookTargetPublic[];
+  deliveries: WebhookDeliveryRecord[];
+  supported_events: string[];
+}
+
+export interface CreateWebhookRequest {
+  url: string;
+  secret?: string;
+  events: string[];
+  max_retries?: number;
+  timeout_ms?: number;
+}
+
+export async function fetchWebhooks(): Promise<WebhooksListResponse> {
+  const res = await apiFetch('/api/webhooks', {
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    const raw = await res.text();
+    throw new Error(`Webhook fetch failed (${res.status}): ${raw}`);
+  }
+  return (await res.json()) as WebhooksListResponse;
+}
+
+export async function createWebhookTarget(req: CreateWebhookRequest): Promise<WebhookTargetPublic> {
+  const res = await apiFetch('/api/webhooks', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    const raw = await res.text();
+    let msg = raw;
+    try {
+      const parsed = JSON.parse(raw) as { error?: string };
+      if (parsed.error) msg = parsed.error;
+    } catch {
+      // keep raw message
+    }
+    throw new Error(msg || `Webhook creation failed (${res.status})`);
+  }
+  return (await res.json()) as WebhookTargetPublic;
+}
+
+export async function deleteWebhookTarget(id: string): Promise<WebhookTargetPublic> {
+  const res = await apiFetch(`/api/webhooks/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) {
+    const raw = await res.text();
+    throw new Error(`Webhook delete failed (${res.status}): ${raw}`);
+  }
+  return (await res.json()) as WebhookTargetPublic;
+}
+
+export async function testWebhookTarget(id: string): Promise<WebhookDeliveryRecord> {
+  const res = await apiFetch(`/api/webhooks/${encodeURIComponent(id)}/test`, {
+    method: 'POST',
+  });
+  if (!res.ok) {
+    const raw = await res.text();
+    throw new Error(`Webhook test failed (${res.status}): ${raw}`);
+  }
+  return (await res.json()) as WebhookDeliveryRecord;
 }

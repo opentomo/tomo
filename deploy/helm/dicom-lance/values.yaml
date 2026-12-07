@@ -36,6 +36,11 @@ audit:
   enabled: true
   path: "/data/audit.ndjson"
 
+webhooks:
+  url: ""
+  secret: ""
+  events: "study.ingested,sr.created,study.deleted,series.deleted,retention.completed"
+
 dimse:
   enabled: true
   port: 11112

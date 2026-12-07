@@ -72,17 +72,17 @@ pub const DIMSE_STATUS_REFUSED_MOVE_DEST_UNKNOWN: u16 = 0xA801;
 pub const DIMSE_STATUS_REFUSED_UNSUPPORTED: u16 = 0x0122;
 
 pub const SUPPORTED_DIMSE_TRANSFER_SYNTAXES: &[&str] = &[
-    "1.2.840.10008.1.2.1",    // Explicit VR Little Endian
-    "1.2.840.10008.1.2",      // Implicit VR Little Endian
-    "1.2.840.10008.1.2.5",    // RLE Lossless
-    "1.2.840.10008.1.2.4.50", // JPEG Baseline
-    "1.2.840.10008.1.2.4.51", // JPEG Extended
-    "1.2.840.10008.1.2.4.57", // JPEG Lossless
-    "1.2.840.10008.1.2.4.70", // JPEG Lossless First-Order
-    "1.2.840.10008.1.2.4.90", // JPEG 2000 Lossless
-    "1.2.840.10008.1.2.4.91", // JPEG 2000
-    "1.2.840.10008.1.2.4.92", // JPEG 2000 Part 2 Multi-Component Lossless
-    "1.2.840.10008.1.2.4.93", // JPEG 2000 Part 2 Multi-Component
+    "1.2.840.10008.1.2.1",     // Explicit VR Little Endian
+    "1.2.840.10008.1.2",       // Implicit VR Little Endian
+    "1.2.840.10008.1.2.5",     // RLE Lossless
+    "1.2.840.10008.1.2.4.50",  // JPEG Baseline
+    "1.2.840.10008.1.2.4.51",  // JPEG Extended
+    "1.2.840.10008.1.2.4.57",  // JPEG Lossless
+    "1.2.840.10008.1.2.4.70",  // JPEG Lossless First-Order
+    "1.2.840.10008.1.2.4.90",  // JPEG 2000 Lossless
+    "1.2.840.10008.1.2.4.91",  // JPEG 2000
+    "1.2.840.10008.1.2.4.92",  // JPEG 2000 Part 2 Multi-Component Lossless
+    "1.2.840.10008.1.2.4.93",  // JPEG 2000 Part 2 Multi-Component
     "1.2.840.10008.1.2.4.201", // HTJ2K Lossless
     "1.2.840.10008.1.2.4.202", // HTJ2K Lossless RPCL
     "1.2.840.10008.1.2.4.203", // HTJ2K
@@ -127,6 +127,7 @@ pub struct DimseConfig {
     pub move_destinations: BTreeMap<String, String>,
     pub tls: Option<DimseTlsConfig>,
     pub outbound_tls: Option<DimseOutboundTlsConfig>,
+    pub webhooks: Option<Arc<crate::webhooks::WebhookDispatcher>>,
 }
 
 impl Default for DimseConfig {
@@ -142,6 +143,7 @@ impl Default for DimseConfig {
             move_destinations: BTreeMap::new(),
             tls: None,
             outbound_tls: None,
+            webhooks: None,
         }
     }
 }
@@ -645,8 +647,9 @@ pub fn parse_associate_rq(payload: &[u8]) -> Result<AssociateRq, DimseError> {
                     sub += sub_len;
                     match sub_type {
                         0x51 if sub_val.len() >= 4 => {
-                            max_pdu_length =
-                                u32::from_be_bytes([sub_val[0], sub_val[1], sub_val[2], sub_val[3]]);
+                            max_pdu_length = u32::from_be_bytes([
+                                sub_val[0], sub_val[1], sub_val[2], sub_val[3],
+                            ]);
                         }
                         0x52 => impl_class_uid = Some(decode_uid_trimmed(sub_val)),
                         0x54 => role_selections.push(parse_role_selection_subitem(sub_val)?),
@@ -830,8 +833,9 @@ pub fn parse_associate_ac(payload: &[u8]) -> Result<AssociateAc, DimseError> {
                     sub += sub_len;
                     match sub_type {
                         0x51 if sub_val.len() >= 4 => {
-                            max_pdu_length =
-                                u32::from_be_bytes([sub_val[0], sub_val[1], sub_val[2], sub_val[3]]);
+                            max_pdu_length = u32::from_be_bytes([
+                                sub_val[0], sub_val[1], sub_val[2], sub_val[3],
+                            ]);
                         }
                         0x52 => impl_class_uid = Some(decode_uid_trimmed(sub_val)),
                         0x54 => role_selections.push(parse_role_selection_subitem(sub_val)?),
@@ -894,7 +898,12 @@ pub fn decode_p_data_pdvs(payload: &[u8]) -> Result<Vec<PdvItem>, DimseError> {
     Ok(out)
 }
 
-pub fn encode_p_data_pdv(pc_id: u8, is_command: bool, is_last: bool, data: &[u8]) -> Result<Vec<u8>, DimseError> {
+pub fn encode_p_data_pdv(
+    pc_id: u8,
+    is_command: bool,
+    is_last: bool,
+    data: &[u8],
+) -> Result<Vec<u8>, DimseError> {
     let pdv_len = u32::try_from(data.len().saturating_add(2))
         .map_err(|_| DimseError::Protocol("PDV exceeds u32 length".to_string()))?;
     let mut hdr: u8 = 0;
@@ -977,9 +986,8 @@ pub fn parse_dimse_command(bytes: &[u8]) -> Result<DimseCommand, DimseError> {
         if group != 0x0000 {
             continue;
         }
-        let read_u16 = || -> Option<u16> {
-            (val.len() >= 2).then(|| u16::from_le_bytes([val[0], val[1]]))
-        };
+        let read_u16 =
+            || -> Option<u16> { (val.len() >= 2).then(|| u16::from_le_bytes([val[0], val[1]])) };
         match elem {
             0x0002 => affected_sop_class_uid = Some(decode_uid_trimmed(val)),
             0x0100 => command_field = read_u16(),
@@ -1009,8 +1017,9 @@ pub fn parse_dimse_command(bytes: &[u8]) -> Result<DimseCommand, DimseError> {
         }
     }
 
-    let affected_sop_class_uid = affected_sop_class_uid
-        .ok_or_else(|| DimseError::Protocol("missing (0000,0002) AffectedSOPClassUID".to_string()))?;
+    let affected_sop_class_uid = affected_sop_class_uid.ok_or_else(|| {
+        DimseError::Protocol("missing (0000,0002) AffectedSOPClassUID".to_string())
+    })?;
     let command_field = command_field
         .ok_or_else(|| DimseError::Protocol("missing (0000,0100) CommandField".to_string()))?;
 
@@ -1041,7 +1050,11 @@ fn push_cmd_elem(out: &mut Vec<u8>, elem: u16, val: &[u8]) {
 /// Encodes a Group `0000` DIMSE-C command dataset in Implicit VR Little Endian with exact CommandGroupLength.
 pub fn encode_dimse_command(cmd: &DimseCommand) -> Vec<u8> {
     let mut body = Vec::with_capacity(128);
-    push_cmd_elem(&mut body, 0x0002, &pad_even_uid(&cmd.affected_sop_class_uid));
+    push_cmd_elem(
+        &mut body,
+        0x0002,
+        &pad_even_uid(&cmd.affected_sop_class_uid),
+    );
     push_cmd_elem(&mut body, 0x0100, &cmd.command_field.to_le_bytes());
     if let Some(id) = cmd.message_id {
         push_cmd_elem(&mut body, 0x0110, &id.to_le_bytes());
@@ -1111,10 +1124,25 @@ pub fn build_part10_from_dimse_dataset(
     let mut meta_body = Vec::with_capacity(192);
     push_meta_ob(&mut meta_body, 0x0001, &[0x00, 0x01]);
     push_meta_short(&mut meta_body, 0x0002, b"UI", &pad_even_uid(sop_class_uid));
-    push_meta_short(&mut meta_body, 0x0003, b"UI", &pad_even_uid(sop_instance_uid));
-    push_meta_short(&mut meta_body, 0x0010, b"UI", &pad_even_uid(transfer_syntax_uid));
+    push_meta_short(
+        &mut meta_body,
+        0x0003,
+        b"UI",
+        &pad_even_uid(sop_instance_uid),
+    );
+    push_meta_short(
+        &mut meta_body,
+        0x0010,
+        b"UI",
+        &pad_even_uid(transfer_syntax_uid),
+    );
     push_meta_short(&mut meta_body, 0x0012, b"UI", &pad_even_uid(IMPL_CLASS_UID));
-    push_meta_short(&mut meta_body, 0x0013, b"SH", &pad_even_sh(IMPL_VERSION_NAME));
+    push_meta_short(
+        &mut meta_body,
+        0x0013,
+        b"SH",
+        &pad_even_sh(IMPL_VERSION_NAME),
+    );
 
     let mut out = Vec::with_capacity(132 + 12 + meta_body.len() + dataset_bytes.len());
     out.resize(128, 0);
@@ -1133,7 +1161,19 @@ pub fn build_part10_from_dimse_dataset(
 fn is_explicit_4byte_vr(vr: &[u8]) -> bool {
     matches!(
         vr,
-        b"OB" | b"OW" | b"OD" | b"OF" | b"OL" | b"OV" | b"SQ" | b"SV" | b"UC" | b"UN" | b"UR" | b"UT" | b"UV"
+        b"OB"
+            | b"OW"
+            | b"OD"
+            | b"OF"
+            | b"OL"
+            | b"OV"
+            | b"SQ"
+            | b"SV"
+            | b"UC"
+            | b"UN"
+            | b"UR"
+            | b"UT"
+            | b"UV"
     )
 }
 
@@ -1161,7 +1201,9 @@ pub fn extract_dimse_dataset_from_part10(
         let vr = &part10_bytes[pos + 4..pos + 6];
         let (hdr_len, val_len) = if is_explicit_4byte_vr(vr) {
             if pos + 12 > part10_bytes.len() {
-                return Err(DimseError::Protocol("truncated Group 0002 header".to_string()));
+                return Err(DimseError::Protocol(
+                    "truncated Group 0002 header".to_string(),
+                ));
             }
             let l = u32::from_le_bytes([
                 part10_bytes[pos + 8],
@@ -1176,7 +1218,9 @@ pub fn extract_dimse_dataset_from_part10(
         };
         let val_start = pos + hdr_len;
         if val_start + val_len > part10_bytes.len() {
-            return Err(DimseError::Protocol("truncated Group 0002 value".to_string()));
+            return Err(DimseError::Protocol(
+                "truncated Group 0002 value".to_string(),
+            ));
         }
         let val = &part10_bytes[val_start..val_start + val_len];
         match elem {
@@ -1211,8 +1255,9 @@ pub fn extract_dimse_dataset_from_part10(
 
     let sop_class = sop_class
         .ok_or_else(|| DimseError::Protocol("missing SOPClassUID in Part-10 object".to_string()))?;
-    let sop_inst = sop_inst
-        .ok_or_else(|| DimseError::Protocol("missing SOPInstanceUID in Part-10 object".to_string()))?;
+    let sop_inst = sop_inst.ok_or_else(|| {
+        DimseError::Protocol("missing SOPInstanceUID in Part-10 object".to_string())
+    })?;
     let ts_uid = ts_uid.unwrap_or_else(|| "1.2.840.10008.1.2.1".to_string());
 
     Ok((sop_class, sop_inst, ts_uid, part10_bytes[pos..].to_vec()))
@@ -1248,12 +1293,14 @@ async fn read_dimse_message<S: AsyncRead + AsyncWrite + Unpin>(
             PDU_P_DATA_TF => {
                 let pdvs = decode_p_data_pdvs(&pdu.payload)?;
                 for pdv in pdvs {
-                    let entry = pending_by_pc.entry(pdv.pc_id).or_insert_with(|| PendingMessage {
-                        command_bytes: Vec::new(),
-                        command_done: false,
-                        dataset_bytes: Vec::new(),
-                        dataset_done: false,
-                    });
+                    let entry = pending_by_pc
+                        .entry(pdv.pc_id)
+                        .or_insert_with(|| PendingMessage {
+                            command_bytes: Vec::new(),
+                            command_done: false,
+                            dataset_bytes: Vec::new(),
+                            dataset_done: false,
+                        });
                     if pdv.is_command {
                         entry.command_bytes.extend_from_slice(&pdv.data);
                         if pdv.is_last {
@@ -1304,9 +1351,11 @@ fn dimse_tag_i32(obj: &InMemDicomObject, tag: Tag) -> Option<i32> {
     if let Ok(v) = elem.to_int::<i32>() {
         return Some(v);
     }
-    elem.to_str()
-        .ok()
-        .and_then(|s| s.split('\\').next().and_then(|p| p.trim().parse::<i32>().ok()))
+    elem.to_str().ok().and_then(|s| {
+        s.split('\\')
+            .next()
+            .and_then(|p| p.trim().parse::<i32>().ok())
+    })
 }
 
 fn put_dimse_str(obj: &mut InMemDicomObject, tag: Tag, vr: VR, value: &str) {
@@ -1453,7 +1502,14 @@ async fn send_c_find_rsp<W: AsyncWrite + Unpin>(
         number_of_failed_subops: None,
         number_of_warning_subops: None,
     };
-    write_pdata_message(stream, pc_id, true, &encode_dimse_command(&rsp), peer_max_pdu).await?;
+    write_pdata_message(
+        stream,
+        pc_id,
+        true,
+        &encode_dimse_command(&rsp),
+        peer_max_pdu,
+    )
+    .await?;
     if let Some(ds) = dataset_bytes {
         write_pdata_message(stream, pc_id, false, ds, peer_max_pdu).await?;
     }
@@ -1488,7 +1544,14 @@ async fn send_c_get_rsp<W: AsyncWrite + Unpin>(
         number_of_failed_subops: Some(failed),
         number_of_warning_subops: Some(warning),
     };
-    write_pdata_message(stream, pc_id, true, &encode_dimse_command(&rsp), peer_max_pdu).await
+    write_pdata_message(
+        stream,
+        pc_id,
+        true,
+        &encode_dimse_command(&rsp),
+        peer_max_pdu,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1519,7 +1582,14 @@ async fn send_c_move_rsp<W: AsyncWrite + Unpin>(
         number_of_failed_subops: Some(failed),
         number_of_warning_subops: Some(warning),
     };
-    write_pdata_message(stream, pc_id, true, &encode_dimse_command(&rsp), peer_max_pdu).await
+    write_pdata_message(
+        stream,
+        pc_id,
+        true,
+        &encode_dimse_command(&rsp),
+        peer_max_pdu,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1654,7 +1724,12 @@ async fn handle_c_find<W: AsyncWrite + Unpin>(
                 );
                 put_dimse_str(&mut obj, tags::PATIENT_ID, VR::LO, &st.patient_id);
                 put_dimse_str(&mut obj, tags::PATIENT_NAME, VR::PN, &st.patient_name);
-                put_dimse_str(&mut obj, tags::ACCESSION_NUMBER, VR::SH, &st.accession_number);
+                put_dimse_str(
+                    &mut obj,
+                    tags::ACCESSION_NUMBER,
+                    VR::SH,
+                    &st.accession_number,
+                );
                 put_dimse_str(&mut obj, tags::STUDY_DATE, VR::DA, &st.study_date);
                 put_dimse_str(
                     &mut obj,
@@ -1765,12 +1840,7 @@ async fn handle_c_find<W: AsyncWrite + Unpin>(
                     VR::UI,
                     &inst.sop_instance_uid,
                 );
-                put_dimse_str(
-                    &mut obj,
-                    tags::SOP_CLASS_UID,
-                    VR::UI,
-                    &inst.sop_class_uid,
-                );
+                put_dimse_str(&mut obj, tags::SOP_CLASS_UID, VR::UI, &inst.sop_class_uid);
                 put_dimse_is(&mut obj, tags::INSTANCE_NUMBER, inst.instance_number);
                 put_dimse_is(&mut obj, tags::NUMBER_OF_FRAMES, inst.number_of_frames);
                 obj.put_element(DataElement::new(
@@ -1873,7 +1943,8 @@ async fn resolve_qr_instances(
             .map_err(|e| DimseError::Protocol(e.to_string()))?;
         let mut seen = HashMap::new();
         for inst in instances {
-            if !series_uids.is_empty() && !series_uids.iter().any(|s| s == &inst.series_instance_uid)
+            if !series_uids.is_empty()
+                && !series_uids.iter().any(|s| s == &inst.series_instance_uid)
             {
                 continue;
             }
@@ -2022,12 +2093,12 @@ async fn handle_c_get<S: AsyncRead + AsyncWrite + Unpin>(
         };
 
         let encoded = match DicomLanceStore::read_resolved_instance(dataset, handle).await {
-            Ok(input) => {
-                tokio::task::spawn_blocking(move || encode_reconstructed_dimse_dataset(&input, syntax))
-                    .await
-                    .map_err(|e| DimseError::Protocol(e.to_string()))?
-                    .map_err(DimseError::Protocol)
-            }
+            Ok(input) => tokio::task::spawn_blocking(move || {
+                encode_reconstructed_dimse_dataset(&input, syntax)
+            })
+            .await
+            .map_err(|e| DimseError::Protocol(e.to_string()))?
+            .map_err(DimseError::Protocol),
             Err(err) => Err(DimseError::Protocol(err.to_string())),
         };
 
@@ -2060,7 +2131,8 @@ async fn handle_c_get<S: AsyncRead + AsyncWrite + Unpin>(
                 write_pdata_message(stream, store_pc_id, false, &ds_payload, peer_max_pdu).await?;
 
                 loop {
-                    let Some((_rsp_pc, sub_msg, _)) = read_dimse_message(stream, config).await? else {
+                    let Some((_rsp_pc, sub_msg, _)) = read_dimse_message(stream, config).await?
+                    else {
                         return Ok(());
                     };
                     if sub_msg.command_field == CMD_C_CANCEL_RQ {
@@ -2360,7 +2432,10 @@ async fn handle_c_move<W: AsyncWrite + Unpin>(
         match DicomLanceStore::read_resolved_instance(dataset, handle).await {
             Ok(input) => {
                 let encoded = tokio::task::spawn_blocking(move || {
-                    encode_reconstructed_part10(&input, Part10TransferSyntax::ExplicitVrLittleEndian)
+                    encode_reconstructed_part10(
+                        &input,
+                        Part10TransferSyntax::ExplicitVrLittleEndian,
+                    )
                 })
                 .await
                 .map_err(|e| DimseError::Protocol(e.to_string()))?;
@@ -2444,7 +2519,14 @@ async fn handle_c_move<W: AsyncWrite + Unpin>(
     };
 
     metrics.record_dimse_command("c_move", outcome);
-    audit_dimse_command(peer, calling_ae, "c_move", outcome, completed as usize, false);
+    audit_dimse_command(
+        peer,
+        calling_ae,
+        "c_move",
+        outcome,
+        completed as usize,
+        false,
+    );
     audit.record(
         "dimse_command",
         outcome,
@@ -2529,7 +2611,8 @@ async fn handle_association<S: AsyncRead + AsyncWrite + Unpin + Send>(
     let mut pc_contexts: HashMap<u8, (String, String)> = HashMap::new();
     for item in &accepted {
         if item.result == 0 {
-            if let (Some(ref ts), Some(prop)) = (&item.transfer_syntax, proposed_by_id.get(&item.id))
+            if let (Some(ref ts), Some(prop)) =
+                (&item.transfer_syntax, proposed_by_id.get(&item.id))
             {
                 pc_contexts.insert(item.id, (prop.abstract_syntax.clone(), ts.clone()));
             }
@@ -2579,7 +2662,8 @@ async fn handle_association<S: AsyncRead + AsyncWrite + Unpin + Send>(
     );
 
     loop {
-        let Some((pc_id, cmd, dataset_opt)) = read_dimse_message(&mut stream, &config).await? else {
+        let Some((pc_id, cmd, dataset_opt)) = read_dimse_message(&mut stream, &config).await?
+        else {
             return Ok(());
         };
 
@@ -2623,12 +2707,8 @@ async fn handle_association<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     (pc_contexts.get(&pc_id).cloned(), dataset_opt)
                 {
                     let sop_class = cmd.affected_sop_class_uid.clone();
-                    let part10 = build_part10_from_dimse_dataset(
-                        &sop_class,
-                        &sop_inst,
-                        &ts_uid,
-                        &ds_bytes,
-                    );
+                    let part10 =
+                        build_part10_from_dimse_dataset(&sop_class, &sop_inst, &ts_uid, &ds_bytes);
                     let deid_opt = deid_enabled.then(|| config.deid.clone());
                     let parse_res = tokio::task::spawn_blocking(move || {
                         parse_dicom_instances_with_deid(&[Bytes::from(part10)], deid_opt.as_ref())
@@ -2638,7 +2718,8 @@ async fn handle_association<S: AsyncRead + AsyncWrite + Unpin + Send>(
                     match parse_res {
                         Ok(Ok(series)) if !series.is_empty() => match store.ingest(&series).await {
                             Ok(report) => {
-                                metrics.record_ingest(report.series_ingested, report.frames_ingested);
+                                metrics
+                                    .record_ingest(report.series_ingested, report.frames_ingested);
                                 metrics.record_dimse_command("c_store", "success");
                                 audit_dimse_command(
                                     peer,
@@ -2660,6 +2741,18 @@ async fn handle_association<S: AsyncRead + AsyncWrite + Unpin + Send>(
                                         "deidentify": deid_enabled,
                                     }),
                                 );
+                                if let Some(ref dispatcher) = config.webhooks {
+                                    dispatcher.dispatch_event(
+                                        "study.ingested",
+                                        serde_json::json!({
+                                            "source": "dimse_c_store",
+                                            "deidentify": deid_enabled,
+                                            "study_uids": report.study_uids,
+                                            "series_ingested": report.series_ingested,
+                                            "frames_ingested": report.frames_ingested,
+                                        }),
+                                    );
+                                }
                                 tracing::info!(
                                     %peer,
                                     calling_ae = %rq.calling_ae,
@@ -2883,9 +2976,19 @@ async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
 
 fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, DimseError> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(path)
-        .map_err(|e| DimseError::Tls(format!("failed reading certificate {}: {e}", path.display())))?
+        .map_err(|e| {
+            DimseError::Tls(format!(
+                "failed reading certificate {}: {e}",
+                path.display()
+            ))
+        })?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| DimseError::Tls(format!("failed parsing certificate {}: {e}", path.display())))?;
+        .map_err(|e| {
+            DimseError::Tls(format!(
+                "failed parsing certificate {}: {e}",
+                path.display()
+            ))
+        })?;
     if certs.is_empty() {
         return Err(DimseError::Tls(format!(
             "no certificates found in PEM file {}",
@@ -2896,8 +2999,12 @@ fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, DimseError> {
 }
 
 fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, DimseError> {
-    PrivateKeyDer::from_pem_file(path)
-        .map_err(|e| DimseError::Tls(format!("failed loading private key {}: {e}", path.display())))
+    PrivateKeyDer::from_pem_file(path).map_err(|e| {
+        DimseError::Tls(format!(
+            "failed loading private key {}: {e}",
+            path.display()
+        ))
+    })
 }
 
 /// Builds a rustls `TlsAcceptor` from a `DimseTlsConfig`, optionally enforcing client-certificate mTLS.
@@ -3011,7 +3118,11 @@ pub async fn serve_dimse_scp_with_audit_and_shutdown(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), DimseError> {
     let _ = validate_ae_title(&config.ae_title)?;
-    let tls_acceptor = config.tls.as_ref().map(build_dimse_tls_acceptor).transpose()?;
+    let tls_acceptor = config
+        .tls
+        .as_ref()
+        .map(build_dimse_tls_acceptor)
+        .transpose()?;
     let max_permits = config.max_concurrent_associations.max(1);
     let semaphore = Arc::new(Semaphore::new(max_permits));
     let config_arc = Arc::new(config);
@@ -3154,8 +3265,12 @@ async fn scu_open_association_tls(
     rq: &AssociateRq,
 ) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, AssociateAc), DimseError> {
     let connector = build_dimse_tls_connector(tls)?;
-    let server_name = ServerName::try_from(tls.server_name.clone())
-        .map_err(|e| DimseError::Tls(format!("invalid TLS server name {:?}: {e}", tls.server_name)))?;
+    let server_name = ServerName::try_from(tls.server_name.clone()).map_err(|e| {
+        DimseError::Tls(format!(
+            "invalid TLS server name {:?}: {e}",
+            tls.server_name
+        ))
+    })?;
     let tcp = TcpStream::connect(addr).await?;
     let tls_stream = connector
         .connect(server_name, tcp)
@@ -3282,9 +3397,11 @@ fn prepare_c_store_part10_batch(
             id
         } else {
             let id = next_pc_id;
-            next_pc_id = next_pc_id
-                .checked_add(2)
-                .ok_or_else(|| DimseError::Protocol("exceeded max presentation contexts per association".to_string()))?;
+            next_pc_id = next_pc_id.checked_add(2).ok_or_else(|| {
+                DimseError::Protocol(
+                    "exceeded max presentation contexts per association".to_string(),
+                )
+            })?;
             pc_key_to_id.insert(key, id);
             proposed.push(ProposedContext {
                 id,
@@ -3506,7 +3623,9 @@ pub async fn send_c_find(
         .presentation_contexts
         .iter()
         .find(|pc| pc.id == 1 && pc.result == 0)
-        .ok_or_else(|| DimseError::Protocol(format!("C-FIND SOP Class {sop_class_uid} rejected")))?;
+        .ok_or_else(|| {
+            DimseError::Protocol(format!("C-FIND SOP Class {sop_class_uid} rejected"))
+        })?;
     let ts_uid = accepted
         .transfer_syntax
         .as_deref()
@@ -3687,7 +3806,10 @@ pub async fn send_c_get(
     while let Some((pc_id, msg_cmd, ds_opt)) = read_dimse_message(&mut stream, &scu_cfg).await? {
         match msg_cmd.command_field {
             CMD_C_STORE_RQ => {
-                let sop_inst = msg_cmd.affected_sop_instance_uid.clone().unwrap_or_default();
+                let sop_inst = msg_cmd
+                    .affected_sop_instance_uid
+                    .clone()
+                    .unwrap_or_default();
                 let st_ts = accepted_ts
                     .get(&pc_id)
                     .map(String::as_str)
@@ -3726,7 +3848,9 @@ pub async fn send_c_get(
             }
             CMD_C_GET_RSP => {
                 let status = msg_cmd.status.unwrap_or(DIMSE_STATUS_PROCESSING_FAILURE);
-                result.completed = msg_cmd.number_of_completed_subops.unwrap_or(result.completed);
+                result.completed = msg_cmd
+                    .number_of_completed_subops
+                    .unwrap_or(result.completed);
                 result.failed = msg_cmd.number_of_failed_subops.unwrap_or(result.failed);
                 result.warning = msg_cmd.number_of_warning_subops.unwrap_or(result.warning);
                 if status == DIMSE_STATUS_PENDING {
@@ -3793,7 +3917,9 @@ pub async fn send_c_move(
         .presentation_contexts
         .iter()
         .find(|pc| pc.id == 1 && pc.result == 0)
-        .ok_or_else(|| DimseError::Protocol(format!("C-MOVE SOP Class {sop_class_uid} rejected")))?;
+        .ok_or_else(|| {
+            DimseError::Protocol(format!("C-MOVE SOP Class {sop_class_uid} rejected"))
+        })?;
     let ts_uid = accepted
         .transfer_syntax
         .as_deref()
@@ -3861,7 +3987,9 @@ pub async fn send_c_move(
     while let Some((_pc_id, msg_cmd, _ds)) = read_dimse_message(&mut stream, &scu_cfg).await? {
         if msg_cmd.command_field == CMD_C_MOVE_RSP {
             let status = msg_cmd.status.unwrap_or(DIMSE_STATUS_PROCESSING_FAILURE);
-            result.completed = msg_cmd.number_of_completed_subops.unwrap_or(result.completed);
+            result.completed = msg_cmd
+                .number_of_completed_subops
+                .unwrap_or(result.completed);
             result.failed = msg_cmd.number_of_failed_subops.unwrap_or(result.failed);
             result.warning = msg_cmd.number_of_warning_subops.unwrap_or(result.warning);
             if status == DIMSE_STATUS_PENDING {
@@ -3908,7 +4036,10 @@ mod tests {
             Ok(_) => panic!("empty PEM cert chain should fail"),
             Err(e) => e,
         };
-        assert!(err.to_string().contains("no certificates found"), "got: {err}");
+        assert!(
+            err.to_string().contains("no certificates found"),
+            "got: {err}"
+        );
     }
 
     #[test]

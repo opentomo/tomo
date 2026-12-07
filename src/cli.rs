@@ -2,7 +2,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::api::{parse_cors_origins, ServerConfig};
+use crate::api::{
+    parse_cors_origins, serve_with_config_metrics_audit_webhooks_and_shutdown, ServerConfig,
+};
 use crate::audit::AuditSink;
 use crate::auth::{OidcConfig, Role};
 use crate::deid::DeidConfig;
@@ -19,6 +21,10 @@ use crate::metrics::AppMetrics;
 use crate::onnx_embed::{parse_image_norm_preset, OnnxEmbedder, OnnxEmbedderConfig};
 use crate::sql::{execute_lance_sql, format_batches, QueryFormat, QueryOptions};
 use crate::store::DicomLanceStore;
+use crate::webhooks::{
+    validate_webhook_events, validate_webhook_url, WebhookDispatcher, WebhookTargetConfig,
+    DEFAULT_WEBHOOK_MAX_RETRIES, DEFAULT_WEBHOOK_TIMEOUT_MS,
+};
 use tracing_subscriber::EnvFilter;
 
 fn parse_bool_env(name: &str) -> Option<bool> {
@@ -120,7 +126,9 @@ async fn run_query_subcommand(args: &[String]) -> Result<(), Box<dyn std::error:
             }
             positional => {
                 if sql_arg.is_some() {
-                    return Err(format!("unexpected extra positional argument: {positional}").into());
+                    return Err(
+                        format!("unexpected extra positional argument: {positional}").into(),
+                    );
                 }
                 sql_arg = Some(positional.to_string());
             }
@@ -183,6 +191,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --oidc-default-role <ROLE> Fallback RBAC role when token lacks role claim (optional)\n  \
                        --oidc-jwks-ttl-secs <N>   JWKS cache TTL in seconds (default: 300)\n  \
                        --audit-log <PATH>         Enable SHA-256 hash-chained NDJSON audit sink\n  \
+                       --webhook-url <URL>        Register signed event webhook endpoint (repeatable)\n  \
+                       --webhook-secret <SECRET>  Shared HMAC-SHA256 signing secret for CLI webhooks\n  \
+                       --webhook-events <LIST>    Comma-separated webhook events (default: all study/SR/retention)\n  \
                        --deidentify               Enable PS3.15 Basic Profile de-identification on ingest\n  \
                        -V, --version              Print version and exit\n  \
                        -h, --help                 Print help and exit",
@@ -271,6 +282,28 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let mut webhook_urls: Vec<String> = std::env::var("WEBHOOK_URL")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut webhook_secret: Option<String> = std::env::var("WEBHOOK_SECRET")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut webhook_events: Vec<String> = std::env::var("WEBHOOK_EVENTS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let mut cors_origins: Vec<String> = std::env::var("CORS_ORIGINS")
         .ok()
         .map(|raw| {
@@ -483,6 +516,29 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     audit_log_path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
                 }
             }
+            "--webhook-url" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    if !trimmed.is_empty() {
+                        webhook_urls.push(trimmed);
+                    }
+                }
+            }
+            "--webhook-secret" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim().to_string();
+                    webhook_secret = (!trimmed.is_empty()).then_some(trimmed);
+                }
+            }
+            "--webhook-events" => {
+                if let Some(v) = args.next() {
+                    webhook_events = v
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+            }
             "--cors-origin" => {
                 if let Some(v) = args.next() {
                     let trimmed = v.trim().to_string();
@@ -692,9 +748,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 onnx_max_tokens,
                 onnx_threads,
             );
-            return Err("ONNX embedder requested (--onnx-vision-model / ONNX_VISION_MODEL), \
+            return Err(
+                "ONNX embedder requested (--onnx-vision-model / ONNX_VISION_MODEL), \
                         but this binary was compiled without --features onnx"
-                .into());
+                    .into(),
+            );
         }
     } else if let Some(url) = embedder_url.filter(|u| !u.trim().is_empty()) {
         tracing::info!(embedder_url = %url, model = %embedder_model, "configured external OpenAI-compatible embedder");
@@ -733,7 +791,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         (None, None, None) => None,
         (None, None, Some(_)) => {
-            return Err("--dimse-tls-client-ca requires --dimse-tls-cert and --dimse-tls-key".into());
+            return Err(
+                "--dimse-tls-client-ca requires --dimse-tls-cert and --dimse-tls-key".into(),
+            );
         }
         _ => {
             return Err("--dimse-tls-cert and --dimse-tls-key must be specified together".into());
@@ -777,6 +837,24 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         jwks_cache_ttl_secs: oidc_jwks_ttl_secs,
     });
 
+    let normalized_webhook_events = if webhook_urls.is_empty() {
+        Vec::new()
+    } else {
+        validate_webhook_events(&webhook_events)?
+    };
+    let mut webhooks_cfg = Vec::with_capacity(webhook_urls.len());
+    for (idx, raw_url) in webhook_urls.iter().enumerate() {
+        let valid_url = validate_webhook_url(raw_url)?;
+        webhooks_cfg.push(WebhookTargetConfig {
+            id: format!("wh-boot-{:02}", idx + 1),
+            url: valid_url,
+            secret: webhook_secret.clone(),
+            events: normalized_webhook_events.clone(),
+            max_retries: DEFAULT_WEBHOOK_MAX_RETRIES,
+            timeout_ms: DEFAULT_WEBHOOK_TIMEOUT_MS,
+        });
+    }
+
     let server_config = ServerConfig {
         api_token,
         read_tokens,
@@ -792,12 +870,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         dimse_outbound_tls: dimse_outbound_tls.clone(),
         dimse_move_destinations: dimse_move_dests.clone(),
         audit_log_path,
+        webhooks: webhooks_cfg,
     };
     tracing::info!(
         auth_enabled = server_config.auth_enabled(),
         oidc_enabled = server_config.oidc.is_some(),
         rbac_enabled = server_config.rbac_enabled(),
         audit_sink_enabled = server_config.audit_log_path.is_some(),
+        webhooks_configured = server_config.webhooks.len(),
         cors_allowlist_count = server_config.cors_origins.len(),
         allow_directory_ingest = server_config.allow_directory_ingest,
         deidentify_enabled = server_config.deid.enabled,
@@ -815,6 +895,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(path) => Arc::new(AuditSink::open(path)?),
         None => Arc::new(AuditSink::noop()),
     };
+    let webhooks = Arc::new(WebhookDispatcher::new(
+        server_config.webhooks.clone(),
+        Arc::clone(&metrics),
+    ));
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
     let sig_tx = shutdown_tx.clone();
@@ -856,6 +940,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             move_destinations: dimse_move_dests.clone(),
             tls: dimse_tls.clone(),
             outbound_tls: dimse_outbound_tls.clone(),
+            webhooks: Some(Arc::clone(&webhooks)),
             ..DimseConfig::default()
         };
         let d_audit = Arc::clone(&audit);
@@ -870,12 +955,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
         Some(tokio::spawn(async move {
             if let Err(err) = serve_dimse_scp_with_audit_and_shutdown(
-                d_listener,
-                d_store,
-                d_cfg,
-                d_metrics,
-                d_audit,
-                d_shutdown,
+                d_listener, d_store, d_cfg, d_metrics, d_audit, d_shutdown,
             )
             .await
             {
@@ -887,7 +967,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let addr = SocketAddr::new(host, port);
-    let serve_res = crate::api::serve_with_config_metrics_audit_and_shutdown(
+    let serve_res = serve_with_config_metrics_audit_webhooks_and_shutdown(
         addr,
         store_arc,
         Some(static_dir),
@@ -896,6 +976,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         metrics,
         jobs,
         audit,
+        webhooks,
         shutdown_rx,
     )
     .await;

@@ -117,6 +117,8 @@ pub fn required_role_for_request(method: &Method, path: &str) -> Role {
     }
 
     if path == "/api/audit"
+        || path == "/api/webhooks"
+        || path.starts_with("/api/webhooks/")
         || path.starts_with("/api/maintenance/")
         || path.starts_with("/api/ingest/")
         || path == "/api/cache/invalidate"
@@ -358,7 +360,10 @@ impl OidcVerifier {
             .await
             .map_err(|e| format!("JWKS fetch failed: {e}"))?;
         if !resp.status().is_success() {
-            return Err(format!("JWKS endpoint returned HTTP {}", resp.status().as_u16()));
+            return Err(format!(
+                "JWKS endpoint returned HTTP {}",
+                resp.status().as_u16()
+            ));
         }
         resp.json::<JwkSet>()
             .await
@@ -457,8 +462,7 @@ impl OidcVerifier {
             let jwk = found.ok_or_else(|| {
                 OidcAuthError::InvalidToken(format!("no matching JWK for kid {kid:?}"))
             })?;
-            Self::decode_with_jwk(token, &jwk, &validation)
-                .map_err(OidcAuthError::InvalidToken)?
+            Self::decode_with_jwk(token, &jwk, &validation).map_err(OidcAuthError::InvalidToken)?
         } else {
             let mut decoded = None;
             let mut last_err = "no JWK in JWKS verified token".to_string();
@@ -481,7 +485,8 @@ impl OidcVerifier {
             .unwrap_or("unknown");
         let actor_fingerprint = oidc_actor_fingerprint(&self.config.issuer, subject);
 
-        let Some(role) = extract_oidc_role(&claims, &self.config.role_claim, self.config.default_role)
+        let Some(role) =
+            extract_oidc_role(&claims, &self.config.role_claim, self.config.default_role)
         else {
             return Err(OidcAuthError::MissingRole { actor_fingerprint });
         };
@@ -509,10 +514,7 @@ mod tests {
             extract_oidc_role(&claims, "https://opentomo.dev/roles", None),
             Some(Role::Admin)
         );
-        assert_eq!(
-            extract_oidc_role(&claims, "scope", None),
-            Some(Role::Read)
-        );
+        assert_eq!(extract_oidc_role(&claims, "scope", None), Some(Role::Read));
         assert_eq!(
             extract_oidc_role(&claims, "missing.claim", Some(Role::Read)),
             Some(Role::Read)

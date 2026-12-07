@@ -12,15 +12,9 @@ use dicom_lance::api::{
     parse_frame_numbers, parse_range_header, seed_phantoms_into_store, split_multipart_related,
 };
 use dicom_lance::auth::{extract_oidc_role, oidc_actor_fingerprint, Role as AuthRole};
-use dicom_lance::sql::{
-    format_sql_result_csv, validate_readonly_sql, QueryFormat, SqlQueryColumn, SqlQueryResult,
-};
-use dicom_lance::wado_uri::{
-    parse_wado_uri_request, WadoUriError, WadoUriQuery, WadoUriTarget,
-};
 use dicom_lance::codecs::{
-    encode_rle_lossless_frame, negotiate_wado_accept, NegotiatedTransferSyntax, TS_DEFLATED_IMAGE_FRAME,
-    TS_EXPLICIT_VR_LE, TS_IMPLICIT_VR_LE, TS_RLE_LOSSLESS,
+    encode_rle_lossless_frame, negotiate_wado_accept, NegotiatedTransferSyntax,
+    TS_DEFLATED_IMAGE_FRAME, TS_EXPLICIT_VR_LE, TS_IMPLICIT_VR_LE, TS_RLE_LOSSLESS,
 };
 use dicom_lance::deid::DeidConfig;
 use dicom_lance::dicom_ingest::{
@@ -29,9 +23,9 @@ use dicom_lance::dicom_ingest::{
 };
 use dicom_lance::dimse::{
     build_part10_from_dimse_dataset, decode_p_data_pdvs, encode_associate_ac, encode_associate_rq,
-    encode_dimse_command, encode_p_data_pdv, extract_dimse_dataset_from_part10,
-    parse_associate_ac, parse_associate_rq, parse_dimse_command, parse_move_destination_uri,
-    AcceptedContext, AssociateAc, AssociateRq, DimseCommand, ProposedContext, RoleSelection,
+    encode_dimse_command, encode_p_data_pdv, extract_dimse_dataset_from_part10, parse_associate_ac,
+    parse_associate_rq, parse_dimse_command, parse_move_destination_uri, AcceptedContext,
+    AssociateAc, AssociateRq, DimseCommand, ProposedContext, RoleSelection,
     APPLICATION_CONTEXT_UID, CMD_C_GET_RSP, CMD_C_STORE_RQ, DIMSE_DATASET_PRESENT,
     DIMSE_NO_DATASET, DIMSE_STATUS_PENDING,
 };
@@ -62,12 +56,19 @@ use dicom_lance::schema::{
     decode_cohort_tags, encode_cohort_tags, FrameRecord, SeriesRecord, EMBEDDING_DIM,
 };
 use dicom_lance::seg::{dicom_cielab_to_rgb, rgb_to_dicom_cielab, unpack_bitpacked_frames};
+use dicom_lance::sql::{
+    format_sql_result_csv, validate_readonly_sql, QueryFormat, SqlQueryColumn, SqlQueryResult,
+};
 use dicom_lance::sr::{
     build_tid1500_measurement_sr, MeasurementInput, MeasurementSrRequest, MeasurementToolKind,
 };
 use dicom_lance::store::{
     normalize_cohort_tags, parse_storage_root, validate_cohort_tag, validate_sql_literal,
     validate_study_date_yyyymmdd, DicomLanceStore, SeriesSummary, MAX_COHORT_TAGS_PER_SERIES,
+};
+use dicom_lance::wado_uri::{parse_wado_uri_request, WadoUriError, WadoUriQuery, WadoUriTarget};
+use dicom_lance::webhooks::{
+    hmac_sha256_hex, validate_webhook_events, validate_webhook_url, SUPPORTED_WEBHOOK_EVENTS,
 };
 use dicom_object::{from_reader, FileMetaTableBuilder, InMemDicomObject};
 use dicom_pixeldata::PixelDecoder;
@@ -196,7 +197,11 @@ fn build_test_ct_dcm(spec: SyntheticCtSlice<'_>) -> Bytes {
     Bytes::from(out)
 }
 
-fn make_sr_item(concept_name: &str, text_val: &str, children: Vec<InMemDicomObject>) -> InMemDicomObject {
+fn make_sr_item(
+    concept_name: &str,
+    text_val: &str,
+    children: Vec<InMemDicomObject>,
+) -> InMemDicomObject {
     let mut item = InMemDicomObject::new_empty();
     let mut name_item = InMemDicomObject::new_empty();
     put_str(&mut name_item, tags::CODE_MEANING, VR::LO, concept_name);
@@ -220,10 +225,7 @@ fn make_sr_item(concept_name: &str, text_val: &str, children: Vec<InMemDicomObje
 fn pbt_extract_boundary_round_trip_and_rejection(tc: TestCase) {
     let token = tc.draw(gs::from_regex(r"[A-Za-z0-9._+-]{1,32}"));
     let key = tc.draw(gs::sampled_from(&[
-        "boundary",
-        "BOUNDARY",
-        "Boundary",
-        "bOuNdArY",
+        "boundary", "BOUNDARY", "Boundary", "bOuNdArY",
     ]));
     let quoted = tc.draw(gs::booleans());
     let param = if quoted {
@@ -256,12 +258,12 @@ fn pbt_multipart_related_round_trip_and_fuzz(tc: TestCase) {
     let boundary = tc.draw(gs::from_regex(r"bnd-[A-Za-z0-9]{4,16}"));
     let delim = format!("--{boundary}").into_bytes();
 
-    let parts = tc.draw(
-        gs::vecs(gs::binary().max_size(256))
-            .min_size(1)
-            .max_size(6),
+    let parts = tc.draw(gs::vecs(gs::binary().max_size(256)).min_size(1).max_size(6));
+    tc.assume(
+        !parts
+            .iter()
+            .any(|p| p.windows(delim.len()).any(|w| w == delim.as_slice())),
     );
-    tc.assume(!parts.iter().any(|p| p.windows(delim.len()).any(|w| w == delim.as_slice())));
 
     let part_specs: Vec<(&str, &[u8])> = parts
         .iter()
@@ -342,7 +344,13 @@ fn pbt_parse_frame_numbers_valid_and_invalid(tc: TestCase) {
         .join(",");
     assert_eq!(parse_frame_numbers(&joined).unwrap(), nums);
 
-    let bad_token = tc.draw(gs::sampled_from(&["0", "-1", "bogus", "", "999999999999999"]));
+    let bad_token = tc.draw(gs::sampled_from(&[
+        "0",
+        "-1",
+        "bogus",
+        "",
+        "999999999999999",
+    ]));
     let bad_joined = format!("{joined},{bad_token}");
     assert!(parse_frame_numbers(&bad_joined).is_err());
     assert!(parse_frame_numbers(bad_token).is_err());
@@ -679,7 +687,13 @@ fn pbt_lance_blob_range_oracle_and_merge_idempotency() {
         let byte_range = parse_range_header(&headers);
 
         let payloads = rt
-            .block_on(store.read_frame_blobs(study_uid, series_uid, &sop_uid, &[1], byte_range.clone()))
+            .block_on(store.read_frame_blobs(
+                study_uid,
+                series_uid,
+                &sop_uid,
+                &[1],
+                byte_range.clone(),
+            ))
             .unwrap();
         assert_eq!(payloads.len(), 1);
         assert_eq!(payloads[0].blob_kind, "Packed");
@@ -916,8 +930,14 @@ fn pbt_storage_root_uri_normalization(tc: TestCase) {
         assert!(root.local_path().is_none());
         let s_uri = root.series_uri();
         let f_uri = root.frames_uri();
-        assert!(!s_uri.contains("//lance/"), "unexpected //lance/ in {s_uri}");
-        assert!(!f_uri.contains("//lance/"), "unexpected //lance/ in {f_uri}");
+        assert!(
+            !s_uri.contains("//lance/"),
+            "unexpected //lance/ in {s_uri}"
+        );
+        assert!(
+            !f_uri.contains("//lance/"),
+            "unexpected //lance/ in {f_uri}"
+        );
         assert!(s_uri.ends_with("/lance/dicom_series.lance"));
         assert!(f_uri.ends_with("/lance/dicom_frames.lance"));
     }
@@ -961,7 +981,9 @@ fn pbt_wado_accept_negotiation_never_panics_and_honors_q_values(tc: TestCase) {
     );
 
     // Unsupported transfer syntax with no fallback yields Err -> 406
-    let unsupported_uid = tc.draw(gs::from_regex(r"1\.2\.840\.10008\.1\.2\.4\.(90|91|100|201)"));
+    let unsupported_uid = tc.draw(gs::from_regex(
+        r"1\.2\.840\.10008\.1\.2\.4\.(90|91|100|201)",
+    ));
     let strict_unsupported = format!(
         "multipart/related; type=\"application/octet-stream\"; transfer-syntax={unsupported_uid}"
     );
@@ -993,8 +1015,7 @@ fn pbt_rle_lossless_encode_decode_round_trip(tc: TestCase) {
         raw_pixels.push(v);
     }
 
-    let encoded_fragment =
-        encode_rle_lossless_frame(&raw_pixels, rows, cols, spp, bits).unwrap();
+    let encoded_fragment = encode_rle_lossless_frame(&raw_pixels, rows, cols, spp, bits).unwrap();
     assert_eq!(encoded_fragment.len() % 2, 0);
 
     let mut obj = InMemDicomObject::new_empty();
@@ -1004,7 +1025,12 @@ fn pbt_rle_lossless_encode_decode_round_trip(tc: TestCase) {
     put_str(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, study_uid);
     put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, series_uid);
     put_str(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, sop_uid);
-    put_str(&mut obj, tags::SOP_CLASS_UID, VR::UI, uids::CT_IMAGE_STORAGE);
+    put_str(
+        &mut obj,
+        tags::SOP_CLASS_UID,
+        VR::UI,
+        uids::CT_IMAGE_STORAGE,
+    );
     put_str(&mut obj, tags::MODALITY, VR::CS, "OT");
     put_u16(&mut obj, tags::ROWS, rows as u16);
     put_u16(&mut obj, tags::COLUMNS, cols as u16);
@@ -1048,11 +1074,7 @@ fn pbt_rle_lossless_encode_decode_round_trip(tc: TestCase) {
 fn pbt_enhanced_multiframe_functional_groups_oblique_sorting(tc: TestCase) {
     let n_frames = tc.draw(gs::integers::<usize>().min_value(3).max_value(7));
     let dt = tc.draw(gs::floats::<f64>().min_value(0.5).max_value(6.0));
-    let alpha = tc.draw(
-        gs::floats::<f64>()
-            .min_value(-1.0)
-            .max_value(1.0),
-    );
+    let alpha = tc.draw(gs::floats::<f64>().min_value(-1.0).max_value(1.0));
     let (sa, ca) = alpha.sin_cos();
     // Orthonormal oblique orientation
     let iop = [1.0, 0.0, 0.0, 0.0, ca, sa];
@@ -1080,12 +1102,22 @@ fn pbt_enhanced_multiframe_functional_groups_oblique_sorting(tc: TestCase) {
     put_u16(&mut obj, tags::ROWS, 8);
     put_u16(&mut obj, tags::COLUMNS, 8);
     put_u16(&mut obj, tags::SAMPLES_PER_PIXEL, 1);
-    put_str(&mut obj, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME2");
+    put_str(
+        &mut obj,
+        tags::PHOTOMETRIC_INTERPRETATION,
+        VR::CS,
+        "MONOCHROME2",
+    );
     put_u16(&mut obj, tags::BITS_ALLOCATED, 16);
     put_u16(&mut obj, tags::BITS_STORED, 12);
     put_u16(&mut obj, tags::HIGH_BIT, 11);
     put_u16(&mut obj, tags::PIXEL_REPRESENTATION, 0);
-    put_str(&mut obj, tags::NUMBER_OF_FRAMES, VR::IS, &n_frames.to_string());
+    put_str(
+        &mut obj,
+        tags::NUMBER_OF_FRAMES,
+        VR::IS,
+        &n_frames.to_string(),
+    );
 
     let mut shared = InMemDicomObject::new_empty();
     let mut orient = InMemDicomObject::new_empty();
@@ -1093,7 +1125,10 @@ fn pbt_enhanced_multiframe_functional_groups_oblique_sorting(tc: TestCase) {
         &mut orient,
         tags::IMAGE_ORIENTATION_PATIENT,
         VR::DS,
-        &format!("{:.6}\\{:.6}\\{:.6}\\{:.6}\\{:.6}\\{:.6}", iop[0], iop[1], iop[2], iop[3], iop[4], iop[5]),
+        &format!(
+            "{:.6}\\{:.6}\\{:.6}\\{:.6}\\{:.6}\\{:.6}",
+            iop[0], iop[1], iop[2], iop[3], iop[4], iop[5]
+        ),
     );
     shared.put_element(DataElement::new(
         tags::PLANE_ORIENTATION_SEQUENCE,
@@ -1102,7 +1137,12 @@ fn pbt_enhanced_multiframe_functional_groups_oblique_sorting(tc: TestCase) {
     ));
     let mut measures = InMemDicomObject::new_empty();
     put_str(&mut measures, tags::PIXEL_SPACING, VR::DS, "0.8\\0.8");
-    put_str(&mut measures, tags::SLICE_THICKNESS, VR::DS, &format!("{dt:.4}"));
+    put_str(
+        &mut measures,
+        tags::SLICE_THICKNESS,
+        VR::DS,
+        &format!("{dt:.4}"),
+    );
     shared.put_element(DataElement::new(
         tags::PIXEL_MEASURES_SEQUENCE,
         VR::SQ,
@@ -1141,7 +1181,12 @@ fn pbt_enhanced_multiframe_functional_groups_oblique_sorting(tc: TestCase) {
             DataSetSequence::new(vec![ppos], Length::UNDEFINED),
         ));
         let mut voi = InMemDicomObject::new_empty();
-        put_str(&mut voi, tags::WINDOW_CENTER, VR::DS, &(-500 + (k as i32) * 10).to_string());
+        put_str(
+            &mut voi,
+            tags::WINDOW_CENTER,
+            VR::DS,
+            &(-500 + (k as i32) * 10).to_string(),
+        );
         put_str(&mut voi, tags::WINDOW_WIDTH, VR::DS, "1400");
         fg.put_element(DataElement::new(
             tags::FRAME_VOILUT_SEQUENCE,
@@ -1202,7 +1247,11 @@ fn pbt_seg_bitpack_and_cielab_round_trip(tc: TestCase) {
     let n_frames = tc.draw(gs::integers::<usize>().min_value(1).max_value(6));
 
     let total_bits = rows * cols * n_frames;
-    let bools = tc.draw(gs::vecs(gs::booleans()).min_size(total_bits).max_size(total_bits));
+    let bools = tc.draw(
+        gs::vecs(gs::booleans())
+            .min_size(total_bits)
+            .max_size(total_bits),
+    );
     let mut packed = vec![0u8; total_bits.div_ceil(8)];
     for (idx, &bit) in bools.iter().enumerate() {
         if bit {
@@ -1216,14 +1265,20 @@ fn pbt_seg_bitpack_and_cielab_round_trip(tc: TestCase) {
     for (f_idx, frame) in unpacked.iter().enumerate() {
         assert_eq!(frame.len(), frame_pixels);
         for (px_idx, &px) in frame.iter().enumerate() {
-            let expected = if bools[f_idx * frame_pixels + px_idx] { 255 } else { 0 };
+            let expected = if bools[f_idx * frame_pixels + px_idx] {
+                255
+            } else {
+                0
+            };
             assert_eq!(px, expected);
         }
     }
 
     // Truncated buffer rejected cleanly
     if !packed.is_empty() {
-        assert!(unpack_bitpacked_frames(&packed[..packed.len() - 1], rows, cols, n_frames).is_err());
+        assert!(
+            unpack_bitpacked_frames(&packed[..packed.len() - 1], rows, cols, n_frames).is_err()
+        );
     }
 
     let r = tc.draw(gs::integers::<u8>());
@@ -1238,8 +1293,12 @@ fn pbt_seg_bitpack_and_cielab_round_trip(tc: TestCase) {
 
 #[hegel::test]
 fn pbt_deid_uid_determinism_validity_and_salt_isolation(tc: TestCase) {
-    let uid1 = tc.draw(gs::from_regex(r"1\.2\.[1-9][0-9]{0,7}(\.[1-9][0-9]{0,7}){2,4}"));
-    let uid2 = tc.draw(gs::from_regex(r"1\.2\.[1-9][0-9]{0,7}(\.[1-9][0-9]{0,7}){2,4}"));
+    let uid1 = tc.draw(gs::from_regex(
+        r"1\.2\.[1-9][0-9]{0,7}(\.[1-9][0-9]{0,7}){2,4}",
+    ));
+    let uid2 = tc.draw(gs::from_regex(
+        r"1\.2\.[1-9][0-9]{0,7}(\.[1-9][0-9]{0,7}){2,4}",
+    ));
     tc.assume(uid1 != uid2);
 
     let salt1 = tc.draw(gs::from_regex(r"[A-Za-z0-9_-]{4,24}"));
@@ -1287,7 +1346,9 @@ fn pbt_deid_preserves_ct_seg_cross_references_and_strips_phi(tc: TestCase) {
     let physician = tc.draw(gs::from_regex(r"Dr [A-Z][a-z]{3,10}"));
     let salt = tc.draw(gs::from_regex(r"[A-Za-z0-9]{6,16}"));
 
-    let study_uid = tc.draw(gs::from_regex(r"1\.2\.826\.[1-9][0-9]{2,6}\.[1-9][0-9]{1,4}"));
+    let study_uid = tc.draw(gs::from_regex(
+        r"1\.2\.826\.[1-9][0-9]{2,6}\.[1-9][0-9]{1,4}",
+    ));
     let ct_series_uid = format!("{study_uid}.1");
     let ct_sop_uid = format!("{ct_series_uid}.1");
     let seg_series_uid = format!("{study_uid}.3");
@@ -1322,7 +1383,12 @@ fn pbt_deid_preserves_ct_seg_cross_references_and_strips_phi(tc: TestCase) {
     put_str(&mut seg, tags::PATIENT_NAME, VR::PN, &patient_name);
     put_str(&mut seg, tags::STUDY_INSTANCE_UID, VR::UI, &study_uid);
     put_str(&mut seg, tags::SERIES_INSTANCE_UID, VR::UI, &seg_series_uid);
-    put_str(&mut seg, tags::SOP_CLASS_UID, VR::UI, uids::SEGMENTATION_STORAGE);
+    put_str(
+        &mut seg,
+        tags::SOP_CLASS_UID,
+        VR::UI,
+        uids::SEGMENTATION_STORAGE,
+    );
     put_str(&mut seg, tags::SOP_INSTANCE_UID, VR::UI, &seg_sop_uid);
     seg.put_element(DataElement::new(
         Tag(0x0029, 0x0010),
@@ -1330,10 +1396,25 @@ fn pbt_deid_preserves_ct_seg_cross_references_and_strips_phi(tc: TestCase) {
         PrimitiveValue::from("PRIVATE-VENDOR-ID"),
     ));
     let mut ref_inst = InMemDicomObject::new_empty();
-    put_str(&mut ref_inst, tags::REFERENCED_SOP_CLASS_UID, VR::UI, uids::CT_IMAGE_STORAGE);
-    put_str(&mut ref_inst, tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, &ct_sop_uid);
+    put_str(
+        &mut ref_inst,
+        tags::REFERENCED_SOP_CLASS_UID,
+        VR::UI,
+        uids::CT_IMAGE_STORAGE,
+    );
+    put_str(
+        &mut ref_inst,
+        tags::REFERENCED_SOP_INSTANCE_UID,
+        VR::UI,
+        &ct_sop_uid,
+    );
     let mut ref_series = InMemDicomObject::new_empty();
-    put_str(&mut ref_series, tags::SERIES_INSTANCE_UID, VR::UI, &ct_series_uid);
+    put_str(
+        &mut ref_series,
+        tags::SERIES_INSTANCE_UID,
+        VR::UI,
+        &ct_series_uid,
+    );
     ref_series.put_element(DataElement::new(
         tags::REFERENCED_INSTANCE_SEQUENCE,
         VR::SQ,
@@ -1358,41 +1439,101 @@ fn pbt_deid_preserves_ct_seg_cross_references_and_strips_phi(tc: TestCase) {
     cfg.deidentify_file_object(&mut seg_file);
 
     let new_ct_pid = ct_file.element(tags::PATIENT_ID).unwrap().to_str().unwrap();
-    let new_seg_pid = seg_file.element(tags::PATIENT_ID).unwrap().to_str().unwrap();
+    let new_seg_pid = seg_file
+        .element(tags::PATIENT_ID)
+        .unwrap()
+        .to_str()
+        .unwrap();
     assert_eq!(new_ct_pid, new_seg_pid);
     assert_ne!(new_ct_pid.as_ref(), patient_id.as_str());
-    assert!(ct_file.element_opt(tags::INSTITUTION_NAME).unwrap().is_none());
-    assert!(ct_file.element_opt(tags::REFERRING_PHYSICIAN_NAME).unwrap().is_none());
-    assert!(ct_file.element_opt(tags::PATIENT_BIRTH_DATE).unwrap().is_none());
+    assert!(ct_file
+        .element_opt(tags::INSTITUTION_NAME)
+        .unwrap()
+        .is_none());
+    assert!(ct_file
+        .element_opt(tags::REFERRING_PHYSICIAN_NAME)
+        .unwrap()
+        .is_none());
+    assert!(ct_file
+        .element_opt(tags::PATIENT_BIRTH_DATE)
+        .unwrap()
+        .is_none());
     assert!(ct_file.element_opt(Tag(0x0019, 0x1001)).unwrap().is_none());
     assert!(seg_file.element_opt(Tag(0x0029, 0x0010)).unwrap().is_none());
     assert_eq!(
-        ct_file.element(tags::PATIENT_IDENTITY_REMOVED).unwrap().to_str().unwrap().as_ref(),
+        ct_file
+            .element(tags::PATIENT_IDENTITY_REMOVED)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .as_ref(),
         "YES"
     );
     assert_eq!(
-        ct_file.element(tags::SOP_CLASS_UID).unwrap().to_str().unwrap().trim_end_matches('\0'),
+        ct_file
+            .element(tags::SOP_CLASS_UID)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim_end_matches('\0'),
         uids::CT_IMAGE_STORAGE
     );
 
     // Cross-references remain aligned between CT and SEG
-    let ct_new_study = ct_file.element(tags::STUDY_INSTANCE_UID).unwrap().to_str().unwrap();
-    let seg_new_study = seg_file.element(tags::STUDY_INSTANCE_UID).unwrap().to_str().unwrap();
+    let ct_new_study = ct_file
+        .element(tags::STUDY_INSTANCE_UID)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let seg_new_study = seg_file
+        .element(tags::STUDY_INSTANCE_UID)
+        .unwrap()
+        .to_str()
+        .unwrap();
     assert_eq!(ct_new_study, seg_new_study);
     assert_ne!(ct_new_study.as_ref(), study_uid.as_str());
 
-    let ct_new_series = ct_file.element(tags::SERIES_INSTANCE_UID).unwrap().to_str().unwrap();
-    let ct_new_sop = ct_file.element(tags::SOP_INSTANCE_UID).unwrap().to_str().unwrap();
+    let ct_new_series = ct_file
+        .element(tags::SERIES_INSTANCE_UID)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let ct_new_sop = ct_file
+        .element(tags::SOP_INSTANCE_UID)
+        .unwrap()
+        .to_str()
+        .unwrap();
     assert_eq!(
         seg_file.meta().media_storage_sop_instance_uid,
-        seg_file.element(tags::SOP_INSTANCE_UID).unwrap().to_str().unwrap().as_ref()
+        seg_file
+            .element(tags::SOP_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .as_ref()
     );
 
-    let rs_items = seg_file.element(tags::REFERENCED_SERIES_SEQUENCE).unwrap().items().unwrap();
-    let seg_ref_series = rs_items[0].element(tags::SERIES_INSTANCE_UID).unwrap().to_str().unwrap();
+    let rs_items = seg_file
+        .element(tags::REFERENCED_SERIES_SEQUENCE)
+        .unwrap()
+        .items()
+        .unwrap();
+    let seg_ref_series = rs_items[0]
+        .element(tags::SERIES_INSTANCE_UID)
+        .unwrap()
+        .to_str()
+        .unwrap();
     assert_eq!(seg_ref_series, ct_new_series);
-    let ri_items = rs_items[0].element(tags::REFERENCED_INSTANCE_SEQUENCE).unwrap().items().unwrap();
-    let seg_ref_sop = ri_items[0].element(tags::REFERENCED_SOP_INSTANCE_UID).unwrap().to_str().unwrap();
+    let ri_items = rs_items[0]
+        .element(tags::REFERENCED_INSTANCE_SEQUENCE)
+        .unwrap()
+        .items()
+        .unwrap();
+    let seg_ref_sop = ri_items[0]
+        .element(tags::REFERENCED_SOP_INSTANCE_UID)
+        .unwrap()
+        .to_str()
+        .unwrap();
     assert_eq!(seg_ref_sop, ct_new_sop);
 }
 
@@ -1453,9 +1594,22 @@ fn pbt_tid1500_measurement_sr_round_trip_and_extraction(tc: TestCase) {
     let slice_z = tc.draw(gs::floats::<f64>().min_value(-250.0).max_value(250.0));
 
     let mut parent = base.clone();
-    let study_uid = format!("1.2.826.0.1.3680043.10.5432.{}", tc.draw(gs::integers::<u32>().min_value(1000).max_value(999999)));
-    let series_uid = format!("1.2.826.0.1.3680043.10.5432.{}", tc.draw(gs::integers::<u32>().min_value(1000000).max_value(9999999)));
-    let ref_sop = format!("1.2.826.0.1.3680043.10.5432.{}", tc.draw(gs::integers::<u32>().min_value(10000000).max_value(99999999)));
+    let study_uid = format!(
+        "1.2.826.0.1.3680043.10.5432.{}",
+        tc.draw(gs::integers::<u32>().min_value(1000).max_value(999999))
+    );
+    let series_uid = format!(
+        "1.2.826.0.1.3680043.10.5432.{}",
+        tc.draw(gs::integers::<u32>().min_value(1000000).max_value(9999999))
+    );
+    let ref_sop = format!(
+        "1.2.826.0.1.3680043.10.5432.{}",
+        tc.draw(
+            gs::integers::<u32>()
+                .min_value(10000000)
+                .max_value(99999999)
+        )
+    );
     parent.study_instance_uid = study_uid.clone();
     parent.series_instance_uid = series_uid.clone();
     parent.patient_id = format!("PAT-{suffix}");
@@ -1563,11 +1717,21 @@ fn pbt_tid1500_measurement_sr_round_trip_and_extraction(tc: TestCase) {
 
     let sr_obj = dicom_object::from_reader(Cursor::new(&generated.dcm_bytes)).unwrap();
     assert_eq!(
-        sr_obj.element(tags::SOP_CLASS_UID).unwrap().to_str().unwrap().trim_end_matches('\0'),
+        sr_obj
+            .element(tags::SOP_CLASS_UID)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim_end_matches('\0'),
         uids::COMPREHENSIVE_SR_STORAGE
     );
     assert_eq!(
-        sr_obj.element(tags::SERIES_DESCRIPTION).unwrap().to_str().unwrap().trim_end_matches('\0'),
+        sr_obj
+            .element(tags::SERIES_DESCRIPTION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim_end_matches('\0'),
         sr_desc
     );
 
@@ -1580,7 +1744,10 @@ fn pbt_tid1500_measurement_sr_round_trip_and_extraction(tc: TestCase) {
         .unwrap()
         .to_str()
         .unwrap();
-    assert_eq!(root_concept.trim_end_matches('\0'), "Imaging Measurement Report");
+    assert_eq!(
+        root_concept.trim_end_matches('\0'),
+        "Imaging Measurement Report"
+    );
 
     let parsed = parse_dicom_instances(&[Bytes::from(generated.dcm_bytes)]).unwrap();
     assert_eq!(parsed.len(), 1);
@@ -1693,7 +1860,9 @@ fn pbt_dimse_pdu_and_command_round_trip(tc: TestCase) {
         "1.2.840.10008.5.1.4.1.1.4",
         "1.2.840.10008.1.1",
     ]));
-    let sop_inst = tc.draw(gs::from_regex(r"1\.2\.826\.0\.1\.3680043\.[1-9][0-9]{2,6}\.[1-9][0-9]{0,3}"));
+    let sop_inst = tc.draw(gs::from_regex(
+        r"1\.2\.826\.0\.1\.3680043\.[1-9][0-9]{2,6}\.[1-9][0-9]{0,3}",
+    ));
     let ts_uid = tc.draw(gs::sampled_from(&[
         "1.2.840.10008.1.2.1",
         "1.2.840.10008.1.2",
@@ -1806,7 +1975,12 @@ fn pbt_qido_wildcard_and_date_range_invariants(tc: TestCase) {
     let val = tc.draw(gs::from_regex(r"[A-Za-z0-9^._ -]{1,32}"));
     assert!(match_dicom_wildcard("*", &val, true, false));
     assert!(match_dicom_wildcard(&val, &val, false, false));
-    assert!(match_dicom_wildcard(&val.to_ascii_lowercase(), &val.to_ascii_uppercase(), true, false));
+    assert!(match_dicom_wildcard(
+        &val.to_ascii_lowercase(),
+        &val.to_ascii_uppercase(),
+        true,
+        false
+    ));
     let sub = &val[..val.len().min(3)];
     assert!(match_dicom_wildcard(sub, &val, true, true));
 
@@ -1861,10 +2035,25 @@ fn pbt_part10_reconstruction_and_wado_instance_accept_invariants(tc: TestCase) {
     let mut hdr = InMemDicomObject::new_empty();
     put_str(&mut hdr, tags::STUDY_INSTANCE_UID, VR::UI, CT_STUDY_UID);
     put_str(&mut hdr, tags::SERIES_INSTANCE_UID, VR::UI, CT_SERIES_UID);
-    put_str(&mut hdr, tags::SOP_INSTANCE_UID, VR::UI, "1.2.826.0.1.3680043.10.5432.8888.1");
-    put_str(&mut hdr, tags::SOP_CLASS_UID, VR::UI, uids::CT_IMAGE_STORAGE);
+    put_str(
+        &mut hdr,
+        tags::SOP_INSTANCE_UID,
+        VR::UI,
+        "1.2.826.0.1.3680043.10.5432.8888.1",
+    );
+    put_str(
+        &mut hdr,
+        tags::SOP_CLASS_UID,
+        VR::UI,
+        uids::CT_IMAGE_STORAGE,
+    );
     put_str(&mut hdr, tags::MODALITY, VR::CS, "CT");
-    put_str(&mut hdr, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME2");
+    put_str(
+        &mut hdr,
+        tags::PHOTOMETRIC_INTERPRETATION,
+        VR::CS,
+        "MONOCHROME2",
+    );
     put_u16(&mut hdr, tags::ROWS, rows as u16);
     put_u16(&mut hdr, tags::COLUMNS, cols as u16);
     put_u16(&mut hdr, tags::SAMPLES_PER_PIXEL, 1);
@@ -1891,7 +2080,10 @@ fn pbt_part10_reconstruction_and_wado_instance_accept_invariants(tc: TestCase) {
     let decoded_p10 = parsed_p10.decode_pixel_data().unwrap();
     assert_eq!(decoded_p10.number_of_frames() as usize, n_frames);
     for (idx, expected) in frames.iter().enumerate() {
-        assert_eq!(decoded_p10.frame_data(idx as u32).unwrap().to_vec(), *expected);
+        assert_eq!(
+            decoded_p10.frame_data(idx as u32).unwrap().to_vec(),
+            *expected
+        );
     }
 
     // Raw DIMSE dataset wrapped cleanly back to Part-10 must also decode identically
@@ -1905,7 +2097,10 @@ fn pbt_part10_reconstruction_and_wado_instance_accept_invariants(tc: TestCase) {
     let parsed_wrapped = from_reader(Cursor::new(wrapped)).unwrap();
     let decoded_wrapped = parsed_wrapped.decode_pixel_data().unwrap();
     for (idx, expected) in frames.iter().enumerate() {
-        assert_eq!(decoded_wrapped.frame_data(idx as u32).unwrap().to_vec(), *expected);
+        assert_eq!(
+            decoded_wrapped.frame_data(idx as u32).unwrap().to_vec(),
+            *expected
+        );
     }
 
     // Random Accept strings never panic and enforce force_multipart invariant
@@ -1917,7 +2112,9 @@ fn pbt_part10_reconstruction_and_wado_instance_accept_invariants(tc: TestCase) {
         }
     }
     let single = negotiate_wado_instance_accept(
-        Some(&format!("application/dicom; transfer-syntax={TS_RLE_LOSSLESS}")),
+        Some(&format!(
+            "application/dicom; transfer-syntax={TS_RLE_LOSSLESS}"
+        )),
         false,
     )
     .unwrap();
@@ -1952,12 +2149,17 @@ fn pbt_prometheus_metrics_formatting_and_histogram_invariants(tc: TestCase) {
         format!("/dicomweb/studies/{uid_part}/series/{uid_part}.1"),
         format!("/dicomweb/studies/{uid_part}/series/{uid_part}.1/metadata"),
         format!("/dicomweb/studies/{uid_part}/series/{uid_part}.1/instances/{uid_part}.2"),
-        format!("/dicomweb/studies/{uid_part}/series/{uid_part}.1/instances/{uid_part}.2/frames/1,2"),
+        format!(
+            "/dicomweb/studies/{uid_part}/series/{uid_part}.1/instances/{uid_part}.2/frames/1,2"
+        ),
         format!("/api/studies/{uid_part}/series/{uid_part}.1/frames-manifest"),
     ];
     for p in &dyn_paths {
         let label = classify_http_route(p);
-        assert!(!label.contains(&uid_part), "route label leaked UID: {label}");
+        assert!(
+            !label.contains(&uid_part),
+            "route label leaked UID: {label}"
+        );
     }
 
     let metrics = AppMetrics::new();
@@ -1967,7 +2169,12 @@ fn pbt_prometheus_metrics_formatting_and_histogram_invariants(tc: TestCase) {
             .max_size(16),
     );
     for ms in &sample_ms {
-        metrics.record_http_request("GET", "/healthz", 200, std::time::Duration::from_millis(*ms));
+        metrics.record_http_request(
+            "GET",
+            "/healthz",
+            200,
+            std::time::Duration::from_millis(*ms),
+        );
     }
     let body = metrics.render_prometheus(None);
     let mut bucket_vals = Vec::with_capacity(LATENCY_BUCKETS_SECS.len());
@@ -1978,7 +2185,10 @@ fn pbt_prometheus_metrics_formatting_and_histogram_invariants(tc: TestCase) {
         bucket_vals.push(val);
     }
     for win in bucket_vals.windows(2) {
-        assert!(win[0] <= win[1], "histogram buckets not monotonic: {bucket_vals:?}");
+        assert!(
+            win[0] <= win[1],
+            "histogram buckets not monotonic: {bucket_vals:?}"
+        );
     }
     let inf_line = body
         .lines()
@@ -2232,11 +2442,10 @@ fn pbt_study_date_validation_and_query_image_decoding(tc: TestCase) {
 
     let w = tc.draw(gs::integers::<u32>().min_value(4).max_value(32));
     let h = tc.draw(gs::integers::<u32>().min_value(4).max_value(32));
-    let img: dicom_pixeldata::image::GrayImage = dicom_pixeldata::image::ImageBuffer::from_fn(
-        w,
-        h,
-        |x, y| dicom_pixeldata::image::Luma([((x * 13 + y * 29) % 256) as u8]),
-    );
+    let img: dicom_pixeldata::image::GrayImage =
+        dicom_pixeldata::image::ImageBuffer::from_fn(w, h, |x, y| {
+            dicom_pixeldata::image::Luma([((x * 13 + y * 29) % 256) as u8])
+        });
     let mut png_bytes = Vec::new();
     img.write_to(
         &mut Cursor::new(&mut png_bytes),
@@ -2327,8 +2536,19 @@ fn pbt_cohort_tag_normalization_and_validation(tc: TestCase) {
     });
     assert_eq!(decoded, norm1);
 
-    for bad in ["", "   ", "bad tag", "a|b", "x' OR '1'='1", "-starts-dash", &"a".repeat(49)] {
-        assert!(validate_cohort_tag(bad).is_err(), "expected error for {bad:?}");
+    for bad in [
+        "",
+        "   ",
+        "bad tag",
+        "a|b",
+        "x' OR '1'='1",
+        "-starts-dash",
+        &"a".repeat(49),
+    ] {
+        assert!(
+            validate_cohort_tag(bad).is_err(),
+            "expected error for {bad:?}"
+        );
     }
     let too_many: Vec<String> = (0..=MAX_COHORT_TAGS_PER_SERIES)
         .map(|i| format!("tag-{i:02}"))
@@ -2369,10 +2589,9 @@ fn pbt_bulk_tag_set_algebra_and_route(tc: TestCase) {
         .filter(|t| !add_tags.contains(t))
         .collect();
 
-    let once = dicom_lance::store::apply_cohort_tag_delta(&existing, &add_tags, &remove_tags)
-        .unwrap();
-    let twice =
-        dicom_lance::store::apply_cohort_tag_delta(&once, &add_tags, &remove_tags).unwrap();
+    let once =
+        dicom_lance::store::apply_cohort_tag_delta(&existing, &add_tags, &remove_tags).unwrap();
+    let twice = dicom_lance::store::apply_cohort_tag_delta(&once, &add_tags, &remove_tags).unwrap();
 
     assert_eq!(once, twice, "bulk tag delta must be idempotent");
     assert!(once.len() <= MAX_COHORT_TAGS_PER_SERIES);
@@ -2551,9 +2770,13 @@ fn pbt_zip_archive_round_trip_and_cmove_command_codec(tc: TestCase) {
     let wire = encode_dimse_command(&move_cmd);
     assert_eq!(parse_dimse_command(&wire).unwrap(), move_cmd);
 
-    let dests = parse_move_destinations(&format!(" {ae}=127.0.0.1:11113 , PACS2=pacs.local:104 ")).unwrap();
+    let dests =
+        parse_move_destinations(&format!(" {ae}=127.0.0.1:11113 , PACS2=pacs.local:104 ")).unwrap();
     assert_eq!(dests.get(&ae).map(String::as_str), Some("127.0.0.1:11113"));
-    assert_eq!(dests.get("PACS2").map(String::as_str), Some("pacs.local:104"));
+    assert_eq!(
+        dests.get("PACS2").map(String::as_str),
+        Some("pacs.local:104")
+    );
     assert!(parse_move_destinations("NO_ADDR").is_err());
     assert!(parse_move_destinations("AE=missingport").is_err());
     assert_eq!(
@@ -2564,7 +2787,10 @@ fn pbt_zip_archive_round_trip_and_cmove_command_codec(tc: TestCase) {
         classify_http_route("/api/studies/1.2.3.4/route"),
         "/api/studies/{study}/route"
     );
-    assert_eq!(classify_http_route("/api/openapi.json"), "/api/openapi.json");
+    assert_eq!(
+        classify_http_route("/api/openapi.json"),
+        "/api/openapi.json"
+    );
 }
 
 #[hegel::test]
@@ -2575,7 +2801,10 @@ fn pbt_openapi_spec_and_route_rbac_invariants(tc: TestCase) {
 
     let spec = build_openapi_spec();
     assert_eq!(spec["openapi"].as_str(), Some("3.1.0"));
-    assert_eq!(spec["info"]["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        spec["info"]["version"].as_str(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
     let paths = spec["paths"].as_object().unwrap();
     for expected in [
         "/healthz",
@@ -2597,13 +2826,19 @@ fn pbt_openapi_spec_and_route_rbac_invariants(tc: TestCase) {
         "/dicomweb/studies/{study}/series/{series}/instances/{sop}/bulkdata/{tag}",
         "/dicomweb/studies/{study}/series/{series}/instances/{sop}/thumbnail",
     ] {
-        assert!(paths.contains_key(expected), "missing OpenAPI path {expected}");
+        assert!(
+            paths.contains_key(expected),
+            "missing OpenAPI path {expected}"
+        );
     }
 
     let suffix = tc.draw(gs::from_regex(r"[1-9][0-9]{0,8}(\.[1-9][0-9]{0,6}){1,3}"));
     let uid = format!("2.25.{suffix}");
     assert_eq!(
-        required_role_for_request(&axum::http::Method::POST, &format!("/api/studies/{uid}/route")),
+        required_role_for_request(
+            &axum::http::Method::POST,
+            &format!("/api/studies/{uid}/route")
+        ),
         Role::Annotate
     );
     assert_eq!(
@@ -2817,7 +3052,10 @@ fn prop_oidc_role_extraction_is_monotonic_and_fingerprint_stable(tc: TestCase) {
     let claims = serde_json::json!({
         "realm_access": { "roles": chosen },
     });
-    assert_eq!(extract_oidc_role(&claims, "realm_access.roles", None), expected);
+    assert_eq!(
+        extract_oidc_role(&claims, "realm_access.roles", None),
+        expected
+    );
 
     let issuer = "https://idp.example.org/realms/tomo";
     let sub_suffix = tc.draw(gs::integers::<u64>().min_value(1).max_value(1_000_000));
@@ -2841,7 +3079,11 @@ fn prop_sql_readonly_guard_and_format_parse(tc: TestCase) {
         ("csv", QueryFormat::Csv),
         ("CSV", QueryFormat::Csv),
     ];
-    let idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(fmt_pairs.len() - 1));
+    let idx = tc.draw(
+        gs::integers::<usize>()
+            .min_value(0)
+            .max_value(fmt_pairs.len() - 1),
+    );
     let (raw, expected) = fmt_pairs[idx];
     assert_eq!(QueryFormat::parse(raw).unwrap(), expected);
 
@@ -2874,7 +3116,12 @@ fn prop_wado_uri_query_validation_and_content_negotiation(tc: TestCase) {
     let quality = tc.draw(gs::integers::<i32>().min_value(0).max_value(110));
     let rows = tc.draw(gs::integers::<u32>().min_value(0).max_value(5000));
     let cols = tc.draw(gs::integers::<u32>().min_value(0).max_value(5000));
-    let anon = tc.draw(gs::sampled_from(&[None, Some("yes"), Some("no"), Some("invalid")]));
+    let anon = tc.draw(gs::sampled_from(&[
+        None,
+        Some("yes"),
+        Some("no"),
+        Some("invalid"),
+    ]));
     let accept = tc.draw(gs::sampled_from(&[
         None,
         Some("image/png"),
@@ -2925,7 +3172,11 @@ fn prop_wado_uri_query_validation_and_content_negotiation(tc: TestCase) {
                 ..
             }
         ));
-    } else if frame < 1 || !(1..=100).contains(&quality) || !(1..=4096).contains(&rows) || !(1..=4096).contains(&cols) {
+    } else if frame < 1
+        || !(1..=100).contains(&quality)
+        || !(1..=4096).contains(&rows)
+        || !(1..=4096).contains(&cols)
+    {
         assert!(matches!(res, Err(WadoUriError::BadRequest(_))));
     } else {
         let parsed = res.expect("valid rendered WADO-URI request should succeed");
@@ -2965,7 +3216,9 @@ fn prop_sql_csv_formatting_preserves_dimensions_and_escapes(tc: TestCase) {
             let val = match kind {
                 0 => serde_json::Value::Null,
                 1 => serde_json::Value::Bool(tc.draw(gs::booleans())),
-                2 => serde_json::json!(tc.draw(gs::integers::<i64>().min_value(-10_000).max_value(10_000))),
+                2 => serde_json::json!(
+                    tc.draw(gs::integers::<i64>().min_value(-10_000).max_value(10_000))
+                ),
                 _ => {
                     let s = tc.draw(gs::sampled_from(&[
                         "CT",
@@ -3002,7 +3255,9 @@ fn prop_sql_csv_formatting_preserves_dimensions_and_escapes(tc: TestCase) {
 
 #[hegel::test]
 fn prop_move_destination_uri_parses_tls_and_plain_targets(tc: TestCase) {
-    let host = tc.draw(gs::from_regex(r"[a-z][a-z0-9-]{1,12}(\.[a-z0-9-]{1,8}){0,2}"));
+    let host = tc.draw(gs::from_regex(
+        r"[a-z][a-z0-9-]{1,12}(\.[a-z0-9-]{1,8}){0,2}",
+    ));
     let port = tc.draw(gs::integers::<u16>().min_value(1).max_value(65535));
     let use_tls = tc.draw(gs::booleans());
     let custom_sni = tc.draw(gs::booleans());
@@ -3021,8 +3276,56 @@ fn prop_move_destination_uri_parses_tls_and_plain_targets(tc: TestCase) {
     assert_eq!(parsed.use_tls, use_tls);
     if use_tls {
         let expected_sni = if custom_sni { sni_host } else { host };
-        assert_eq!(parsed.tls_server_name.as_deref(), Some(expected_sni.as_str()));
+        assert_eq!(
+            parsed.tls_server_name.as_deref(),
+            Some(expected_sni.as_str())
+        );
     } else {
         assert_eq!(parsed.tls_server_name, None);
     }
+}
+
+#[hegel::test]
+fn prop_webhook_hmac_and_validation_invariants(tc: TestCase) {
+    let secret_a = tc.draw(gs::binary().min_size(1).max_size(128));
+    let secret_b = tc.draw(gs::binary().min_size(1).max_size(128));
+    tc.assume(secret_a != secret_b);
+    let payload_a = tc.draw(gs::binary().max_size(256));
+    let payload_b = tc.draw(gs::binary().min_size(1).max_size(256));
+    tc.assume(payload_a != payload_b);
+
+    let sig1 = hmac_sha256_hex(&secret_a, &payload_a);
+    let sig1_repeat = hmac_sha256_hex(&secret_a, &payload_a);
+    let sig_diff_key = hmac_sha256_hex(&secret_b, &payload_a);
+    let sig_diff_payload = hmac_sha256_hex(&secret_a, &payload_b);
+
+    assert_eq!(sig1.len(), 64);
+    assert!(sig1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    assert_eq!(sig1, sig1_repeat);
+    assert_ne!(sig1, sig_diff_key);
+    assert_ne!(sig1, sig_diff_payload);
+
+    let scheme = tc.draw(gs::sampled_from(&["http", "https"]));
+    let host = tc.draw(gs::from_regex(r"[a-z][a-z0-9-]{2,12}\.example\.org"));
+    let port = tc.draw(gs::integers::<u16>().min_value(1).max_value(65535));
+    let path = tc.draw(gs::from_regex(r"/[a-z0-9/_-]{1,16}"));
+    let valid_url = format!("{scheme}://{host}:{port}{path}");
+    assert_eq!(validate_webhook_url(&valid_url).unwrap(), valid_url);
+
+    let bad_url = tc.draw(gs::sampled_from(&[
+        "",
+        "   ",
+        "ftp://hooks.example.org/hook",
+        "https://",
+        "http:///no-host",
+        "https://bad host.org/hook",
+    ]));
+    assert!(validate_webhook_url(bad_url).is_err());
+
+    let default_events = validate_webhook_events(&[]).unwrap();
+    assert!(!default_events.is_empty());
+    assert!(!default_events.contains(&"webhook.test".to_string()));
+    let wildcard_events = validate_webhook_events(&["*".to_string()]).unwrap();
+    assert_eq!(wildcard_events.len(), SUPPORTED_WEBHOOK_EVENTS.len());
+    assert!(validate_webhook_events(&["unknown.event".to_string()]).is_err());
 }

@@ -57,6 +57,21 @@ spec:
             - name: AUDIT_LOG_PATH
               value: {{ .Values.audit.path | quote }}
             {{- end }}
+            {{- if .Values.webhooks.url }}
+            - name: WEBHOOK_URL
+              value: {{ .Values.webhooks.url | quote }}
+            {{- if .Values.webhooks.events }}
+            - name: WEBHOOK_EVENTS
+              value: {{ .Values.webhooks.events | quote }}
+            {{- end }}
+            {{- if .Values.webhooks.secret }}
+            - name: WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "dicom-lance.secretName" . }}
+                  key: WEBHOOK_SECRET
+            {{- end }}
+            {{- end }}
             {{- if .Values.dimse.enabled }}
             - name: DIMSE_PORT
               value: {{ .Values.dimse.port | quote }}

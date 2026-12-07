@@ -88,6 +88,9 @@ jobs:
           helm template dicom-lance deploy/helm/dicom-lance --set dimse.tls.enabled=true --set dimse.tls.existingSecret=dimse-tls-secret --set dimse.tls.clientCaFile=ca.crt | grep -q 'DIMSE_TLS_KEY'
           helm template dicom-lance deploy/helm/dicom-lance --set dimse.tls.enabled=true --set dimse.tls.existingSecret=dimse-tls-secret --set dimse.tls.clientCaFile=ca.crt --set dimse.tls.outboundCaFile=ca.crt | grep -q 'DIMSE_TLS_CLIENT_CA'
           helm template dicom-lance deploy/helm/dicom-lance --set dimse.tls.enabled=true --set dimse.tls.existingSecret=dimse-tls-secret --set dimse.tls.outboundCaFile=ca.crt | grep -q 'DIMSE_TLS_OUTBOUND_CA'
+          helm template dicom-lance deploy/helm/dicom-lance --set webhooks.url=https://ai.example.org/hook --set webhooks.secret=hook-secret | grep -q 'WEBHOOK_URL'
+          helm template dicom-lance deploy/helm/dicom-lance --set webhooks.url=https://ai.example.org/hook --set webhooks.secret=hook-secret | grep -q 'WEBHOOK_EVENTS'
+          helm template dicom-lance deploy/helm/dicom-lance --set webhooks.url=https://ai.example.org/hook --set webhooks.secret=hook-secret | grep -q 'WEBHOOK_SECRET'
 
       - name: Validate Docker Compose (default, MinIO S3 profile, and OHIF v3 example)
         run: |

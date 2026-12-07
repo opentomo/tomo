@@ -13,8 +13,10 @@ import {
   computeVoiRange,
   createMeasurementSrDicom,
   createMeasurementSrDirect,
+  createWebhookTarget,
   deleteSeries,
   deleteStudy,
+  deleteWebhookTarget,
   downloadCohortExport,
   downloadSeriesZip,
   downloadStudyZip,
@@ -23,6 +25,7 @@ import {
   fetchInstanceWadoMetadata,
   fetchJob,
   fetchJobs,
+  fetchWebhooks,
   type FrameDescriptor,
   getAuthHeaders,
   getAuthToken,
@@ -39,6 +42,7 @@ import {
   startCompactJob,
   startReembedJob,
   stowDicomParts,
+  testWebhookTarget,
   updateSeriesTags,
   uploadDicomFiles,
 } from '../api/client';
@@ -1285,6 +1289,84 @@ describe('DICOM Lance API helpers', () => {
     ).toBe(
       'http://127.0.0.1:8090/wado?requestType=WADO&studyUID=1.2&seriesUID=1.2.3&objectUID=1.2.3.4&frameNumber=3',
     );
+  });
+
+  it('lists, creates, tests, and deletes webhooks via Admin /api/webhooks endpoints', async () => {
+    setAuthToken('admin-tok');
+    const target = {
+      id: 'wh-0001',
+      url: 'https://ai.example.org/hook',
+      has_secret: true,
+      events: ['study.ingested', 'sr.created'],
+      max_retries: 3,
+      timeout_ms: 5000,
+    };
+    const delivery = {
+      delivery_id: 'dlv-000002',
+      target_id: 'wh-0001',
+      url: 'https://ai.example.org/hook',
+      event: 'webhook.test',
+      status_code: 200,
+      attempts: 1,
+      ok: true,
+      error: null,
+      timestamp_unix_secs: 1700000000,
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            targets: [target],
+            deliveries: [delivery],
+            supported_events: ['study.ingested', 'sr.created'],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(target), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(delivery), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(target), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const listed = await fetchWebhooks();
+    expect(listed.targets).toHaveLength(1);
+    expect(listed.deliveries[0].ok).toBe(true);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/webhooks');
+
+    const created = await createWebhookTarget({
+      url: 'https://ai.example.org/hook',
+      secret: 'secret',
+      events: ['study.ingested', 'sr.created'],
+    });
+    expect(created.id).toBe('wh-0001');
+    expect(created.has_secret).toBe(true);
+    expect(fetchMock.mock.calls[1][1]?.method).toBe('POST');
+
+    const tested = await testWebhookTarget('wh-0001');
+    expect(tested.status_code).toBe(200);
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/webhooks/wh-0001/test');
+    expect(fetchMock.mock.calls[2][1]?.method).toBe('POST');
+
+    const deleted = await deleteWebhookTarget('wh-0001');
+    expect(deleted.id).toBe('wh-0001');
+    expect(fetchMock.mock.calls[3][0]).toBe('/api/webhooks/wh-0001');
+    expect(fetchMock.mock.calls[3][1]?.method).toBe('DELETE');
   });
 
   afterEach(() => {

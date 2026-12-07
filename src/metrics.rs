@@ -59,6 +59,14 @@ pub fn classify_http_route(path: &str) -> &'static str {
                 "/api/jobs/{id}"
             }
         }
+        "/api/webhooks" => "/api/webhooks",
+        p if p.starts_with("/api/webhooks/") => {
+            if p.ends_with("/test") {
+                "/api/webhooks/{id}/test"
+            } else {
+                "/api/webhooks/{id}"
+            }
+        }
         p if p.starts_with("/api/studies/") => {
             if p.ends_with("/frames-manifest") {
                 "/api/studies/{study}/series/{series}/frames-manifest"
@@ -213,6 +221,7 @@ pub struct AppMetrics {
     dimse_c_move_instances_sent_total: AtomicU64,
     study_routes: RwLock<BTreeMap<&'static str, u64>>,
     retention_runs: RwLock<BTreeMap<&'static str, u64>>,
+    webhook_deliveries: RwLock<BTreeMap<(String, &'static str), u64>>,
 }
 
 impl Default for AppMetrics {
@@ -247,6 +256,7 @@ impl AppMetrics {
             dimse_c_move_instances_sent_total: AtomicU64::new(0),
             study_routes: RwLock::new(BTreeMap::new()),
             retention_runs: RwLock::new(BTreeMap::new()),
+            webhook_deliveries: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -358,6 +368,13 @@ impl AppMetrics {
     pub fn record_retention_run(&self, mode: &'static str) {
         if let Ok(mut map) = self.retention_runs.write() {
             *map.entry(mode).or_insert(0) += 1;
+        }
+    }
+
+    pub fn record_webhook_delivery(&self, event: &str, outcome: &'static str) {
+        if let Ok(mut map) = self.webhook_deliveries.write() {
+            let key = (event.to_string(), outcome);
+            *map.entry(key).or_insert(0) += 1;
         }
     }
 
@@ -621,6 +638,21 @@ impl AppMetrics {
             self.dimse_c_move_instances_sent_total
                 .load(Ordering::Relaxed)
         );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_webhook_deliveries_total Total webhook deliveries by event and outcome."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_webhook_deliveries_total counter");
+        if let Ok(map) = self.webhook_deliveries.read() {
+            for ((event, outcome), count) in map.iter() {
+                let ev_escaped = escape_prom_label_value(event);
+                let _ = writeln!(
+                    out,
+                    "dicom_lance_webhook_deliveries_total{{event=\"{ev_escaped}\",outcome=\"{outcome}\"}} {count}"
+                );
+            }
+        }
 
         let _ = writeln!(
             out,

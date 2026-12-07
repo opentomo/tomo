@@ -10,8 +10,9 @@ use dicom_core::{DataElement, Length, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::{tags, uids};
 use dicom_lance::api::{
     build_router, build_router_with_config, build_router_with_metrics,
-    build_router_with_metrics_jobs_and_audit, encode_multipart_related, seed_phantoms_into_store,
-    seed_phantoms_into_store_with_deid, split_multipart_related, ServerConfig,
+    build_router_with_metrics_jobs_and_audit, build_router_with_metrics_jobs_audit_and_webhooks,
+    encode_multipart_related, seed_phantoms_into_store, seed_phantoms_into_store_with_deid,
+    split_multipart_related, ServerConfig,
 };
 use dicom_lance::auth::OidcConfig;
 use dicom_lance::codecs::{
@@ -27,7 +28,9 @@ use dicom_lance::dimse::{
     DimseTlsClientConfig, DimseTlsConfig, DIMSE_STATUS_WARNING_SUBOPS_FAILURES,
     PATIENT_ROOT_QR_FIND_UID, STUDY_ROOT_QR_FIND_UID, STUDY_ROOT_QR_GET_UID,
 };
-use dicom_lance::embedding::{BoxFuture, EmbedError, Embedder, HttpEmbedder, LocalMultimodalEmbedder};
+use dicom_lance::embedding::{
+    BoxFuture, EmbedError, Embedder, HttpEmbedder, LocalMultimodalEmbedder,
+};
 use dicom_lance::export::parse_csv_records_rfc4180;
 use dicom_lance::metrics::{AppMetrics, PROMETHEUS_CONTENT_TYPE};
 use dicom_lance::phantom::{
@@ -115,19 +118,30 @@ async fn end_to_end_dicom_lance_v2_2_stow_search_and_wado_rs() {
     let stow_json: serde_json::Value =
         serde_json::from_slice(&stow_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(stow_json["series_ingested"], 4);
-    assert_eq!(stow_json["frames_ingested"], CT_SLICES + MR_SLICES + CT_SEG_FRAMES);
+    assert_eq!(
+        stow_json["frames_ingested"],
+        CT_SLICES + MR_SLICES + CT_SEG_FRAMES
+    );
 
     // 2. Verify Lance v2.2 telemetry, FTS index, and Packed Blob V2 storage
     let stats_res = app
         .clone()
-        .oneshot(Request::builder().uri("/api/stats").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(stats_res.status(), StatusCode::OK);
     let stats: StoreStats =
         serde_json::from_slice(&stats_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(stats.series_dataset.row_count, 4);
-    assert_eq!(stats.frames_dataset.row_count, CT_SLICES + MR_SLICES + CT_SEG_FRAMES);
+    assert_eq!(
+        stats.frames_dataset.row_count,
+        CT_SLICES + MR_SLICES + CT_SEG_FRAMES
+    );
     assert_eq!(stats.frames_dataset.storage_version, "2.2");
     assert_eq!(stats.blob_v2_kind_sample.as_deref(), Some("Packed"));
     assert!(
@@ -153,7 +167,12 @@ async fn end_to_end_dicom_lance_v2_2_stow_search_and_wado_rs() {
         .unwrap();
     assert_eq!(ct_search_res.status(), StatusCode::OK);
     let ct_search: serde_json::Value = serde_json::from_slice(
-        &ct_search_res.into_body().collect().await.unwrap().to_bytes(),
+        &ct_search_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     let studies = ct_search["studies"].as_array().unwrap();
@@ -173,7 +192,12 @@ async fn end_to_end_dicom_lance_v2_2_stow_search_and_wado_rs() {
         .unwrap();
     assert_eq!(mr_search_res.status(), StatusCode::OK);
     let mr_search: serde_json::Value = serde_json::from_slice(
-        &mr_search_res.into_body().collect().await.unwrap().to_bytes(),
+        &mr_search_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     let mr_studies = mr_search["studies"].as_array().unwrap();
@@ -526,7 +550,8 @@ async fn qido_rs_upload_directory_ingest_and_duplicate_frames() {
         .unwrap();
     assert_eq!(upload_res.status(), StatusCode::OK);
     let upload_json: serde_json::Value =
-        serde_json::from_slice(&upload_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        serde_json::from_slice(&upload_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(upload_json["series_ingested"], 1);
     assert_eq!(upload_json["frames_ingested"], 5);
 
@@ -560,7 +585,12 @@ async fn qido_rs_upload_directory_ingest_and_duplicate_frames() {
         .unwrap();
     assert_eq!(qido_studies_res.status(), StatusCode::OK);
     let qido_studies: Vec<serde_json::Value> = serde_json::from_slice(
-        &qido_studies_res.into_body().collect().await.unwrap().to_bytes(),
+        &qido_studies_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     assert_eq!(qido_studies.len(), 1);
@@ -587,7 +617,12 @@ async fn qido_rs_upload_directory_ingest_and_duplicate_frames() {
         .unwrap();
     assert_eq!(qido_series_res.status(), StatusCode::OK);
     let qido_series: Vec<serde_json::Value> = serde_json::from_slice(
-        &qido_series_res.into_body().collect().await.unwrap().to_bytes(),
+        &qido_series_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     assert_eq!(qido_series.len(), 3);
@@ -643,7 +678,10 @@ async fn hybrid_vector_search_similar_slices_and_dataset_cache() {
     let store = Arc::new(DicomLanceStore::new(tmp.path()));
     let report = seed_phantoms_into_store(&store).await.unwrap();
     assert_eq!(report.series_ingested, 4);
-    assert_eq!(report.frames_ingested, CT_SLICES + MR_SLICES + CT_SEG_FRAMES);
+    assert_eq!(
+        report.frames_ingested,
+        CT_SLICES + MR_SLICES + CT_SEG_FRAMES
+    );
 
     let app = build_router(store.clone(), None);
 
@@ -712,7 +750,10 @@ async fn hybrid_vector_search_similar_slices_and_dataset_cache() {
         assert_eq!(hit["series_instance_uid"], CT_SERIES_UID);
         assert_ne!(hit["sop_instance_uid"], nodule_sop);
         let sim = hit["similarity"].as_f64().unwrap();
-        assert!(sim > 0.85, "expected high intra-series cosine similarity, got {sim}");
+        assert!(
+            sim > 0.85,
+            "expected high intra-series cosine similarity, got {sim}"
+        );
         let inst = hit["instance_number"].as_i64().unwrap();
         assert!(
             (inst - 23).abs() <= 6,
@@ -722,7 +763,10 @@ async fn hybrid_vector_search_similar_slices_and_dataset_cache() {
 
     // 3. Verify dataset handle caching increments hits and refreshes atomically after ingest
     let (s_before, f_before) = store.cache_hits();
-    let _ = store.get_series_wado_metadata(CT_STUDY_UID, CT_SERIES_UID).await.unwrap();
+    let _ = store
+        .get_series_wado_metadata(CT_STUDY_UID, CT_SERIES_UID)
+        .await
+        .unwrap();
     let _ = store
         .read_frame_blobs(CT_STUDY_UID, CT_SERIES_UID, &nodule_sop, &[1], None)
         .await
@@ -741,7 +785,10 @@ async fn hybrid_vector_search_similar_slices_and_dataset_cache() {
 
     store.invalidate_cache().await;
     let stats_reopened = store.get_stats().await.unwrap();
-    assert_eq!(stats_reopened.series_dataset.version, stats_v2.series_dataset.version);
+    assert_eq!(
+        stats_reopened.series_dataset.version,
+        stats_v2.series_dataset.version
+    );
 
     let inv_res = app
         .clone()
@@ -757,25 +804,30 @@ async fn hybrid_vector_search_similar_slices_and_dataset_cache() {
     assert_eq!(inv_res.status(), StatusCode::OK);
     let inv_stats: StoreStats =
         serde_json::from_slice(&inv_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert_eq!(inv_stats.series_dataset.version, stats_v2.series_dataset.version);
+    assert_eq!(
+        inv_stats.series_dataset.version,
+        stats_v2.series_dataset.version
+    );
 
     // 4. Verify HttpEmbedder against an ephemeral OpenAI-compatible mock endpoint
     let mock_router = Router::new().route(
         "/v1/embeddings",
-        post(|headers: axum::http::HeaderMap, Json(payload): Json<serde_json::Value>| async move {
-            let auth = headers
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            assert_eq!(auth, "Bearer test-api-key");
-            assert_eq!(payload["model"], "biomed-clip-test");
-            let mut vec = vec![0.0_f32; 64];
-            vec[0] = 3.0;
-            vec[1] = 4.0;
-            Json(serde_json::json!({
-                "data": [{ "embedding": vec }]
-            }))
-        }),
+        post(
+            |headers: axum::http::HeaderMap, Json(payload): Json<serde_json::Value>| async move {
+                let auth = headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                assert_eq!(auth, "Bearer test-api-key");
+                assert_eq!(payload["model"], "biomed-clip-test");
+                let mut vec = vec![0.0_f32; 64];
+                vec[0] = 3.0;
+                vec[1] = 4.0;
+                Json(serde_json::json!({
+                    "data": [{ "embedding": vec }]
+                }))
+            },
+        ),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -814,7 +866,10 @@ async fn remote_shared_memory_uri_end_to_end() {
 
     let report = seed_phantoms_into_store(&store).await.unwrap();
     assert_eq!(report.series_ingested, 4);
-    assert_eq!(report.frames_ingested, CT_SLICES + MR_SLICES + CT_SEG_FRAMES);
+    assert_eq!(
+        report.frames_ingested,
+        CT_SLICES + MR_SLICES + CT_SEG_FRAMES
+    );
 
     let stats = store.get_stats().await.unwrap();
     assert_eq!(stats.storage_uri, remote_uri);
@@ -841,7 +896,9 @@ async fn remote_shared_memory_uri_end_to_end() {
         .await
         .unwrap();
     assert_eq!(sim_hits.len(), 4);
-    assert!(sim_hits.iter().all(|h| h.series_instance_uid == CT_SERIES_UID));
+    assert!(sim_hits
+        .iter()
+        .all(|h| h.series_instance_uid == CT_SERIES_UID));
 }
 
 fn test_put_str(obj: &mut InMemDicomObject, tag: Tag, vr: VR, val: &str) {
@@ -866,7 +923,12 @@ fn build_uncompressed_test_obj(
     test_put_str(&mut obj, tags::PATIENT_NAME, VR::PN, "Codec^Tester");
     test_put_str(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, study_uid);
     test_put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, series_uid);
-    test_put_str(&mut obj, tags::SOP_CLASS_UID, VR::UI, uids::CT_IMAGE_STORAGE);
+    test_put_str(
+        &mut obj,
+        tags::SOP_CLASS_UID,
+        VR::UI,
+        uids::CT_IMAGE_STORAGE,
+    );
     test_put_str(&mut obj, tags::SOP_INSTANCE_UID, VR::UI, sop_uid);
     test_put_str(&mut obj, tags::MODALITY, VR::CS, "OT");
     test_put_str(&mut obj, tags::SERIES_DESCRIPTION, VR::LO, "Codec Series");
@@ -875,7 +937,12 @@ fn build_uncompressed_test_obj(
     test_put_u16(&mut obj, tags::ROWS, rows);
     test_put_u16(&mut obj, tags::COLUMNS, cols);
     test_put_u16(&mut obj, tags::SAMPLES_PER_PIXEL, 1);
-    test_put_str(&mut obj, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME2");
+    test_put_str(
+        &mut obj,
+        tags::PHOTOMETRIC_INTERPRETATION,
+        VR::CS,
+        "MONOCHROME2",
+    );
     test_put_u16(&mut obj, tags::BITS_ALLOCATED, bits);
     test_put_u16(&mut obj, tags::BITS_STORED, bits);
     test_put_u16(&mut obj, tags::HIGH_BIT, bits - 1);
@@ -883,7 +950,12 @@ fn build_uncompressed_test_obj(
     test_put_str(&mut obj, tags::PIXEL_SPACING, VR::DS, "1.0\\1.0");
     test_put_str(&mut obj, tags::SLICE_THICKNESS, VR::DS, "1.0");
     test_put_str(&mut obj, tags::IMAGE_POSITION_PATIENT, VR::DS, "0\\0\\0");
-    test_put_str(&mut obj, tags::IMAGE_ORIENTATION_PATIENT, VR::DS, "1\\0\\0\\0\\1\\0");
+    test_put_str(
+        &mut obj,
+        tags::IMAGE_ORIENTATION_PATIENT,
+        VR::DS,
+        "1\\0\\0\\0\\1\\0",
+    );
     obj.put_element(DataElement::new(
         tags::PIXEL_DATA,
         if bits == 8 { VR::OB } else { VR::OW },
@@ -958,7 +1030,9 @@ async fn compressed_transfer_syntaxes_and_wado_accept_negotiation() {
         .transcode(&DEFLATED_IMAGE_FRAME_COMPRESSION.erased())
         .unwrap();
     let mut deflated_frame_bytes = Vec::new();
-    deflated_frame_obj.write_all(&mut deflated_frame_bytes).unwrap();
+    deflated_frame_obj
+        .write_all(&mut deflated_frame_bytes)
+        .unwrap();
 
     // 3. RLE Lossless (1.2.840.10008.1.2.5)
     let rle_frag = encode_rle_lossless_frame(&raw_16, 16, 16, 1, 16).unwrap();
@@ -1073,7 +1147,9 @@ async fn compressed_transfer_syntaxes_and_wado_accept_negotiation() {
                 .uri("/dicomweb/studies")
                 .header(
                     header::CONTENT_TYPE,
-                    format!("multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\""),
+                    format!(
+                        "multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\""
+                    ),
                 )
                 .body(Body::from(stow_body))
                 .unwrap(),
@@ -1141,7 +1217,10 @@ async fn compressed_transfer_syntaxes_and_wado_accept_negotiation() {
     assert_eq!(wild_res.status(), StatusCode::OK);
     let wild_body = wild_res.into_body().collect().await.unwrap().to_bytes();
     assert!(String::from_utf8_lossy(&wild_body[..120]).contains(TS_EXPLICIT_VR_LE));
-    assert_eq!(extract_multipart_part(&wild_body, "dicom-lance-boundary"), raw_16);
+    assert_eq!(
+        extract_multipart_part(&wild_body, "dicom-lance-boundary"),
+        raw_16
+    );
 
     // 2) RLE Lossless negotiation (1.2.840.10008.1.2.5) + round-trip decode check
     let rle_res = app
@@ -1168,7 +1247,10 @@ async fn compressed_transfer_syntaxes_and_wado_accept_negotiation() {
         .contains("image/dicom-rle"));
     let rle_resp_body = rle_res.into_body().collect().await.unwrap().to_bytes();
     let rle_part = extract_multipart_part(&rle_resp_body, "dicom-lance-boundary");
-    assert_eq!(rle_part, encode_rle_lossless_frame(&raw_16, 16, 16, 1, 16).unwrap());
+    assert_eq!(
+        rle_part,
+        encode_rle_lossless_frame(&raw_16, 16, 16, 1, 16).unwrap()
+    );
 
     // 3) Deflated Image Frame negotiation (1.2.840.10008.1.2.8.1) + raw inflate verify
     let def_res = app
@@ -1211,7 +1293,13 @@ async fn compressed_transfer_syntaxes_and_wado_accept_negotiation() {
     assert_eq!(res_406.status(), StatusCode::NOT_ACCEPTABLE);
     let err_json: serde_json::Value =
         serde_json::from_slice(&res_406.into_body().collect().await.unwrap().to_bytes()).unwrap();
-    assert!(err_json["supported_transfer_syntaxes"].as_array().unwrap().len() >= 4);
+    assert!(
+        err_json["supported_transfer_syntaxes"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 4
+    );
 
     // 5) Range + compressed TS -> 406 Not Acceptable
     let range_rle_res = app
@@ -1236,7 +1324,10 @@ async fn enhanced_multiframe_and_dicom_seg_end_to_end() {
     // 1. Seed phantom dataset (includes bit-packed Chest CT SEG overlay)
     let report = seed_phantoms_into_store(&store).await.unwrap();
     assert_eq!(report.series_ingested, 4);
-    assert_eq!(report.frames_ingested, CT_SLICES + MR_SLICES + CT_SEG_FRAMES);
+    assert_eq!(
+        report.frames_ingested,
+        CT_SLICES + MR_SLICES + CT_SEG_FRAMES
+    );
 
     // 2. Construct & ingest a 6-frame Enhanced Multi-Frame MR instance in reversed Z order
     let enh_study = "1.2.826.0.1.3680043.10.5432.6600";
@@ -1245,7 +1336,12 @@ async fn enhanced_multiframe_and_dicom_seg_end_to_end() {
 
     let mut enh_obj = InMemDicomObject::new_empty();
     test_put_str(&mut enh_obj, tags::PATIENT_ID, VR::LO, "PAT-ENH-01");
-    test_put_str(&mut enh_obj, tags::PATIENT_NAME, VR::PN, "Enhanced^MultiFrame");
+    test_put_str(
+        &mut enh_obj,
+        tags::PATIENT_NAME,
+        VR::PN,
+        "Enhanced^MultiFrame",
+    );
     test_put_str(&mut enh_obj, tags::STUDY_INSTANCE_UID, VR::UI, enh_study);
     test_put_str(&mut enh_obj, tags::SERIES_INSTANCE_UID, VR::UI, enh_series);
     test_put_str(&mut enh_obj, tags::SOP_INSTANCE_UID, VR::UI, enh_sop);
@@ -1267,7 +1363,12 @@ async fn enhanced_multiframe_and_dicom_seg_end_to_end() {
     test_put_u16(&mut enh_obj, tags::ROWS, 16);
     test_put_u16(&mut enh_obj, tags::COLUMNS, 16);
     test_put_u16(&mut enh_obj, tags::SAMPLES_PER_PIXEL, 1);
-    test_put_str(&mut enh_obj, tags::PHOTOMETRIC_INTERPRETATION, VR::CS, "MONOCHROME2");
+    test_put_str(
+        &mut enh_obj,
+        tags::PHOTOMETRIC_INTERPRETATION,
+        VR::CS,
+        "MONOCHROME2",
+    );
     test_put_u16(&mut enh_obj, tags::BITS_ALLOCATED, 16);
     test_put_u16(&mut enh_obj, tags::BITS_STORED, 12);
     test_put_u16(&mut enh_obj, tags::HIGH_BIT, 11);
@@ -1276,7 +1377,12 @@ async fn enhanced_multiframe_and_dicom_seg_end_to_end() {
 
     let mut shared = InMemDicomObject::new_empty();
     let mut orient = InMemDicomObject::new_empty();
-    test_put_str(&mut orient, tags::IMAGE_ORIENTATION_PATIENT, VR::DS, "1\\0\\0\\0\\1\\0");
+    test_put_str(
+        &mut orient,
+        tags::IMAGE_ORIENTATION_PATIENT,
+        VR::DS,
+        "1\\0\\0\\0\\1\\0",
+    );
     shared.put_element(DataElement::new(
         tags::PLANE_ORIENTATION_SEQUENCE,
         VR::SQ,
@@ -1376,7 +1482,9 @@ async fn enhanced_multiframe_and_dicom_seg_end_to_end() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/dicomweb/studies/{enh_study}/series/{enh_series}/metadata"))
+                .uri(format!(
+                    "/dicomweb/studies/{enh_study}/series/{enh_series}/metadata"
+                ))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1387,13 +1495,18 @@ async fn enhanced_multiframe_and_dicom_seg_end_to_end() {
         serde_json::from_slice(&meta_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(meta_json.len(), 1);
     assert!(meta_json[0].get("52009229").is_some());
-    assert_eq!(meta_json[0]["52009230"]["Value"].as_array().unwrap().len(), 6);
+    assert_eq!(
+        meta_json[0]["52009230"]["Value"].as_array().unwrap().len(),
+        6
+    );
 
     let manifest_res = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/api/studies/{enh_study}/series/{enh_series}/frames-manifest"))
+                .uri(format!(
+                    "/api/studies/{enh_study}/series/{enh_series}/frames-manifest"
+                ))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -1408,7 +1521,9 @@ async fn enhanced_multiframe_and_dicom_seg_end_to_end() {
     for (idx, f) in enh_frames.iter().enumerate() {
         assert_eq!(f["slice_sort_index"], idx as i64);
         assert!((f["ipp_z"].as_f64().unwrap() - (idx as f64) * 3.0).abs() < 1e-4);
-        assert!((f["window_center"].as_f64().unwrap() - (400.0 + (idx as f64) * 25.0)).abs() < 1e-4);
+        assert!(
+            (f["window_center"].as_f64().unwrap() - (400.0 + (idx as f64) * 25.0)).abs() < 1e-4
+        );
     }
 
     // 3. Verify DICOM SEG overlay API + bit-packed mask pixel values on Chest CT slice 23
@@ -1523,7 +1638,10 @@ async fn deidentification_ingest_and_seg_overlay_reference_preservation() {
         .await
         .unwrap();
     assert_eq!(report.series_ingested, 4);
-    assert_eq!(report.frames_ingested, CT_SLICES + CT_SEG_FRAMES + MR_SLICES);
+    assert_eq!(
+        report.frames_ingested,
+        CT_SLICES + CT_SEG_FRAMES + MR_SLICES
+    );
 
     let expected_ct_study = deid.remap_uid(CT_STUDY_UID);
     let expected_ct_series = deid.remap_uid(CT_SERIES_UID);
@@ -1577,10 +1695,7 @@ async fn deidentification_ingest_and_seg_overlay_reference_preservation() {
         serde_json::from_slice(&meta_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let first_meta = &meta_json.as_array().unwrap()[0];
     assert_eq!(first_meta["00120062"]["Value"][0], "YES");
-    assert_eq!(
-        first_meta["00080016"]["Value"][0],
-        uids::CT_IMAGE_STORAGE
-    );
+    assert_eq!(first_meta["00080016"]["Value"][0], uids::CT_IMAGE_STORAGE);
 
     // Verify SEG references still resolve against remapped CT series + slice 23 SOP UID
     let seg_res = app
@@ -1700,7 +1815,12 @@ async fn bearer_auth_cors_allowlist_and_directory_ingest_guard() {
     // 1. /healthz stays public without auth
     let health = app
         .clone()
-        .oneshot(Request::builder().uri("/healthz").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(health.status(), StatusCode::OK);
@@ -1896,15 +2016,30 @@ async fn delete_study_and_lance_compact_cleanup_lifecycle() {
             .unwrap();
     assert_eq!(compact_json["series"]["row_count"], 1);
     assert_eq!(compact_json["frames"]["row_count"], MR_SLICES);
-    assert!(compact_json["series"]["old_versions_removed"].as_u64().unwrap() > 0);
-    assert!(compact_json["frames"]["old_versions_removed"].as_u64().unwrap() > 0);
+    assert!(
+        compact_json["series"]["old_versions_removed"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert!(
+        compact_json["frames"]["old_versions_removed"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
     assert!(compact_json["series"]["fragment_count"].as_u64().unwrap() <= 1);
     assert!(compact_json["frames"]["fragment_count"].as_u64().unwrap() <= 1);
 
     // 3. Remaining MR study + Blob V2 Packed reads + Range + Hybrid search still work post-compaction
     let stats_res = app
         .clone()
-        .oneshot(Request::builder().uri("/api/stats").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(stats_res.status(), StatusCode::OK);
@@ -1972,9 +2107,15 @@ async fn delete_study_and_lance_compact_cleanup_lifecycle() {
         .await
         .unwrap();
     assert_eq!(compact_empty.status(), StatusCode::OK);
-    let empty_json: serde_json::Value =
-        serde_json::from_slice(&compact_empty.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+    let empty_json: serde_json::Value = serde_json::from_slice(
+        &compact_empty
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
     assert_eq!(empty_json["series"]["row_count"], 0);
     assert_eq!(empty_json["frames"]["row_count"], 0);
 }
@@ -2142,7 +2283,9 @@ async fn measurement_tid1500_sr_stow_rs_round_trip_and_hybrid_search() {
                 .uri("/dicomweb/studies")
                 .header(
                     header::CONTENT_TYPE,
-                    format!("multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\""),
+                    format!(
+                        "multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\""
+                    ),
                 )
                 .body(Body::from(multipart))
                 .unwrap(),
@@ -2277,7 +2420,12 @@ async fn wado_rs_rendered_png_jpeg_window_viewport_and_multipart() {
         "image/png"
     );
     assert!(series_png_res.headers().contains_key(header::CACHE_CONTROL));
-    let series_png_bytes = series_png_res.into_body().collect().await.unwrap().to_bytes();
+    let series_png_bytes = series_png_res
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
     assert!(series_png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
     // 2. Instance /rendered returns JPEG when Accept prefers image/jpeg with SIGMOID VOI LUT
@@ -2299,7 +2447,12 @@ async fn wado_rs_rendered_png_jpeg_window_viewport_and_multipart() {
         inst_jpeg_res.headers().get(header::CONTENT_TYPE).unwrap(),
         "image/jpeg"
     );
-    let inst_jpeg_bytes = inst_jpeg_res.into_body().collect().await.unwrap().to_bytes();
+    let inst_jpeg_bytes = inst_jpeg_res
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
     assert!(inst_jpeg_bytes.starts_with(&[0xff, 0xd8]));
     assert!(inst_jpeg_bytes.ends_with(&[0xff, 0xd9]));
 
@@ -2318,7 +2471,12 @@ async fn wado_rs_rendered_png_jpeg_window_viewport_and_multipart() {
         .await
         .unwrap();
     assert_eq!(frame_png_res.status(), StatusCode::OK);
-    let frame_png_bytes = frame_png_res.into_body().collect().await.unwrap().to_bytes();
+    let frame_png_bytes = frame_png_res
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
     assert!(frame_png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
     let w = u32::from_be_bytes(frame_png_bytes[16..20].try_into().unwrap());
     let h = u32::from_be_bytes(frame_png_bytes[20..24].try_into().unwrap());
@@ -2386,7 +2544,11 @@ async fn wado_rs_rendered_png_jpeg_window_viewport_and_multipart() {
             )
             .await
             .unwrap();
-        assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_qs}");
+        assert_eq!(
+            bad_res.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {bad_qs}"
+        );
     }
 }
 
@@ -2521,10 +2683,12 @@ async fn streaming_multiframe_wado_rs_matches_individual_frames_byte_for_byte() 
     let body_raw = res_raw.into_body().collect().await.unwrap().to_bytes();
     let expected_raw_parts: Vec<(&str, &[u8])> = raw_frames
         .iter()
-        .map(|b| (
-            "application/octet-stream; transfer-syntax=1.2.840.10008.1.2.1",
-            b.as_slice(),
-        ))
+        .map(|b| {
+            (
+                "application/octet-stream; transfer-syntax=1.2.840.10008.1.2.1",
+                b.as_slice(),
+            )
+        })
         .collect();
     assert_eq!(
         body_raw.as_ref(),
@@ -2753,10 +2917,16 @@ async fn dimse_c_echo_c_store_deid_and_strict_ae_end_to_end() {
     let store = Arc::new(DicomLanceStore::new(tmp.path()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let scp_addr = listener.local_addr().unwrap();
-    let scp_task = tokio::spawn(serve_dimse_scp(listener, store.clone(), DimseConfig::default()));
+    let scp_task = tokio::spawn(serve_dimse_scp(
+        listener,
+        store.clone(),
+        DimseConfig::default(),
+    ));
 
     // C-ECHO verification
-    let echo_status = send_c_echo(scp_addr, "MODALITY_SCU", "DICOMLANCE").await.unwrap();
+    let echo_status = send_c_echo(scp_addr, "MODALITY_SCU", "DICOMLANCE")
+        .await
+        .unwrap();
     assert_eq!(echo_status, 0);
 
     // Generate full CT + SR + 16-frame SEG + MR phantom .dcm files and push via C-STORE
@@ -2778,23 +2948,91 @@ async fn dimse_c_echo_c_store_deid_and_strict_ae_end_to_end() {
     }
     let encoded_rle = encode_rle_lossless_frame(&rle_pixels, 32, 32, 1, 16).unwrap();
     let mut rle_obj = InMemDicomObject::new_empty();
-    rle_obj.put_element(DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, PrimitiveValue::from(rle_study)));
-    rle_obj.put_element(DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, PrimitiveValue::from(rle_series)));
-    rle_obj.put_element(DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, PrimitiveValue::from(rle_sop)));
-    rle_obj.put_element(DataElement::new(tags::SOP_CLASS_UID, VR::UI, PrimitiveValue::from(uids::CT_IMAGE_STORAGE)));
-    rle_obj.put_element(DataElement::new(tags::PATIENT_ID, VR::LO, PrimitiveValue::from("DIMSE-RLE")));
-    rle_obj.put_element(DataElement::new(tags::PATIENT_NAME, VR::PN, PrimitiveValue::from("Dimse^Compressed")));
-    rle_obj.put_element(DataElement::new(tags::MODALITY, VR::CS, PrimitiveValue::from("CT")));
-    rle_obj.put_element(DataElement::new(tags::SERIES_NUMBER, VR::IS, PrimitiveValue::from("1")));
-    rle_obj.put_element(DataElement::new(tags::INSTANCE_NUMBER, VR::IS, PrimitiveValue::from("1")));
-    rle_obj.put_element(DataElement::new(tags::ROWS, VR::US, PrimitiveValue::from(32u16)));
-    rle_obj.put_element(DataElement::new(tags::COLUMNS, VR::US, PrimitiveValue::from(32u16)));
-    rle_obj.put_element(DataElement::new(tags::SAMPLES_PER_PIXEL, VR::US, PrimitiveValue::from(1u16)));
-    rle_obj.put_element(DataElement::new(tags::PHOTOMETRIC_INTERPRETATION, VR::CS, PrimitiveValue::from("MONOCHROME2")));
-    rle_obj.put_element(DataElement::new(tags::BITS_ALLOCATED, VR::US, PrimitiveValue::from(16u16)));
-    rle_obj.put_element(DataElement::new(tags::BITS_STORED, VR::US, PrimitiveValue::from(12u16)));
-    rle_obj.put_element(DataElement::new(tags::HIGH_BIT, VR::US, PrimitiveValue::from(11u16)));
-    rle_obj.put_element(DataElement::new(tags::PIXEL_REPRESENTATION, VR::US, PrimitiveValue::from(0u16)));
+    rle_obj.put_element(DataElement::new(
+        tags::STUDY_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(rle_study),
+    ));
+    rle_obj.put_element(DataElement::new(
+        tags::SERIES_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(rle_series),
+    ));
+    rle_obj.put_element(DataElement::new(
+        tags::SOP_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(rle_sop),
+    ));
+    rle_obj.put_element(DataElement::new(
+        tags::SOP_CLASS_UID,
+        VR::UI,
+        PrimitiveValue::from(uids::CT_IMAGE_STORAGE),
+    ));
+    rle_obj.put_element(DataElement::new(
+        tags::PATIENT_ID,
+        VR::LO,
+        PrimitiveValue::from("DIMSE-RLE"),
+    ));
+    rle_obj.put_element(DataElement::new(
+        tags::PATIENT_NAME,
+        VR::PN,
+        PrimitiveValue::from("Dimse^Compressed"),
+    ));
+    rle_obj.put_element(DataElement::new(
+        tags::MODALITY,
+        VR::CS,
+        PrimitiveValue::from("CT"),
+    ));
+    rle_obj.put_element(DataElement::new(
+        tags::SERIES_NUMBER,
+        VR::IS,
+        PrimitiveValue::from("1"),
+    ));
+    rle_obj.put_element(DataElement::new(
+        tags::INSTANCE_NUMBER,
+        VR::IS,
+        PrimitiveValue::from("1"),
+    ));
+    rle_obj.put_element(DataElement::new(
+        tags::ROWS,
+        VR::US,
+        PrimitiveValue::from(32u16),
+    ));
+    rle_obj.put_element(DataElement::new(
+        tags::COLUMNS,
+        VR::US,
+        PrimitiveValue::from(32u16),
+    ));
+    rle_obj.put_element(DataElement::new(
+        tags::SAMPLES_PER_PIXEL,
+        VR::US,
+        PrimitiveValue::from(1u16),
+    ));
+    rle_obj.put_element(DataElement::new(
+        tags::PHOTOMETRIC_INTERPRETATION,
+        VR::CS,
+        PrimitiveValue::from("MONOCHROME2"),
+    ));
+    rle_obj.put_element(DataElement::new(
+        tags::BITS_ALLOCATED,
+        VR::US,
+        PrimitiveValue::from(16u16),
+    ));
+    rle_obj.put_element(DataElement::new(
+        tags::BITS_STORED,
+        VR::US,
+        PrimitiveValue::from(12u16),
+    ));
+    rle_obj.put_element(DataElement::new(
+        tags::HIGH_BIT,
+        VR::US,
+        PrimitiveValue::from(11u16),
+    ));
+    rle_obj.put_element(DataElement::new(
+        tags::PIXEL_REPRESENTATION,
+        VR::US,
+        PrimitiveValue::from(0u16),
+    ));
     rle_obj.put_element(DataElement::new_with_len(
         tags::PIXEL_DATA,
         VR::OB,
@@ -2818,12 +3056,21 @@ async fn dimse_c_echo_c_store_deid_and_strict_ae_end_to_end() {
         .await
         .unwrap();
     assert_eq!(statuses.len(), raw_files.len());
-    assert!(statuses.iter().all(|&s| s == 0), "expected all 0x0000 statuses, got {statuses:?}");
+    assert!(
+        statuses.iter().all(|&s| s == 0),
+        "expected all 0x0000 statuses, got {statuses:?}"
+    );
 
     // Verify immediate queryability via HTTP Hybrid Search & pixel-exact WADO-RS
     let app = build_router(store.clone(), None);
     let search_hits = store
-        .search_series_with_mode(Some("spiculated nodule"), None, None, 10, SearchMode::Hybrid)
+        .search_series_with_mode(
+            Some("spiculated nodule"),
+            None,
+            None,
+            10,
+            SearchMode::Hybrid,
+        )
         .await
         .unwrap();
     assert_eq!(search_hits[0].study_instance_uid, CT_STUDY_UID);
@@ -2842,7 +3089,10 @@ async fn dimse_c_echo_c_store_deid_and_strict_ae_end_to_end() {
         .unwrap();
     assert_eq!(wado_rle.status(), StatusCode::OK);
     let rle_body = wado_rle.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(extract_multipart_part(&rle_body, "dicom-lance-boundary"), rle_pixels);
+    assert_eq!(
+        extract_multipart_part(&rle_body, "dicom-lance-boundary"),
+        rle_pixels
+    );
 
     scp_task.abort();
 
@@ -2861,12 +3111,20 @@ async fn dimse_c_echo_c_store_deid_and_strict_ae_end_to_end() {
         },
         ..DimseConfig::default()
     };
-    let strict_task = tokio::spawn(serve_dimse_scp(strict_listener, strict_store.clone(), strict_cfg));
+    let strict_task = tokio::spawn(serve_dimse_scp(
+        strict_listener,
+        strict_store.clone(),
+        strict_cfg,
+    ));
 
     let rejected = send_c_echo(strict_addr, "SCU", "WRONG_AE").await;
     assert!(matches!(
         rejected,
-        Err(DimseError::Rejected { result: 1, reason: 7, .. })
+        Err(DimseError::Rejected {
+            result: 1,
+            reason: 7,
+            ..
+        })
     ));
 
     let single_dcm = [raw_files[0].as_slice()];
@@ -2875,7 +3133,10 @@ async fn dimse_c_echo_c_store_deid_and_strict_ae_end_to_end() {
         .unwrap();
     assert_eq!(ok_deid, vec![0]);
 
-    let anon_studies = strict_store.search_series(None, None, None, 10).await.unwrap();
+    let anon_studies = strict_store
+        .search_series(None, None, None, 10)
+        .await
+        .unwrap();
     assert_eq!(anon_studies.len(), 1);
     assert_ne!(anon_studies[0].study_instance_uid, CT_STUDY_UID);
     assert_ne!(anon_studies[0].patient_name, "Rivera^Elena");
@@ -2899,7 +3160,12 @@ async fn qido_rs_full_hierarchy_filters_pagination_and_tags() {
     // /api/stats exposes DIMSE telemetry
     let stats_res = app
         .clone()
-        .oneshot(Request::builder().uri("/api/stats").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(stats_res.status(), StatusCode::OK);
@@ -2957,19 +3223,29 @@ async fn qido_rs_full_hierarchy_filters_pagination_and_tags() {
         .unwrap();
     assert_eq!(seg_series_res.status(), StatusCode::OK);
     let seg_series: Vec<serde_json::Value> = serde_json::from_slice(
-        &seg_series_res.into_body().collect().await.unwrap().to_bytes(),
+        &seg_series_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     assert_eq!(seg_series.len(), 1);
     assert_eq!(seg_series[0]["0020000E"]["Value"][0], CT_SEG_SERIES_UID);
-    assert_eq!(seg_series[0]["00100010"]["Value"][0]["Alphabetic"], "Rivera^Elena");
+    assert_eq!(
+        seg_series[0]["00100010"]["Value"][0]["Alphabetic"],
+        "Rivera^Elena"
+    );
 
     // 3. /dicomweb/studies/{study}/series?00080060=SR
     let sr_series_res = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/dicomweb/studies/{CT_STUDY_UID}/series?00080060=SR"))
+                .uri(format!(
+                    "/dicomweb/studies/{CT_STUDY_UID}/series?00080060=SR"
+                ))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2977,7 +3253,12 @@ async fn qido_rs_full_hierarchy_filters_pagination_and_tags() {
         .unwrap();
     assert_eq!(sr_series_res.status(), StatusCode::OK);
     let sr_series: Vec<serde_json::Value> = serde_json::from_slice(
-        &sr_series_res.into_body().collect().await.unwrap().to_bytes(),
+        &sr_series_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     assert_eq!(sr_series.len(), 1);
@@ -2997,15 +3278,20 @@ async fn qido_rs_full_hierarchy_filters_pagination_and_tags() {
         .await
         .unwrap();
     assert_eq!(slice23_res.status(), StatusCode::OK);
-    let slice23: Vec<serde_json::Value> = serde_json::from_slice(
-        &slice23_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let slice23: Vec<serde_json::Value> =
+        serde_json::from_slice(&slice23_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(slice23.len(), 1);
-    assert_eq!(slice23[0]["00080018"]["Value"][0], format!("{CT_SERIES_UID}.23"));
+    assert_eq!(
+        slice23[0]["00080018"]["Value"][0],
+        format!("{CT_SERIES_UID}.23")
+    );
     assert_eq!(slice23[0]["00280008"]["Value"][0], 1);
     assert_eq!(slice23[0]["00080060"]["Value"][0], "CT");
-    assert_eq!(slice23[0]["00100010"]["Value"][0]["Alphabetic"], "Rivera^Elena");
+    assert_eq!(
+        slice23[0]["00100010"]["Value"][0]["Alphabetic"],
+        "Rivera^Elena"
+    );
 
     let seg_inst_res = app
         .clone()
@@ -3020,27 +3306,27 @@ async fn qido_rs_full_hierarchy_filters_pagination_and_tags() {
         .await
         .unwrap();
     assert_eq!(seg_inst_res.status(), StatusCode::OK);
-    let seg_insts: Vec<serde_json::Value> = serde_json::from_slice(
-        &seg_inst_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let seg_insts: Vec<serde_json::Value> =
+        serde_json::from_slice(&seg_inst_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(seg_insts.len(), 1);
     assert_eq!(seg_insts[0]["00280008"]["Value"][0], CT_SEG_FRAMES);
 
     let mr_inst_res = app
         .oneshot(
             Request::builder()
-                .uri(format!("/dicomweb/studies/{MR_STUDY_UID}/instances?limit=5&offset=2"))
+                .uri(format!(
+                    "/dicomweb/studies/{MR_STUDY_UID}/instances?limit=5&offset=2"
+                ))
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(mr_inst_res.status(), StatusCode::OK);
-    let mr_insts: Vec<serde_json::Value> = serde_json::from_slice(
-        &mr_inst_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let mr_insts: Vec<serde_json::Value> =
+        serde_json::from_slice(&mr_inst_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(mr_insts.len(), 5);
 }
 
@@ -3052,9 +3338,8 @@ async fn wado_rs_part10_retrieve_study_series_instance_round_trip() {
     let app = build_router(store.clone(), None);
 
     let ct_sop23 = format!("{CT_SERIES_UID}.23");
-    let inst_uri = format!(
-        "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/instances/{ct_sop23}"
-    );
+    let inst_uri =
+        format!("/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/instances/{ct_sop23}");
 
     // Compare retrieved single Part-10 object pixels against stored Lance blob
     let expected_raw = store
@@ -3098,7 +3383,10 @@ async fn wado_rs_part10_retrieve_study_series_instance_round_trip() {
         let obj = from_reader(std::io::Cursor::new(&bytes)).unwrap();
         assert_eq!(obj.meta().transfer_syntax(), ts);
         assert_eq!(
-            obj.element(tags::SOP_INSTANCE_UID).unwrap().to_str().unwrap(),
+            obj.element(tags::SOP_INSTANCE_UID)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             ct_sop23
         );
         let px = obj.decode_pixel_data().unwrap();
@@ -3231,7 +3519,11 @@ async fn dimse_c_find_and_c_get_end_to_end() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let scp_addr = listener.local_addr().unwrap();
-    let scp_task = tokio::spawn(serve_dimse_scp(listener, store.clone(), DimseConfig::default()));
+    let scp_task = tokio::spawn(serve_dimse_scp(
+        listener,
+        store.clone(),
+        DimseConfig::default(),
+    ));
 
     // 1. C-FIND STUDY level (wildcard PatientName + StudyDate range)
     let mut study_q = InMemDicomObject::new_empty();
@@ -3250,16 +3542,30 @@ async fn dimse_c_find_and_c_get_end_to_end() {
         VR::DA,
         PrimitiveValue::from("20200101-20301231"),
     ));
-    let study_hits = send_c_find(scp_addr, "OHIF_SCU", "DICOMLANCE", STUDY_ROOT_QR_FIND_UID, &study_q)
-        .await
-        .unwrap();
+    let study_hits = send_c_find(
+        scp_addr,
+        "OHIF_SCU",
+        "DICOMLANCE",
+        STUDY_ROOT_QR_FIND_UID,
+        &study_q,
+    )
+    .await
+    .unwrap();
     assert_eq!(study_hits.len(), 1);
     assert_eq!(
-        study_hits[0].element(tags::STUDY_INSTANCE_UID).unwrap().to_str().unwrap(),
+        study_hits[0]
+            .element(tags::STUDY_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap(),
         CT_STUDY_UID
     );
     assert_eq!(
-        study_hits[0].element(tags::RETRIEVE_AE_TITLE).unwrap().to_str().unwrap(),
+        study_hits[0]
+            .element(tags::RETRIEVE_AE_TITLE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "DICOMLANCE"
     );
 
@@ -3293,12 +3599,22 @@ async fn dimse_c_find_and_c_get_end_to_end() {
         VR::CS,
         PrimitiveValue::from("SEG"),
     ));
-    let seg_hits = send_c_find(scp_addr, "SCU", "DICOMLANCE", STUDY_ROOT_QR_FIND_UID, &seg_q)
-        .await
-        .unwrap();
+    let seg_hits = send_c_find(
+        scp_addr,
+        "SCU",
+        "DICOMLANCE",
+        STUDY_ROOT_QR_FIND_UID,
+        &seg_q,
+    )
+    .await
+    .unwrap();
     assert_eq!(seg_hits.len(), 1);
     assert_eq!(
-        seg_hits[0].element(tags::SERIES_INSTANCE_UID).unwrap().to_str().unwrap(),
+        seg_hits[0]
+            .element(tags::SERIES_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap(),
         CT_SEG_SERIES_UID
     );
 
@@ -3318,7 +3634,11 @@ async fn dimse_c_find_and_c_get_end_to_end() {
         .unwrap();
     assert_eq!(sr_hits.len(), 1);
     assert_eq!(
-        sr_hits[0].element(tags::SERIES_INSTANCE_UID).unwrap().to_str().unwrap(),
+        sr_hits[0]
+            .element(tags::SERIES_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap(),
         CT_SR_SERIES_UID
     );
 
@@ -3345,20 +3665,36 @@ async fn dimse_c_find_and_c_get_end_to_end() {
         VR::IS,
         PrimitiveValue::from("23"),
     ));
-    let img_hits = send_c_find(scp_addr, "SCU", "DICOMLANCE", STUDY_ROOT_QR_FIND_UID, &img_q)
-        .await
-        .unwrap();
+    let img_hits = send_c_find(
+        scp_addr,
+        "SCU",
+        "DICOMLANCE",
+        STUDY_ROOT_QR_FIND_UID,
+        &img_q,
+    )
+    .await
+    .unwrap();
     assert_eq!(img_hits.len(), 1);
     assert_eq!(
-        img_hits[0].element(tags::SOP_INSTANCE_UID).unwrap().to_str().unwrap(),
+        img_hits[0]
+            .element(tags::SOP_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap(),
         ct_sop23
     );
 
     // 5. Invalid/missing QueryRetrieveLevel returns DIMSE 0xA900 error
     let bad_q = InMemDicomObject::new_empty();
-    assert!(send_c_find(scp_addr, "SCU", "DICOMLANCE", STUDY_ROOT_QR_FIND_UID, &bad_q)
-        .await
-        .is_err());
+    assert!(send_c_find(
+        scp_addr,
+        "SCU",
+        "DICOMLANCE",
+        STUDY_ROOT_QR_FIND_UID,
+        &bad_q
+    )
+    .await
+    .is_err());
 
     // 6. C-GET IMAGE level for single CT slice 23 + verify exact pixel bytes
     let mut get_ct_img = InMemDicomObject::new_empty();
@@ -3532,7 +3868,12 @@ async fn prometheus_metrics_http_wado_dimse_and_auth_end_to_end() {
     // Unauthenticated /metrics is rejected with 401 and increments auth_failures_total
     let unauth = app
         .clone()
-        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
@@ -3578,7 +3919,10 @@ async fn prometheus_metrics_http_wado_dimse_and_auth_end_to_end() {
                     "/dicomweb/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/instances/{ct_sop23}"
                 ))
                 .header(header::AUTHORIZATION, auth_header)
-                .header(header::ACCEPT, format!("application/dicom; transfer-syntax={TS_EXPLICIT_VR_LE}"))
+                .header(
+                    header::ACCEPT,
+                    format!("application/dicom; transfer-syntax={TS_EXPLICIT_VR_LE}"),
+                )
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -3589,19 +3933,42 @@ async fn prometheus_metrics_http_wado_dimse_and_auth_end_to_end() {
 
     // Exercise DIMSE rejected association + C-ECHO + C-FIND + C-GET
     assert!(send_c_echo(scp_addr, "SCU", "WRONG_AE").await.is_err());
-    assert_eq!(send_c_echo(scp_addr, "SCU", "METRICS_PACS").await.unwrap(), 0);
+    assert_eq!(
+        send_c_echo(scp_addr, "SCU", "METRICS_PACS").await.unwrap(),
+        0
+    );
 
     let mut q = InMemDicomObject::new_empty();
-    q.put_element(DataElement::new(tags::QUERY_RETRIEVE_LEVEL, VR::CS, PrimitiveValue::from("STUDY")));
+    q.put_element(DataElement::new(
+        tags::QUERY_RETRIEVE_LEVEL,
+        VR::CS,
+        PrimitiveValue::from("STUDY"),
+    ));
     let _ = send_c_find(scp_addr, "SCU", "METRICS_PACS", STUDY_ROOT_QR_FIND_UID, &q)
         .await
         .unwrap();
 
     let mut get_q = InMemDicomObject::new_empty();
-    get_q.put_element(DataElement::new(tags::QUERY_RETRIEVE_LEVEL, VR::CS, PrimitiveValue::from("IMAGE")));
-    get_q.put_element(DataElement::new(tags::STUDY_INSTANCE_UID, VR::UI, PrimitiveValue::from(CT_STUDY_UID)));
-    get_q.put_element(DataElement::new(tags::SERIES_INSTANCE_UID, VR::UI, PrimitiveValue::from(CT_SERIES_UID)));
-    get_q.put_element(DataElement::new(tags::SOP_INSTANCE_UID, VR::UI, PrimitiveValue::from(ct_sop23.as_str())));
+    get_q.put_element(DataElement::new(
+        tags::QUERY_RETRIEVE_LEVEL,
+        VR::CS,
+        PrimitiveValue::from("IMAGE"),
+    ));
+    get_q.put_element(DataElement::new(
+        tags::STUDY_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(CT_STUDY_UID),
+    ));
+    get_q.put_element(DataElement::new(
+        tags::SERIES_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(CT_SERIES_UID),
+    ));
+    get_q.put_element(DataElement::new(
+        tags::SOP_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(ct_sop23.as_str()),
+    ));
     let c_get_res = send_c_get(
         scp_addr,
         "SCU",
@@ -3661,7 +4028,13 @@ async fn prometheus_metrics_http_wado_dimse_and_auth_end_to_end() {
         PROMETHEUS_CONTENT_TYPE
     );
     let prom = String::from_utf8(
-        metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        metrics_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
     )
     .unwrap();
 
@@ -3776,7 +4149,9 @@ async fn lakehouse_time_travel_versions_and_cohort_export_end_to_end() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/api/export/series?format=json&version={initial_series_ver}"))
+                .uri(format!(
+                    "/api/export/series?format=json&version={initial_series_ver}"
+                ))
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -3795,11 +4170,18 @@ async fn lakehouse_time_travel_versions_and_cohort_export_end_to_end() {
         initial_series_ver
     );
     let tt_series: Vec<serde_json::Value> = serde_json::from_slice(
-        &tt_series_res.into_body().collect().await.unwrap().to_bytes(),
+        &tt_series_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     assert_eq!(tt_series.len(), 4);
-    assert!(tt_series.iter().any(|s| s["study_instance_uid"] == MR_STUDY_UID));
+    assert!(tt_series
+        .iter()
+        .any(|s| s["study_instance_uid"] == MR_STUDY_UID));
 
     // 5. Frames NDJSON export: latest has 80 (CT 64 + SEG 16), time-travel recovers all 128 frames
     let latest_frames_res = app
@@ -3869,7 +4251,13 @@ async fn lakehouse_time_travel_versions_and_cohort_export_end_to_end() {
         .unwrap();
     assert_eq!(ct_only.status(), StatusCode::OK);
     let ct_csv = String::from_utf8(
-        ct_only.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        ct_only
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
     )
     .unwrap();
     assert_eq!(ct_csv.lines().count(), CT_SLICES + 1);
@@ -3936,27 +4324,15 @@ async fn reembed_in_place_preserves_blob_v2_and_supports_study_scoping() {
         .await
         .unwrap();
     assert_eq!(scoped_res.status(), StatusCode::OK);
-    let scoped_json: serde_json::Value = serde_json::from_slice(
-        &scoped_res
-            .into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes(),
-    )
-    .unwrap();
+    let scoped_json: serde_json::Value =
+        serde_json::from_slice(&scoped_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(scoped_json["embedder"], "local-multimodal-768");
     assert_eq!(scoped_json["study_uid"], CT_STUDY_UID);
     assert_eq!(scoped_json["series_reembedded"], 3);
     assert_eq!(scoped_json["frames_reembedded"], CT_SLICES + CT_SEG_FRAMES);
-    assert!(
-        scoped_json["series_version"].as_u64().unwrap()
-            > before_stats.series_dataset.version
-    );
-    assert!(
-        scoped_json["frames_version"].as_u64().unwrap()
-            > before_stats.frames_dataset.version
-    );
+    assert!(scoped_json["series_version"].as_u64().unwrap() > before_stats.series_dataset.version);
+    assert!(scoped_json["frames_version"].as_u64().unwrap() > before_stats.frames_dataset.version);
 
     // 2. Full catalog re-embedding (4 series, 128 frames) & byte-exact pixel Blob V2 preservation
     let full_res = app
@@ -3971,10 +4347,8 @@ async fn reembed_in_place_preserves_blob_v2_and_supports_study_scoping() {
         .await
         .unwrap();
     assert_eq!(full_res.status(), StatusCode::OK);
-    let full_json: serde_json::Value = serde_json::from_slice(
-        &full_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let full_json: serde_json::Value =
+        serde_json::from_slice(&full_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(full_json["series_reembedded"], 4);
     assert_eq!(
         full_json["frames_reembedded"],
@@ -4079,10 +4453,8 @@ fn build_multipart_image_body(
     let mut body = Vec::new();
     for (k, v) in extra_fields {
         body.extend_from_slice(
-            format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n"
-            )
-            .as_bytes(),
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
+                .as_bytes(),
         );
     }
     body.extend_from_slice(
@@ -4120,7 +4492,10 @@ async fn test_v08_facets_visual_search_provenance_and_legacy_evolution() {
     let body_parts = stats_json["available_body_parts"].as_array().unwrap();
     assert!(body_parts.iter().any(|v| v == "CHEST"));
     assert!(body_parts.iter().any(|v| v == "BRAIN"));
-    assert_eq!(stats_json["embedding_provenance"]["active_embedder"], "local-multimodal-768");
+    assert_eq!(
+        stats_json["embedding_provenance"]["active_embedder"],
+        "local-multimodal-768"
+    );
     assert_eq!(stats_json["embedding_provenance"]["stale_series_count"], 0);
     assert_eq!(stats_json["embedding_provenance"]["stale_frames_count"], 0);
 
@@ -4153,10 +4528,9 @@ async fn test_v08_facets_visual_search_provenance_and_legacy_evolution() {
         .await
         .unwrap();
     assert_eq!(date_hit_res.status(), StatusCode::OK);
-    let date_hit_json: serde_json::Value = serde_json::from_slice(
-        &date_hit_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let date_hit_json: serde_json::Value =
+        serde_json::from_slice(&date_hit_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert!(!date_hit_json["studies"].as_array().unwrap().is_empty());
 
     let date_miss_res = app
@@ -4171,7 +4545,12 @@ async fn test_v08_facets_visual_search_provenance_and_legacy_evolution() {
         .unwrap();
     assert_eq!(date_miss_res.status(), StatusCode::OK);
     let date_miss_json: serde_json::Value = serde_json::from_slice(
-        &date_miss_res.into_body().collect().await.unwrap().to_bytes(),
+        &date_miss_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     assert_eq!(date_miss_json["studies"].as_array().unwrap().len(), 0);
@@ -4244,7 +4623,12 @@ async fn test_v08_facets_visual_search_provenance_and_legacy_evolution() {
         .unwrap();
     assert_eq!(img_search_res.status(), StatusCode::OK);
     let img_json: serde_json::Value = serde_json::from_slice(
-        &img_search_res.into_body().collect().await.unwrap().to_bytes(),
+        &img_search_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     assert_eq!(img_json["embedder"], "local-multimodal-768");
@@ -4289,7 +4673,12 @@ async fn test_v08_facets_visual_search_provenance_and_legacy_evolution() {
         .unwrap();
     assert_eq!(dcm_search_res.status(), StatusCode::OK);
     let dcm_json: serde_json::Value = serde_json::from_slice(
-        &dcm_search_res.into_body().collect().await.unwrap().to_bytes(),
+        &dcm_search_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     assert_eq!(dcm_json["query"]["source_kind"], "dicom");
@@ -4348,11 +4737,11 @@ async fn test_v08_facets_visual_search_provenance_and_legacy_evolution() {
     assert_eq!(skip_json["frames_version"], v_before.frames_dataset.version);
 
     // 5. Switch active embedder -> stale gauges + only_stale incremental re-embed clears staleness
-    let alt_store = Arc::new(
-        DicomLanceStore::new(tmp.path()).with_embedder(Arc::new(AltNameEmbedder {
+    let alt_store = Arc::new(DicomLanceStore::new(tmp.path()).with_embedder(Arc::new(
+        AltNameEmbedder {
             inner: LocalMultimodalEmbedder,
-        })),
-    );
+        },
+    )));
     let alt_app = build_router(alt_store.clone(), None);
     let alt_stats = alt_store.get_stats().await.unwrap();
     assert_eq!(alt_stats.embedding_provenance.stale_series_count, 4);
@@ -4380,7 +4769,13 @@ async fn test_v08_facets_visual_search_provenance_and_legacy_evolution() {
         .await
         .unwrap();
     let alt_prom = String::from_utf8(
-        alt_metrics.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        alt_metrics
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
     )
     .unwrap();
     assert!(alt_prom.contains("dicom_lance_stale_series_embeddings 4"));
@@ -4403,7 +4798,12 @@ async fn test_v08_facets_visual_search_provenance_and_legacy_evolution() {
         .unwrap();
     assert_eq!(alt_reembed_res.status(), StatusCode::OK);
     let alt_reembed_json: serde_json::Value = serde_json::from_slice(
-        &alt_reembed_res.into_body().collect().await.unwrap().to_bytes(),
+        &alt_reembed_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     assert_eq!(alt_reembed_json["series_reembedded"], 4);
@@ -4428,11 +4828,17 @@ async fn test_v08_facets_visual_search_provenance_and_legacy_evolution() {
     let mut legacy_series = lance::Dataset::open(series_uri.to_str().unwrap())
         .await
         .unwrap();
-    legacy_series.drop_columns(&["embedding_model"]).await.unwrap();
+    legacy_series
+        .drop_columns(&["embedding_model"])
+        .await
+        .unwrap();
     let mut legacy_frames = lance::Dataset::open(frames_uri.to_str().unwrap())
         .await
         .unwrap();
-    legacy_frames.drop_columns(&["embedding_model"]).await.unwrap();
+    legacy_frames
+        .drop_columns(&["embedding_model"])
+        .await
+        .unwrap();
 
     let reopened_store = Arc::new(DicomLanceStore::new(tmp.path()));
     let legacy_stats = reopened_store.get_stats().await.unwrap();
@@ -4520,7 +4926,12 @@ async fn test_v08_async_jobs_progress_cancel_and_graceful_shutdown() {
     let metrics = Arc::new(AppMetrics::new());
     let store = Arc::new(DicomLanceStore::new(tmp.path()));
     seed_phantoms_into_store(&store).await.unwrap();
-    let app = build_router_with_metrics(store.clone(), None, ServerConfig::default(), metrics.clone());
+    let app = build_router_with_metrics(
+        store.clone(),
+        None,
+        ServerConfig::default(),
+        metrics.clone(),
+    );
 
     // 1. Async re-embed returns 202 Accepted + Location and reaches succeeded
     let reembed_res = app
@@ -4543,10 +4954,9 @@ async fn test_v08_async_jobs_progress_cancel_and_graceful_shutdown() {
         .to_str()
         .unwrap()
         .to_string();
-    let queued_job: serde_json::Value = serde_json::from_slice(
-        &reembed_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let queued_job: serde_json::Value =
+        serde_json::from_slice(&reembed_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     let job_id = queued_job["id"].as_str().unwrap().to_string();
     assert_eq!(loc, format!("/api/jobs/{job_id}"));
 
@@ -4583,17 +4993,21 @@ async fn test_v08_async_jobs_progress_cancel_and_graceful_shutdown() {
         .await
         .unwrap();
     assert_eq!(compact_res.status(), StatusCode::ACCEPTED);
-    let queued_compact: serde_json::Value = serde_json::from_slice(
-        &compact_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let queued_compact: serde_json::Value =
+        serde_json::from_slice(&compact_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     let compact_id = queued_compact["id"].as_str().unwrap();
     let done_compact = poll_job_until_terminal(&app, compact_id).await;
     assert_eq!(done_compact["status"], "succeeded");
 
     let list_res = app
         .clone()
-        .oneshot(Request::builder().uri("/api/jobs").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/api/jobs")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(list_res.status(), StatusCode::OK);
@@ -4629,10 +5043,9 @@ async fn test_v08_async_jobs_progress_cancel_and_graceful_shutdown() {
         .await
         .unwrap();
     assert_eq!(slow_start.status(), StatusCode::ACCEPTED);
-    let slow_job: serde_json::Value = serde_json::from_slice(
-        &slow_start.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let slow_job: serde_json::Value =
+        serde_json::from_slice(&slow_start.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     let slow_id = slow_job["id"].as_str().unwrap().to_string();
 
     tokio::time::sleep(std::time::Duration::from_millis(40)).await;
@@ -4664,11 +5077,22 @@ async fn test_v08_async_jobs_progress_cancel_and_graceful_shutdown() {
 
     let prom_res = slow_app
         .clone()
-        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     let prom_text = String::from_utf8(
-        prom_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        prom_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
     )
     .unwrap();
     assert!(prom_text.contains("dicom_lance_jobs_active 0"));
@@ -4688,7 +5112,9 @@ async fn test_v08_async_jobs_progress_cancel_and_graceful_shutdown() {
         shutdown_rx,
     ));
 
-    let echo_status = send_c_echo(dimse_addr, "TESTSCU", "DICOMLANCE").await.unwrap();
+    let echo_status = send_c_echo(dimse_addr, "TESTSCU", "DICOMLANCE")
+        .await
+        .unwrap();
     assert_eq!(echo_status, 0x0000);
 
     let _ = shutdown_tx.send(true);
@@ -4712,9 +5138,13 @@ async fn test_v08_cohort_tagging_search_export_and_legacy_evolution() {
         .oneshot(
             Request::builder()
                 .method("PUT")
-                .uri(format!("/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/tags"))
+                .uri(format!(
+                    "/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/tags"
+                ))
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"tags":["Lung-RADS-4B","baseline","baseline"]}"#))
+                .body(Body::from(
+                    r#"{"tags":["Lung-RADS-4B","baseline","baseline"]}"#,
+                ))
                 .unwrap(),
         )
         .await
@@ -4733,7 +5163,9 @@ async fn test_v08_cohort_tagging_search_export_and_legacy_evolution() {
         .oneshot(
             Request::builder()
                 .method("PUT")
-                .uri(format!("/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/tags"))
+                .uri(format!(
+                    "/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/tags"
+                ))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(r#"{"tags":["invalid tag!"]}"#))
                 .unwrap(),
@@ -4747,7 +5179,9 @@ async fn test_v08_cohort_tagging_search_export_and_legacy_evolution() {
         .oneshot(
             Request::builder()
                 .method("PUT")
-                .uri(format!("/api/studies/{CT_STUDY_UID}/series/1.2.3.9999/tags"))
+                .uri(format!(
+                    "/api/studies/{CT_STUDY_UID}/series/1.2.3.9999/tags"
+                ))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(r#"{"tags":["baseline"]}"#))
                 .unwrap(),
@@ -4759,7 +5193,12 @@ async fn test_v08_cohort_tagging_search_export_and_legacy_evolution() {
     // 2. /api/stats exposes sorted unique available_tags
     let stats_res = app
         .clone()
-        .oneshot(Request::builder().uri("/api/stats").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(stats_res.status(), StatusCode::OK);
@@ -4804,7 +5243,8 @@ async fn test_v08_cohort_tagging_search_export_and_legacy_evolution() {
         .unwrap();
     assert_eq!(prefix_res.status(), StatusCode::OK);
     let prefix_json: serde_json::Value =
-        serde_json::from_slice(&prefix_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        serde_json::from_slice(&prefix_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert!(prefix_json["studies"].as_array().unwrap().is_empty());
 
     // 4. Cohort export (/api/export/series?tag=...) includes cohort_tags in CSV & JSON
@@ -4820,7 +5260,13 @@ async fn test_v08_cohort_tagging_search_export_and_legacy_evolution() {
         .unwrap();
     assert_eq!(csv_res.status(), StatusCode::OK);
     let csv_text = String::from_utf8(
-        csv_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        csv_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
     )
     .unwrap();
     let records = parse_csv_records_rfc4180(&csv_text);
@@ -4841,7 +5287,12 @@ async fn test_v08_cohort_tagging_search_export_and_legacy_evolution() {
         .unwrap();
     assert_eq!(json_export_res.status(), StatusCode::OK);
     let exported_rows: serde_json::Value = serde_json::from_slice(
-        &json_export_res.into_body().collect().await.unwrap().to_bytes(),
+        &json_export_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     assert_eq!(exported_rows.as_array().unwrap().len(), 1);
@@ -4885,7 +5336,12 @@ async fn test_v08_cohort_tagging_search_export_and_legacy_evolution() {
         .unwrap();
     assert_eq!(legacy_search.status(), StatusCode::OK);
     let legacy_search_json: serde_json::Value = serde_json::from_slice(
-        &legacy_search.into_body().collect().await.unwrap().to_bytes(),
+        &legacy_search
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     assert!(legacy_search_json["studies"].as_array().unwrap().is_empty());
@@ -4895,7 +5351,9 @@ async fn test_v08_cohort_tagging_search_export_and_legacy_evolution() {
         .oneshot(
             Request::builder()
                 .method("PUT")
-                .uri(format!("/api/studies/{MR_STUDY_UID}/series/{MR_SERIES_UID}/tags"))
+                .uri(format!(
+                    "/api/studies/{MR_STUDY_UID}/series/{MR_SERIES_UID}/tags"
+                ))
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(r#"{"tags":["neuro-followup"]}"#))
                 .unwrap(),
@@ -4920,12 +5378,22 @@ async fn test_v09_bulk_cohort_tagging_single_commit_and_validation() {
 
     let stats_before_res = app
         .clone()
-        .oneshot(Request::builder().uri("/api/stats").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(stats_before_res.status(), StatusCode::OK);
     let stats_before: serde_json::Value = serde_json::from_slice(
-        &stats_before_res.into_body().collect().await.unwrap().to_bytes(),
+        &stats_before_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     let v_series_before = stats_before["series_dataset"]["version"].as_u64().unwrap();
@@ -4933,14 +5401,18 @@ async fn test_v09_bulk_cohort_tagging_single_commit_and_validation() {
 
     let search_res = app
         .clone()
-        .oneshot(Request::builder().uri("/api/search").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/api/search")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(search_res.status(), StatusCode::OK);
-    let search_json: serde_json::Value = serde_json::from_slice(
-        &search_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let search_json: serde_json::Value =
+        serde_json::from_slice(&search_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     let mut targets = Vec::new();
     for study in search_json["studies"].as_array().unwrap() {
         for series in study["series"].as_array().unwrap() {
@@ -4978,10 +5450,8 @@ async fn test_v09_bulk_cohort_tagging_single_commit_and_validation() {
         .await
         .unwrap();
     assert_eq!(bulk_res.status(), StatusCode::OK);
-    let bulk_report: serde_json::Value = serde_json::from_slice(
-        &bulk_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let bulk_report: serde_json::Value =
+        serde_json::from_slice(&bulk_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(bulk_report["series_matched"], seeded_series_count);
     assert_eq!(bulk_report["series_updated"], seeded_series_count);
     assert_eq!(bulk_report["series_missing"], 1);
@@ -5000,11 +5470,21 @@ async fn test_v09_bulk_cohort_tagging_single_commit_and_validation() {
 
     let stats_after_res = app
         .clone()
-        .oneshot(Request::builder().uri("/api/stats").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     let stats_after: serde_json::Value = serde_json::from_slice(
-        &stats_after_res.into_body().collect().await.unwrap().to_bytes(),
+        &stats_after_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     assert_eq!(stats_after["frames_dataset"]["version"], v_frames_before);
@@ -5024,10 +5504,8 @@ async fn test_v09_bulk_cohort_tagging_single_commit_and_validation() {
         .await
         .unwrap();
     assert_eq!(noop_res.status(), StatusCode::OK);
-    let noop_report: serde_json::Value = serde_json::from_slice(
-        &noop_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let noop_report: serde_json::Value =
+        serde_json::from_slice(&noop_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(noop_report["series_updated"], 0);
     assert_eq!(noop_report["series_version"], v_series_after);
 
@@ -5053,10 +5531,8 @@ async fn test_v09_bulk_cohort_tagging_single_commit_and_validation() {
         .await
         .unwrap();
     assert_eq!(delta_res.status(), StatusCode::OK);
-    let delta_report: serde_json::Value = serde_json::from_slice(
-        &delta_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let delta_report: serde_json::Value =
+        serde_json::from_slice(&delta_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(delta_report["series_matched"], 2);
     assert_eq!(delta_report["series_updated"], 2);
     assert_eq!(delta_report["series_missing"], 0);
@@ -5073,7 +5549,12 @@ async fn test_v09_bulk_cohort_tagging_single_commit_and_validation() {
         .unwrap();
     assert_eq!(validated_search.status(), StatusCode::OK);
     let validated_json: serde_json::Value = serde_json::from_slice(
-        &validated_search.into_body().collect().await.unwrap().to_bytes(),
+        &validated_search
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     assert_eq!(validated_json["studies"].as_array().unwrap().len(), 2);
@@ -5089,12 +5570,22 @@ async fn test_v09_bulk_cohort_tagging_single_commit_and_validation() {
         .await
         .unwrap();
     assert_eq!(csv_res.status(), StatusCode::OK);
-    let csv_text =
-        String::from_utf8(csv_res.into_body().collect().await.unwrap().to_bytes().to_vec())
-            .unwrap();
+    let csv_text = String::from_utf8(
+        csv_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
     let records = parse_csv_records_rfc4180(&csv_text);
     assert_eq!(records.len(), 3);
-    assert!(records.iter().skip(1).all(|r| r[22] == "pneumo-cohort;validated"));
+    assert!(records
+        .iter()
+        .skip(1)
+        .all(|r| r[22] == "pneumo-cohort;validated"));
 
     // 4. Validation errors return 400 BAD_REQUEST and never partially mutate
     for invalid_body in [
@@ -5181,7 +5672,12 @@ async fn test_v09_scoped_rbac_and_durable_audit_sink() {
     // 1. Unauthenticated /api/stats -> 401
     let unauth = app
         .clone()
-        .oneshot(Request::builder().uri("/api/stats").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
@@ -5199,10 +5695,9 @@ async fn test_v09_scoped_rbac_and_durable_audit_sink() {
         .await
         .unwrap();
     assert_eq!(read_stats.status(), StatusCode::OK);
-    let read_stats_json: serde_json::Value = serde_json::from_slice(
-        &read_stats.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let read_stats_json: serde_json::Value =
+        serde_json::from_slice(&read_stats.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(read_stats_json["auth_enabled"], true);
     assert_eq!(read_stats_json["rbac_enabled"], true);
     assert_eq!(read_stats_json["current_role"], "read");
@@ -5313,10 +5808,9 @@ async fn test_v09_scoped_rbac_and_durable_audit_sink() {
         .await
         .unwrap();
     assert_eq!(admin_audit.status(), StatusCode::OK);
-    let audit_json: serde_json::Value = serde_json::from_slice(
-        &admin_audit.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let audit_json: serde_json::Value =
+        serde_json::from_slice(&admin_audit.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(audit_json["enabled"], true);
     assert_eq!(audit_json["chain_valid"], true);
     let entries = audit_json["entries"].as_array().unwrap();
@@ -5334,7 +5828,10 @@ async fn test_v09_scoped_rbac_and_durable_audit_sink() {
 
     let raw_audit_log = std::fs::read_to_string(&audit_path).unwrap();
     for secret in [read_tok, ann_tok, admin_tok] {
-        assert!(!raw_audit_log.contains(secret), "raw bearer token leaked into audit sink");
+        assert!(
+            !raw_audit_log.contains(secret),
+            "raw bearer token leaked into audit sink"
+        );
     }
 
     let metrics_res = app
@@ -5350,7 +5847,13 @@ async fn test_v09_scoped_rbac_and_durable_audit_sink() {
         .unwrap();
     assert_eq!(metrics_res.status(), StatusCode::OK);
     let metrics_body = String::from_utf8(
-        metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        metrics_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
     )
     .unwrap();
     assert!(metrics_body.contains("dicom_lance_auth_forbidden_total 4"));
@@ -5495,7 +5998,10 @@ async fn test_v09_dimse_cmove_durable_audit_and_study_zip_export() {
         assert!(name.ends_with(".dcm"));
         let obj = from_reader(bytes.as_slice()).unwrap();
         assert_eq!(
-            obj.element(tags::STUDY_INSTANCE_UID).unwrap().to_str().unwrap(),
+            obj.element(tags::STUDY_INSTANCE_UID)
+                .unwrap()
+                .to_str()
+                .unwrap(),
             MR_STUDY_UID
         );
     }
@@ -5512,10 +6018,8 @@ async fn test_v09_dimse_cmove_durable_audit_and_study_zip_export() {
         .await
         .unwrap();
     assert_eq!(audit_res.status(), StatusCode::OK);
-    let audit_json: serde_json::Value = serde_json::from_slice(
-        &audit_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let audit_json: serde_json::Value =
+        serde_json::from_slice(&audit_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(audit_json["chain_valid"], true);
     let events = audit_json["entries"].as_array().unwrap();
     assert!(events
@@ -5531,11 +6035,22 @@ async fn test_v09_dimse_cmove_durable_audit_and_study_zip_export() {
 
     let metrics_res = app
         .clone()
-        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     let metrics_text = String::from_utf8(
-        metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        metrics_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
     )
     .unwrap();
     assert!(metrics_text.contains(&format!(
@@ -5578,8 +6093,9 @@ async fn test_v010_incremental_series_reconcile_http_pacs_route_and_openapi() {
             dicom_lance::part10::Part10TransferSyntax::ExplicitVrLittleEndian,
         )
         .unwrap();
-        let parsed = dicom_lance::dicom_ingest::parse_dicom_instances(&[bytes::Bytes::from(part10)])
-            .unwrap();
+        let parsed =
+            dicom_lance::dicom_ingest::parse_dicom_instances(&[bytes::Bytes::from(part10)])
+                .unwrap();
         source_store.ingest(&parsed).await.unwrap();
         if idx == 1 {
             source_store
@@ -5670,10 +6186,9 @@ async fn test_v010_incremental_series_reconcile_http_pacs_route_and_openapi() {
         .await
         .unwrap();
     assert_eq!(openapi_res.status(), StatusCode::OK);
-    let openapi_json: serde_json::Value = serde_json::from_slice(
-        &openapi_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let openapi_json: serde_json::Value =
+        serde_json::from_slice(&openapi_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(openapi_json["openapi"], "3.1.0");
     assert_eq!(openapi_json["info"]["version"], env!("CARGO_PKG_VERSION"));
     assert!(openapi_json["paths"]["/api/studies/{study}/route"].is_object());
@@ -5691,7 +6206,13 @@ async fn test_v010_incremental_series_reconcile_http_pacs_route_and_openapi() {
         .unwrap();
     assert_eq!(stats_res.status(), StatusCode::OK);
     let stats_text = String::from_utf8(
-        stats_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        stats_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
     )
     .unwrap();
     let stats_json: serde_json::Value = serde_json::from_str(&stats_text).unwrap();
@@ -5736,10 +6257,8 @@ async fn test_v010_incremental_series_reconcile_http_pacs_route_and_openapi() {
         .await
         .unwrap();
     assert_eq!(route_ok.status(), StatusCode::OK);
-    let route_json: serde_json::Value = serde_json::from_slice(
-        &route_ok.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let route_json: serde_json::Value =
+        serde_json::from_slice(&route_ok.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(route_json["instances_total"], 3);
     assert_eq!(route_json["instances_sent"], 3);
     assert_eq!(route_json["instances_failed"], 0);
@@ -5773,7 +6292,13 @@ async fn test_v010_incremental_series_reconcile_http_pacs_route_and_openapi() {
         .unwrap();
     assert_eq!(metrics_res.status(), StatusCode::OK);
     let metrics_text = String::from_utf8(
-        metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        metrics_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
     )
     .unwrap();
     assert!(metrics_text.contains(r#"dicom_lance_study_routes_total{outcome="success"} 1"#));
@@ -5827,10 +6352,8 @@ async fn test_v010_retention_policy_dry_run_tag_protection_and_apply() {
         .await
         .unwrap();
     assert_eq!(dry_res.status(), StatusCode::OK);
-    let dry_json: serde_json::Value = serde_json::from_slice(
-        &dry_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let dry_json: serde_json::Value =
+        serde_json::from_slice(&dry_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(dry_json["dry_run"], true);
     assert_eq!(dry_json["cutoff_date"], "20270101");
     assert_eq!(dry_json["matched_studies"], 1);
@@ -5858,10 +6381,8 @@ async fn test_v010_retention_policy_dry_run_tag_protection_and_apply() {
         .await
         .unwrap();
     assert_eq!(apply_res.status(), StatusCode::OK);
-    let apply_json: serde_json::Value = serde_json::from_slice(
-        &apply_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let apply_json: serde_json::Value =
+        serde_json::from_slice(&apply_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(apply_json["dry_run"], false);
     assert_eq!(apply_json["matched_studies"], 1);
     assert_eq!(apply_json["protected_by_tags"], 1);
@@ -5888,11 +6409,22 @@ async fn test_v010_retention_policy_dry_run_tag_protection_and_apply() {
         .any(|e| e.event == "retention_policy_run" && e.outcome == "ok"));
 
     let metrics_res = app
-        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     let metrics_text = String::from_utf8(
-        metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        metrics_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
     )
     .unwrap();
     assert!(metrics_text.contains(r#"dicom_lance_retention_runs_total{mode="dry_run"} 1"#));
@@ -5948,7 +6480,12 @@ async fn test_v011_wado_study_instance_metadata_and_series_delete() {
         Some("application/dicom+json")
     );
     let study_meta: Vec<serde_json::Value> = serde_json::from_slice(
-        &study_meta_res.into_body().collect().await.unwrap().to_bytes(),
+        &study_meta_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     // 64 CT slices + 1 multi-frame SEG instance (SR has 0 frame rows)
@@ -5988,11 +6525,19 @@ async fn test_v011_wado_study_instance_metadata_and_series_delete() {
         Some("application/dicom+json")
     );
     let inst_meta: Vec<serde_json::Value> = serde_json::from_slice(
-        &inst_meta_res.into_body().collect().await.unwrap().to_bytes(),
+        &inst_meta_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     assert_eq!(inst_meta.len(), 1);
-    assert_eq!(inst_meta[0]["00080018"]["Value"][0].as_str(), Some(target_sop.as_str()));
+    assert_eq!(
+        inst_meta[0]["00080018"]["Value"][0].as_str(),
+        Some(target_sop.as_str())
+    );
 
     let missing_inst_res = app
         .clone()
@@ -6015,7 +6560,9 @@ async fn test_v011_wado_study_instance_metadata_and_series_delete() {
         .oneshot(
             Request::builder()
                 .method("DELETE")
-                .uri(format!("/api/studies/{CT_STUDY_UID}/series/{CT_SEG_SERIES_UID}"))
+                .uri(format!(
+                    "/api/studies/{CT_STUDY_UID}/series/{CT_SEG_SERIES_UID}"
+                ))
                 .header(header::AUTHORIZATION, format!("Bearer {ann_tok}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -6029,7 +6576,9 @@ async fn test_v011_wado_study_instance_metadata_and_series_delete() {
         .oneshot(
             Request::builder()
                 .method("DELETE")
-                .uri(format!("/api/studies/{CT_STUDY_UID}/series/{CT_SEG_SERIES_UID}"))
+                .uri(format!(
+                    "/api/studies/{CT_STUDY_UID}/series/{CT_SEG_SERIES_UID}"
+                ))
                 .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -6037,10 +6586,8 @@ async fn test_v011_wado_study_instance_metadata_and_series_delete() {
         .await
         .unwrap();
     assert_eq!(del_res.status(), StatusCode::OK);
-    let del_json: serde_json::Value = serde_json::from_slice(
-        &del_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let del_json: serde_json::Value =
+        serde_json::from_slice(&del_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(del_json["study_instance_uid"], CT_STUDY_UID);
     assert_eq!(del_json["series_instance_uid"], CT_SEG_SERIES_UID);
     assert_eq!(del_json["series_deleted"], 1);
@@ -6098,7 +6645,13 @@ async fn test_v011_wado_study_instance_metadata_and_series_delete() {
         .unwrap();
     assert_eq!(metrics_res.status(), StatusCode::OK);
     let metrics_text = String::from_utf8(
-        metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        metrics_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
     )
     .unwrap();
     assert!(metrics_text.contains("dicom_lance_series_deleted_total 1"));
@@ -6139,7 +6692,9 @@ async fn test_v011_deid_zip_export_series_archive_and_wado_thumbnails() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri(format!("/api/studies/{CT_STUDY_UID}/archive.zip?deidentify=true"))
+                .uri(format!(
+                    "/api/studies/{CT_STUDY_UID}/archive.zip?deidentify=true"
+                ))
                 .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -6153,13 +6708,22 @@ async fn test_v011_deid_zip_export_series_archive_and_wado_thumbnails() {
         .and_then(|v| v.to_str().ok())
         .unwrap()
         .to_string();
-    assert!(disp.ends_with("-deid.zip\""), "unexpected Content-Disposition: {disp}");
+    assert!(
+        disp.ends_with("-deid.zip\""),
+        "unexpected Content-Disposition: {disp}"
+    );
     let zip_bytes = zip_res.into_body().collect().await.unwrap().to_bytes();
     let entries = dicom_lance::part10::parse_zip_and_verify(&zip_bytes).unwrap();
     assert_eq!(entries[0].0, "manifest.json");
     let manifest_text = std::str::from_utf8(&entries[0].1).unwrap();
-    assert!(!manifest_text.contains(CT_STUDY_UID), "raw study UID leaked into manifest");
-    assert!(!manifest_text.contains("Rivera"), "raw patient name leaked into manifest");
+    assert!(
+        !manifest_text.contains(CT_STUDY_UID),
+        "raw study UID leaked into manifest"
+    );
+    assert!(
+        !manifest_text.contains("Rivera"),
+        "raw patient name leaked into manifest"
+    );
     let manifest: serde_json::Value = serde_json::from_slice(&entries[0].1).unwrap();
     assert_eq!(manifest["deidentified"], true);
     let anon_study_uid = manifest["study_instance_uid"].as_str().unwrap().to_string();
@@ -6171,17 +6735,43 @@ async fn test_v011_deid_zip_export_series_archive_and_wado_thumbnails() {
         assert!(name.ends_with(".dcm"));
         let obj = from_reader(bytes.as_slice()).unwrap();
         assert_eq!(
-            obj.element(tags::STUDY_INSTANCE_UID).unwrap().to_str().unwrap().trim(),
+            obj.element(tags::STUDY_INSTANCE_UID)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .trim(),
             anon_study_uid
         );
         assert_eq!(
-            obj.element(tags::PATIENT_IDENTITY_REMOVED).unwrap().to_str().unwrap().trim(),
+            obj.element(tags::PATIENT_IDENTITY_REMOVED)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .trim(),
             "YES"
         );
-        let pname = obj.element(tags::PATIENT_NAME).unwrap().to_str().unwrap().trim().to_string();
+        let pname = obj
+            .element(tags::PATIENT_NAME)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim()
+            .to_string();
         assert_ne!(pname, "Rivera^Elena");
-        let modality = obj.element(tags::MODALITY).unwrap().to_str().unwrap().trim().to_string();
-        let sop = obj.element(tags::SOP_INSTANCE_UID).unwrap().to_str().unwrap().trim().to_string();
+        let modality = obj
+            .element(tags::MODALITY)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim()
+            .to_string();
+        let sop = obj
+            .element(tags::SOP_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim()
+            .to_string();
         if modality == "CT" {
             assert_ne!(sop.trim(), "");
             ct_sop_uids.insert(sop);
@@ -6227,7 +6817,12 @@ async fn test_v011_deid_zip_export_series_archive_and_wado_thumbnails() {
         .await
         .unwrap();
     assert_eq!(series_zip_res.status(), StatusCode::OK);
-    let series_zip_bytes = series_zip_res.into_body().collect().await.unwrap().to_bytes();
+    let series_zip_bytes = series_zip_res
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
     let series_entries = dicom_lance::part10::parse_zip_and_verify(&series_zip_bytes).unwrap();
     assert_eq!(series_entries.len(), 2); // manifest.json + 1 multi-frame SEG .dcm
     let series_manifest: serde_json::Value = serde_json::from_slice(&series_entries[0].1).unwrap();
@@ -6472,7 +7067,8 @@ qUiHabvQ8abWfKoYcbRuEIo=
         .unwrap();
     assert_eq!(stats_resp.status(), StatusCode::OK);
     let stats_json: serde_json::Value =
-        serde_json::from_slice(&stats_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        serde_json::from_slice(&stats_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(stats_json["auth_enabled"], true);
     assert_eq!(stats_json["oidc_enabled"], true);
     assert_eq!(stats_json["rbac_enabled"], true);
@@ -6511,9 +7107,15 @@ qUiHabvQ8abWfKoYcbRuEIo=
         .await
         .unwrap();
     assert_eq!(admin_audit_resp.status(), StatusCode::OK);
-    let admin_audit_json: serde_json::Value =
-        serde_json::from_slice(&admin_audit_resp.into_body().collect().await.unwrap().to_bytes())
-            .unwrap();
+    let admin_audit_json: serde_json::Value = serde_json::from_slice(
+        &admin_audit_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
     let entries = admin_audit_json["entries"].as_array().unwrap();
     assert!(entries.iter().any(|e| {
         e["event"] == "auth_forbidden"
@@ -6655,12 +7257,9 @@ async fn test_v013_embedded_datafusion_sql_query_and_formats() {
         series_version: Some(versions.series.first().unwrap().version),
         frames_version: Some(versions.frames.first().unwrap().version),
     };
-    let v1_batches = execute_lance_sql(
-        "SELECT COUNT(*) AS series_cnt FROM dicom_series",
-        &v1_opts,
-    )
-    .await
-    .unwrap();
+    let v1_batches = execute_lance_sql("SELECT COUNT(*) AS series_cnt FROM dicom_series", &v1_opts)
+        .await
+        .unwrap();
     let v1_json: Vec<serde_json::Value> =
         serde_json::from_str(&format_batches(&v1_batches, QueryFormat::Json).unwrap()).unwrap();
     assert_eq!(v1_json[0]["series_cnt"], 4);
@@ -6952,8 +7551,21 @@ async fn test_v013_dimse_tls_c_echo_c_store_and_plaintext_rejection() {
     run_openssl(
         p,
         &[
-            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "365", "-subj",
-            "/CN=TomoTestCA", "-extensions", "v3_ca", "-keyout", "ca.key", "-out", "ca.crt",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "365",
+            "-subj",
+            "/CN=TomoTestCA",
+            "-extensions",
+            "v3_ca",
+            "-keyout",
+            "ca.key",
+            "-out",
+            "ca.crt",
         ],
     );
     // Re-sign CA cert cleanly with explicit v3 basicConstraints=CA:TRUE if needed on any OpenSSL profile
@@ -6967,29 +7579,71 @@ async fn test_v013_dimse_tls_c_echo_c_store_and_plaintext_rejection() {
     run_openssl(
         p,
         &[
-            "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-keyout", "srv.key",
-            "-out", "srv.csr",
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+            "-keyout",
+            "srv.key",
+            "-out",
+            "srv.csr",
         ],
     );
     run_openssl(
         p,
         &[
-            "x509", "-req", "-in", "srv.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
-            "-CAcreateserial", "-days", "365", "-extfile", "srv.ext", "-out", "srv.crt",
+            "x509",
+            "-req",
+            "-in",
+            "srv.csr",
+            "-CA",
+            "ca.crt",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-days",
+            "365",
+            "-extfile",
+            "srv.ext",
+            "-out",
+            "srv.crt",
         ],
     );
     run_openssl(
         p,
         &[
-            "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=tomo-scu", "-keyout", "cli.key",
-            "-out", "cli.csr",
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=tomo-scu",
+            "-keyout",
+            "cli.key",
+            "-out",
+            "cli.csr",
         ],
     );
     run_openssl(
         p,
         &[
-            "x509", "-req", "-in", "cli.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
-            "-CAcreateserial", "-days", "365", "-extfile", "cli.ext", "-out", "cli.crt",
+            "x509",
+            "-req",
+            "-in",
+            "cli.csr",
+            "-CA",
+            "ca.crt",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-days",
+            "365",
+            "-extfile",
+            "cli.ext",
+            "-out",
+            "cli.crt",
         ],
     );
 
@@ -7051,7 +7705,10 @@ async fn test_v013_dimse_tls_c_echo_c_store_and_plaintext_rejection() {
 
     // 3. Plaintext C-ECHO is rejected and SCP stays healthy for subsequent TLS associations
     let plain_res = send_c_echo(addr, "PLAIN_SCU", "TLS_SCP").await;
-    assert!(plain_res.is_err(), "plaintext C-ECHO must fail against TLS SCP");
+    assert!(
+        plain_res.is_err(),
+        "plaintext C-ECHO must fail against TLS SCP"
+    );
     let echo_after = send_c_echo_tls(addr, "TLS_SCU", "TLS_SCP", &client_tls)
         .await
         .unwrap();
@@ -7087,7 +7744,10 @@ async fn test_v013_dimse_tls_c_echo_c_store_and_plaintext_rejection() {
     ));
 
     let no_cert_res = send_c_echo_tls(mtls_addr, "SCU", "MTLS_SCP", &client_tls).await;
-    assert!(no_cert_res.is_err(), "mTLS SCP must reject client without certificate");
+    assert!(
+        no_cert_res.is_err(),
+        "mTLS SCP must reject client without certificate"
+    );
 
     let mtls_client = DimseTlsClientConfig {
         server_name: "localhost".to_string(),
@@ -7124,7 +7784,9 @@ async fn test_v014_api_sql_query_truncation_csv_rbac_and_guards() {
                 .method("POST")
                 .uri("/api/sql")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"sql":"SELECT COUNT(*) AS cnt FROM dicom_series"}"#))
+                .body(Body::from(
+                    r#"{"sql":"SELECT COUNT(*) AS cnt FROM dicom_series"}"#,
+                ))
                 .unwrap(),
         )
         .await
@@ -7141,7 +7803,9 @@ async fn test_v014_api_sql_query_truncation_csv_rbac_and_guards() {
                 .uri("/api/sql")
                 .header(header::AUTHORIZATION, "Bearer sql-read-tok")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(serde_json::json!({ "sql": join_sql }).to_string()))
+                .body(Body::from(
+                    serde_json::json!({ "sql": join_sql }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -7198,7 +7862,12 @@ async fn test_v014_api_sql_query_truncation_csv_rbac_and_guards() {
         .await
         .unwrap();
     assert_eq!(blob_vec_resp.status(), StatusCode::OK);
-    let bv_bytes = blob_vec_resp.into_body().collect().await.unwrap().to_bytes();
+    let bv_bytes = blob_vec_resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
     let bv_json: serde_json::Value = serde_json::from_slice(&bv_bytes).unwrap();
     assert!(bv_json["rows"][0][0]
         .as_str()
@@ -7230,7 +7899,16 @@ async fn test_v014_api_sql_query_truncation_csv_rbac_and_guards() {
         .to_str()
         .unwrap()
         .starts_with("text/csv"));
-    let csv_text = String::from_utf8(csv_resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let csv_text = String::from_utf8(
+        csv_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
     assert!(csv_text.starts_with("modality,frame_count\n"));
     assert!(csv_text.contains("CT,64\n"));
 
@@ -7312,8 +7990,19 @@ async fn test_v014_bidirectional_dimse_tls_and_wado_bulkdata() {
     run_openssl(
         p,
         &[
-            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "365", "-subj",
-            "/CN=TomoBidirectionalCA", "-keyout", "ca.key", "-out", "ca.crt",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "365",
+            "-subj",
+            "/CN=TomoBidirectionalCA",
+            "-keyout",
+            "ca.key",
+            "-out",
+            "ca.crt",
         ],
     );
     run_openssl(
@@ -7326,29 +8015,71 @@ async fn test_v014_bidirectional_dimse_tls_and_wado_bulkdata() {
     run_openssl(
         p,
         &[
-            "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-keyout", "srv.key",
-            "-out", "srv.csr",
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+            "-keyout",
+            "srv.key",
+            "-out",
+            "srv.csr",
         ],
     );
     run_openssl(
         p,
         &[
-            "x509", "-req", "-in", "srv.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
-            "-CAcreateserial", "-days", "365", "-extfile", "srv.ext", "-out", "srv.crt",
+            "x509",
+            "-req",
+            "-in",
+            "srv.csr",
+            "-CA",
+            "ca.crt",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-days",
+            "365",
+            "-extfile",
+            "srv.ext",
+            "-out",
+            "srv.crt",
         ],
     );
     run_openssl(
         p,
         &[
-            "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=tomo-outbound", "-keyout",
-            "cli.key", "-out", "cli.csr",
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=tomo-outbound",
+            "-keyout",
+            "cli.key",
+            "-out",
+            "cli.csr",
         ],
     );
     run_openssl(
         p,
         &[
-            "x509", "-req", "-in", "cli.csr", "-CA", "ca.crt", "-CAkey", "ca.key",
-            "-CAcreateserial", "-days", "365", "-extfile", "cli.ext", "-out", "cli.crt",
+            "x509",
+            "-req",
+            "-in",
+            "cli.csr",
+            "-CA",
+            "ca.crt",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-days",
+            "365",
+            "-extfile",
+            "cli.ext",
+            "-out",
+            "cli.crt",
         ],
     );
 
@@ -7456,10 +8187,8 @@ async fn test_v014_bidirectional_dimse_tls_and_wado_bulkdata() {
         .await
         .unwrap();
     assert_eq!(ok_route.status(), StatusCode::OK);
-    let route_json: serde_json::Value = serde_json::from_slice(
-        &ok_route.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let route_json: serde_json::Value =
+        serde_json::from_slice(&ok_route.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(route_json["instances_sent"], MR_SLICES);
     assert_eq!(route_json["instances_failed"], 0);
 
@@ -7501,7 +8230,12 @@ async fn test_v014_bidirectional_dimse_tls_and_wado_bulkdata() {
         .unwrap();
     assert_eq!(host_meta_res.status(), StatusCode::OK);
     let host_meta: Vec<serde_json::Value> = serde_json::from_slice(
-        &host_meta_res.into_body().collect().await.unwrap().to_bytes(),
+        &host_meta_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
     )
     .unwrap();
     let expected_bulk_uri = format!(
@@ -7524,10 +8258,9 @@ async fn test_v014_bidirectional_dimse_tls_and_wado_bulkdata() {
         .await
         .unwrap();
     assert_eq!(seg_meta_res.status(), StatusCode::OK);
-    let seg_meta: Vec<serde_json::Value> = serde_json::from_slice(
-        &seg_meta_res.into_body().collect().await.unwrap().to_bytes(),
-    )
-    .unwrap();
+    let seg_meta: Vec<serde_json::Value> =
+        serde_json::from_slice(&seg_meta_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
     assert_eq!(
         seg_meta[0]["7FE00010"]["BulkDataURI"],
         format!(
@@ -7560,12 +8293,22 @@ async fn test_v014_bidirectional_dimse_tls_and_wado_bulkdata() {
 
     let multipart_bulk = app
         .clone()
-        .oneshot(Request::builder().uri(&bulk_path).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(&bulk_path)
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(multipart_bulk.status(), StatusCode::OK);
     let parts = split_multipart_related(
-        &multipart_bulk.into_body().collect().await.unwrap().to_bytes(),
+        &multipart_bulk
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes(),
         "dicom-lance-boundary",
     );
     assert_eq!(parts.len(), 1);
@@ -7588,4 +8331,334 @@ async fn test_v014_bidirectional_dimse_tls_and_wado_bulkdata() {
     let _ = dst_shutdown_tx.send(true);
     let _ = src_scp.await;
     let _ = dst_scp.await;
+}
+
+#[tokio::test]
+async fn test_webhooks_signed_dispatch_retry_rbac_metrics_and_openapi() {
+    struct CapturedWebhook {
+        event: String,
+        delivery_id: String,
+        signature: String,
+        body: Vec<u8>,
+    }
+
+    #[derive(Clone)]
+    struct ReceiverState {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        received: Arc<tokio::sync::Mutex<Vec<CapturedWebhook>>>,
+    }
+
+    async fn receive_hook(
+        axum::extract::State(state): axum::extract::State<ReceiverState>,
+        headers: axum::http::HeaderMap,
+        body: axum::body::Bytes,
+    ) -> StatusCode {
+        let n = state
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if n == 0 {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
+        let ev = headers
+            .get("x-tomo-event")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let dlv = headers
+            .get("x-tomo-delivery")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let sig = headers
+            .get("x-tomo-signature-256")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        state.received.lock().await.push(CapturedWebhook {
+            event: ev,
+            delivery_id: dlv,
+            signature: sig,
+            body: body.to_vec(),
+        });
+        StatusCode::OK
+    }
+
+    let recv_state = ReceiverState {
+        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        received: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+    };
+    let hook_router = Router::new()
+        .route("/hook", post(receive_hook))
+        .with_state(recv_state.clone());
+    let hook_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_addr = hook_listener.local_addr().unwrap();
+    let hook_task = tokio::spawn(async move {
+        let _ = axum::serve(hook_listener, hook_router).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path()));
+    let metrics = Arc::new(AppMetrics::new());
+    let jobs = Arc::new(dicom_lance::jobs::JobManager::new());
+    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
+    let webhooks = Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
+        Vec::new(),
+        Arc::clone(&metrics),
+    ));
+
+    let read_tok = "wh-read-tok";
+    let ann_tok = "wh-ann-tok";
+    let admin_tok = "wh-admin-tok";
+    let cfg = ServerConfig {
+        read_tokens: vec![read_tok.to_string()],
+        annotate_tokens: vec![ann_tok.to_string()],
+        admin_tokens: vec![admin_tok.to_string()],
+        ..ServerConfig::default()
+    };
+    let app = build_router_with_metrics_jobs_audit_and_webhooks(
+        store.clone(),
+        None,
+        cfg,
+        Arc::clone(&metrics),
+        jobs,
+        audit,
+        Arc::clone(&webhooks),
+    );
+
+    // 1. RBAC denies non-admin callers on /api/webhooks
+    for tok in [read_tok, ann_tok] {
+        let forbidden_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/webhooks")
+                    .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden_res.status(), StatusCode::FORBIDDEN);
+    }
+
+    // 2. Admin registers HMAC-signed webhook endpoint
+    let secret = "pipeline-hmac-secret-99";
+    let hook_url = format!("http://{hook_addr}/hook");
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/webhooks")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "url": hook_url,
+                        "secret": secret,
+                        "events": ["study.ingested", "sr.created", "study.deleted"],
+                        "max_retries": 3,
+                        "timeout_ms": 2000
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+    let created: serde_json::Value =
+        serde_json::from_slice(&create_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let wh_id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["has_secret"], true);
+    assert!(created.get("secret").is_none());
+
+    // 3. /test endpoint retries after initial 503 and signs body with HMAC-SHA256
+    let test_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/webhooks/{wh_id}/test"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(test_res.status(), StatusCode::OK);
+    let test_rec: serde_json::Value =
+        serde_json::from_slice(&test_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(test_rec["ok"], true);
+    assert_eq!(test_rec["status_code"], 200);
+    assert!(test_rec["attempts"].as_u64().unwrap() >= 2);
+
+    {
+        let got = recv_state.received.lock().await;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].event, "webhook.test");
+        assert!(!got[0].delivery_id.is_empty());
+        let expected_sig = format!(
+            "sha256={}",
+            dicom_lance::webhooks::hmac_sha256_hex(secret.as_bytes(), &got[0].body)
+        );
+        assert_eq!(got[0].signature, expected_sig);
+    }
+
+    // 4. Lifecycle events: study.ingested -> sr.created -> study.deleted
+    let seed_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/ingest/seed-phantoms")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seed_res.status(), StatusCode::OK);
+
+    let sr_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/measurements/sr"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {ann_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "series_description": "Webhook Triggered SR",
+                        "measurements": [{
+                            "tool": "Length",
+                            "label": "RUL Nodule",
+                            "sop_instance_uid": format!("{CT_SERIES_UID}.1"),
+                            "frame_number": 1,
+                            "length_mm": 12.4
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sr_res.status(), StatusCode::OK);
+
+    let del_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/studies/{MR_STUDY_UID}"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), StatusCode::OK);
+
+    // Wait up to 3s for async background dispatcher to deliver all 3 events (plus initial 1 test = 4 total)
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        if recv_state.received.lock().await.len() >= 4 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for async webhook deliveries"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let got_events: Vec<String> = recv_state
+        .received
+        .lock()
+        .await
+        .iter()
+        .map(|item| item.event.clone())
+        .collect();
+    assert!(got_events.contains(&"webhook.test".to_string()));
+    assert!(got_events.contains(&"study.ingested".to_string()));
+    assert!(got_events.contains(&"sr.created".to_string()));
+    assert!(got_events.contains(&"study.deleted".to_string()));
+
+    // 5. Verify OpenAPI, /metrics, and DELETE /api/webhooks/{id}
+    let openapi_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/openapi.json")
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(openapi_res.status(), StatusCode::OK);
+    let openapi_json: serde_json::Value =
+        serde_json::from_slice(&openapi_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert!(openapi_json["paths"]["/api/webhooks"].is_object());
+    assert!(openapi_json["paths"]["/api/webhooks/{id}/test"].is_object());
+
+    let metrics_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header(header::AUTHORIZATION, format!("Bearer {read_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_res.status(), StatusCode::OK);
+    let prom_text = String::from_utf8(
+        metrics_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(prom_text.contains("dicom_lance_webhook_deliveries_total"));
+
+    let remove_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/webhooks/{wh_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(remove_res.status(), StatusCode::OK);
+
+    let stats_res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/stats")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let stats_json: serde_json::Value =
+        serde_json::from_slice(&stats_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(stats_json["webhooks_configured"], 0);
+
+    hook_task.abort();
 }

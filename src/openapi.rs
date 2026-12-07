@@ -80,6 +80,28 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/webhooks",
+        json!({
+            "get": op("List configured pipeline webhook targets and recent delivery attempts", "admin", &["Webhooks"], None),
+            "post": op("Register an HTTP/HTTPS HMAC-SHA256 webhook target for lifecycle events", "admin", &["Webhooks"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/webhooks/{id}",
+        json!({
+            "delete": op("Remove a registered webhook target", "admin", &["Webhooks"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/webhooks/{id}/test",
+        json!({
+            "post": op("Send a synchronous HMAC-signed webhook.test ping and record delivery status", "admin", &["Webhooks"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/datasets/versions",
         json!({ "get": op("List committed Lance dataset snapshot versions for time-travel", "read", &["Lakehouse"], None) }),
     );

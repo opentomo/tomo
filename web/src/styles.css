@@ -1916,3 +1916,69 @@ dialog.upload-dialog.sql-dialog {
     font-weight: 600;
   }
 }
+
+.webhooks-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding: 0.65rem;
+  border: 1px solid var(--border-color);
+  border-radius: 0.45rem;
+  background-color: var(--bg-elevated);
+}
+
+.webhooks-input-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0.6rem;
+}
+
+.webhooks-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.webhooks-events-fieldset {
+  border: 1px solid var(--border-color);
+  border-radius: 0.35rem;
+  padding: 0.45rem 0.65rem;
+  margin: 0;
+}
+
+.webhooks-events-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 0.85rem;
+}
+
+.webhook-event-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.8rem;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.webhooks-form-actions,
+.webhook-row-actions {
+  display: flex;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.audit-table.webhooks-targets-table {
+  --label-2: "URL";
+  --label-3: "Signing";
+  --label-4: "Events";
+  --label-5: "Actions";
+}
+
+.audit-table.webhooks-deliveries-table {
+  --label-2: "Target";
+  --label-3: "Event";
+  --label-4: "Outcome";
+  --label-5: "Attempts";
+  --label-6: "Details";
+}
