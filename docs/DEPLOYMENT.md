@@ -8,7 +8,7 @@
 
 ## 1. Docker Compose (Single-Host)
 
-Start the server with the published image (`ghcr.io/opentomo/tomo:0.15.0`) and a persistent named Docker volume mounted at `/data`:
+Start the server with the published image (`ghcr.io/opentomo/tomo:0.16.0`) and a persistent named Docker volume mounted at `/data`:
 
 ```bash
 docker compose up -d
@@ -56,7 +56,7 @@ helm upgrade --install tomo ./deploy/helm/dicom-lance \
   --set ingress.enabled=true
 
 # Or directly from GHCR OCI registry on tagged releases:
-# helm upgrade --install tomo oci://ghcr.io/opentomo/charts/tomo --version 0.15.0
+# helm upgrade --install tomo oci://ghcr.io/opentomo/charts/tomo --version 0.16.0
 ```
 
 ### Key Manifest Design Decisions
@@ -114,8 +114,10 @@ curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
 - **Legacy WADO-URI (`GET /wado`)**: `GET /wado?requestType=WADO&studyUID=...&seriesUID=...&objectUID=...` (`read` role) serves DICOM Part-10 objects (`contentType=application/dicom`, optional `transferSyntax`, optional `anonymize=yes` PS3.15 de-identification) and server-side rendered `image/jpeg` (default) / `image/png` frames (`frameNumber`, `windowCenter`/`windowWidth`, `rows`/`columns`, `imageQuality`).
 - **Authentication, Scoped RBAC & OIDC/JWKS SSO**: Configure static Bearer tokens via `API_TOKEN` (legacy `admin`), or role-scoped `API_TOKEN_READ`, `API_TOKEN_ANNOTATE`, and `API_TOKEN_ADMIN` (`--api-token-read`, `--api-token-annotate`, `--api-token-admin`), and/or enable asymmetric JWT verification via `OIDC_ISSUER` (`--oidc-issuer`), optional `OIDC_AUDIENCE` (`--oidc-audience`), optional `OIDC_JWKS_URL`, `OIDC_ROLE_CLAIM` (dotted or URL-namespaced claim path such as `realm_access.roles`, default `roles`), `OIDC_DEFAULT_ROLE`, and `OIDC_JWKS_TTL_SECS`. Static tokens and OIDC JWTs work simultaneously: `read` permits searches, QIDO/WADO-RS reads, OpenAPI schema inspection, cohort exports, and `/metrics`; `annotate` adds cohort tagging, bulk tagging, study PACS routing, measurement SR creation, and STOW-RS; `admin` adds study/series deletion, ingest, compaction/re-embedding/retention, cache invalidation, and `GET /api/audit`.
 - **Structured & Durable Audit Logs**: Security and lifecycle events (`auth_failure`, `auth_forbidden`, `directory_ingest_blocked`, `ingest`, `study_deleted`, `series_deleted`, `study_archive_export`, `series_archive_export`, `study_routed`, `retention_policy_run`, `lance_compaction`, `lance_reembed`, `async_maintenance_job`, `series_tags_updated`, `bulk_tags_updated`, `webhook_registered`, `webhook_deleted`, `webhook_tested`, `dimse_association`, `dimse_command`) emit to the `tracing` target `"audit"` without logging PHI or raw tokens (`RUST_LOG=info,audit=info`). When `AUDIT_LOG_PATH` (`--audit-log`) is configured, events also append to a SHA-256 hash-chained NDJSON file queryable and verifiable via Admin `GET /api/audit`.
-- **Signed Event Webhooks (`WEBHOOK_URL`, `WEBHOOK_SECRET`, `WEBHOOK_EVENTS`)**: Configure at startup (`--webhook-url`, `--webhook-secret`, `--webhook-events`) or dynamically via Admin `GET/POST /api/webhooks`, `DELETE /api/webhooks/{id}`, and `POST /api/webhooks/{id}/test` (or the Workstation **Webhooks** modal). Dispatches asynchronous HTTP `POST` events (`study.ingested`, `sr.created`, `study.deleted`, `series.deleted`, `retention.completed`, `webhook.test`) with exponential backoff retries, optional `X-Tomo-Signature-256: sha256=<hex>` HMAC-SHA256 signatures, and `dicom_lance_webhook_deliveries_total` telemetry.
-- **Configurable PS3.15 De-Identification Profiles (`DEID_PROFILE`, `DEID_POLICY`)**: Select `basic` (default), `retain_longitudinal_dates` (deterministic salted per-patient calendar shift preserving inter-study intervals), `retain_safe_private`, or `research_custom` via `--deid-profile` / `--deid-policy` (JSON `keep_tags`, `remove_tags`, `retain_safe_private_creators`), and dry-run tag diffs via Admin `POST /api/deid/preview`.
+- **Signed Event Webhooks (`WEBHOOK_URL`, `WEBHOOK_SECRET`, `WEBHOOK_EVENTS`)**: Configure at startup (`--webhook-url`, `--webhook-secret`, `--webhook-events`) or dynamically via Admin `GET/POST /api/webhooks`, `DELETE /api/webhooks/{id}`, and `POST /api/webhooks/{id}/test` (or the Workstation **Webhooks** modal). Dispatches asynchronous HTTP `POST` events (`study.ingested`, `sr.created`, `seg.imported`, `workitem.created`, `workitem.updated`, `study.deleted`, `series.deleted`, `retention.completed`, `webhook.test`) with exponential backoff retries, optional `X-Tomo-Signature-256: sha256=<hex>` HMAC-SHA256 signatures, and `dicom_lance_webhook_deliveries_total` telemetry.
+- **Live Server-Sent Events (`GET /api/events`)**: Streams real-time event notifications (`connected`, `study.ingested`, `sr.created`, `seg.imported`, `workitem.created`, `workitem.updated`, `study.deleted`, `series.deleted`, `tags.updated`, `retention.completed`) with `dicom_lance_sse_clients_active` and `dicom_lance_sse_events_sent_total` Prometheus metrics.
+- **DICOMweb UPS-RS Worklist (`--ups-auto-enqueue`, `--ups-auto-label`, `--ups-worklist-path`)**: Configure automated `SCHEDULED` AI/clinical workitem creation on study ingest (`UPS_AUTO_ENQUEUE`, `UPS_AUTO_LABEL`, `UPS_WORKLIST_PATH`, or Helm `ups.*`), managed via `/dicomweb/workitems*` and `/api/workitems*`.
+- **Configurable PS3.15 De-Identification Profiles (`DEID_PROFILE`, `DEID_POLICY`)**: Select `basic` (default), `retain_longitudinal_dates` (deterministic salted per-patient calendar shift preserving inter-study intervals), `retain_safe_private`, or `research_custom` via `--deid-profile` / `--deid-policy` (JSON `keep_tags`, `remove_tags`, `retain_safe_private_creators`), and dry-run tag diffs via Admin `POST /api/deid/preview` or the Workstation **De-ID Preview** modal.
 
 ---
 
@@ -140,13 +142,13 @@ curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
 docker pull ghcr.io/opentomo/tomo:latest
 
 # Or verify and extract a prebuilt tomo CLI binary (example: Linux arm64)
-curl -fsSLO https://github.com/opentomo/tomo/releases/download/v0.15.0/tomo-v0.15.0-aarch64-unknown-linux-gnu.tar.gz
-curl -fsSLO https://github.com/opentomo/tomo/releases/download/v0.15.0/tomo-v0.15.0-SHA256SUMS.txt
-sha256sum -c tomo-v0.15.0-SHA256SUMS.txt --ignore-missing
-tar -xzf tomo-v0.15.0-aarch64-unknown-linux-gnu.tar.gz -C /usr/local/bin tomo
+curl -fsSLO https://github.com/opentomo/tomo/releases/download/v0.16.0/tomo-v0.16.0-aarch64-unknown-linux-gnu.tar.gz
+curl -fsSLO https://github.com/opentomo/tomo/releases/download/v0.16.0/tomo-v0.16.0-SHA256SUMS.txt
+sha256sum -c tomo-v0.16.0-SHA256SUMS.txt --ignore-missing
+tar -xzf tomo-v0.16.0-aarch64-unknown-linux-gnu.tar.gz -C /usr/local/bin tomo
 
 # Or build the container locally with zero emulation
-docker build -t dicom-lance:0.15.0 .
+docker build -t dicom-lance:0.16.0 .
 ```
 
 The container image provides both `/usr/local/bin/dicom-lance` and `/usr/local/bin/tomo` (symlinked aliases), so either CLI name works seamlessly.

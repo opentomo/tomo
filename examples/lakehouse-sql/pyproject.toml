@@ -1,6 +1,6 @@
 [project]
 name = "tomo-lakehouse-sql"
-version = "0.15.0"
+version = "0.16.0"
 description = "Zero-pylance DuckDB SQL, FTS, vector search, and Parquet analytics over Tomo Lance v2.2 medical imaging datasets"
 readme = "README.md"
 license = "Apache-2.0"

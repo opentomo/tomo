@@ -4,6 +4,23 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-12-07
+
+### Added
+- **Bidirectional NIfTI-1 (`.nii.gz`) AI Segmentation Interop (`src/nifti.rs`, `src/store.rs`, `src/api.rs`, `web/`)**:
+  - Added 3D CT/MR volume reconstruction & gzipped NIfTI-1 export (`GET /api/studies/{study}/series/{series}/nifti`, `application/gzip`) with LPS→RAS `sform` affine matrices and consistent `Int16`/`Float32` rescale normalization, plus label-map NIfTI-1 mask import back into `DICOM SEG` (`POST /api/studies/{study}/series/{series}/segmentations/nifti`, emitting `"seg.imported"` webhook/SSE events).
+  - Added **Export .nii.gz** and **Import NIfTI Mask** modal controls per volumetric series in the workstation sidebar.
+- **Read-Only HL7 FHIR R4 Imaging Bridge (`src/fhir.rs`, `src/api.rs`, `src/metrics.rs`, `src/openapi.rs`)**:
+  - Added `GET /fhir/metadata` (`CapabilityStatement`), `GET /fhir/ImagingStudy` + `GET /fhir/ImagingStudy/{id}`, and `GET /fhir/DiagnosticReport` + `GET /fhir/DiagnosticReport/{id}` (`Role::Read`, `application/fhir+json`) supporting search filters and linking directly to DICOMweb WADO-RS endpoints.
+- **DICOMweb UPS-RS AI & Clinical Worklist (`src/ups.rs`, `src/api.rs`, `src/cli.rs`, `deploy/helm/dicom-lance/`, `web/`)**:
+  - Added `UpsWorklistStore` with atomic persistence (`--ups-worklist-path` / `UPS_WORKLIST_PATH`), strict state transitions (`SCHEDULED` → `IN PROGRESS` → `COMPLETED` / `CANCELED`) enforcing `transaction_uid`, optional auto-enqueue on ingest (`--ups-auto-enqueue`, `--ups-auto-label`), `/dicomweb/workitems*` + `/api/workitems*` endpoints, `"workitem.created"`/`"workitem.updated"` events, and Workstation **Worklist** modal.
+- **Apache Parquet Cohort Export & Live SSE Stream (`src/export.rs`, `src/events.rs`, `src/api.rs`, `src/metrics.rs`, `web/`)**:
+  - Added `?format=parquet` Snappy-compressed Apache Parquet export (`application/vnd.apache.parquet`) on `/api/export/series` and `/api/export/frames`.
+  - Added `EventHub` broadcast hub and authenticated `GET /api/events` SSE endpoint (`dicom_lance_sse_clients_active`, `dicom_lance_sse_events_sent_total`), paired with the topbar `Live` / `Offline` indicator and automatic debounced catalog refresh in the UI.
+- **Clinical Cine Loop, HU Histogram, Admin De-ID Preview & Audit Filter/CSV (`web/src/`)**:
+  - Added Cine playback (`web/src/cornerstone/cine.ts`, Play/Pause `P`, `4–24` fps, `Loop` / `Boomerang` modes) and accessible SVG HU/Intensity Histogram drawer (`web/src/cornerstone/histogram.ts`, `I` shortcut, active W/L band, `Min`/`Max`/`Mean ± SD`/`P5–P95`).
+  - Added Admin **De-ID Preview** dry-run modal (`previewDeidPolicy` -> `POST /api/deid/preview`) and **Audit Log** search/outcome/role filtering plus RFC 4180 CSV download (`buildAuditLogCsv`).
+
 ## [0.15.0] - 2026-12-06
 
 ### Added

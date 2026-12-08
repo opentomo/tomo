@@ -14,7 +14,7 @@ Usage:
   install.sh [--version <tag>] [--install-dir <dir>] [--dry-run] [-h|--help]
 
 Options:
-  --version <tag>       Release tag to install (e.g. v0.15.0 or latest; default: latest)
+  --version <tag>       Release tag to install (e.g. v0.16.0 or latest; default: latest)
   --install-dir <dir>   Target bin directory (default: /usr/local/bin or ~/.local/bin)
   --dry-run             Resolve target triple and download URLs without installing
   -h, --help            Print this help message

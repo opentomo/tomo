@@ -1,6 +1,6 @@
 services:
   dicom-lance:
-    image: ghcr.io/opentomo/tomo:0.15.0
+    image: ghcr.io/opentomo/tomo:0.16.0
     build:
       context: .
       dockerfile: Dockerfile

@@ -201,7 +201,7 @@ WHERE modality = 'CT';
 
 ## 4. Other Tools (`Apache DataFusion`, `Polars`, `Apache Spark`, `Ray Data`, & `pylance`)
 
-Because Tomo writes canonical **Lance v2.2** tables (and supports time-travel HTTP snapshots at `GET /api/datasets/versions` and CSV/NDJSON/JSON exports at `/api/export/{series,frames}`), you can pick the right engine per workload:
+Because Tomo writes canonical **Lance v2.2** tables (and supports time-travel HTTP snapshots at `GET /api/datasets/versions` and CSV / NDJSON / JSON / Snappy **Apache Parquet** `?format=parquet` exports at `/api/export/{series,frames}`, plus 3D gzipped **NIfTI-1** `.nii.gz` volume export & segmentation import at `/api/studies/{study}/series/{series}/{nifti,segmentations/nifti}`), you can pick the right engine per workload:
 
 | Workload | Recommended Tools | Requires `pylance`? |
 | --- | --- | --- |
