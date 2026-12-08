@@ -1598,3 +1598,87 @@ export async function subscribeServerEvents(
     });
   }
 }
+
+export type DeidProfile =
+  | 'basic'
+  | 'retain_longitudinal_dates'
+  | 'retain_safe_private'
+  | 'research_custom';
+
+export type DeidDateStrategy =
+  | 'generalize_year'
+  | 'strip'
+  | 'shift_longitudinal'
+  | 'retain';
+
+export interface DeidPreviewRequest {
+  dicom_json?: Record<string, unknown>;
+  study_uid?: string;
+  series_uid?: string;
+  profile?: DeidProfile;
+  date_strategy?: DeidDateStrategy;
+  salt?: string;
+  keep_study_date_year?: boolean;
+  keep_tags?: string[];
+  remove_tags?: string[];
+  retain_safe_private_creators?: string[];
+}
+
+export interface DeidPreviewTagEntry {
+  tag: string;
+  action: string;
+  before: string;
+  after: string | null;
+}
+
+export interface DeidPreviewReport {
+  profile: DeidProfile;
+  date_strategy: DeidDateStrategy;
+  deidentification_method: string;
+  total_input_tags: number;
+  removed_count: number;
+  modified_count: number;
+  retained_count: number;
+  entries: DeidPreviewTagEntry[];
+}
+
+export async function previewDeidPolicy(req: DeidPreviewRequest): Promise<DeidPreviewReport> {
+  const res = await apiFetch('/api/deid/preview', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`De-ID preview failed (${res.status}): ${body}`);
+  }
+  return (await res.json()) as DeidPreviewReport;
+}
+
+function escapeCsvCell(raw: string): string {
+  if (raw.includes(',') || raw.includes('"') || raw.includes('\n') || raw.includes('\r')) {
+    return `"${raw.replace(/"/g, '""')}"`;
+  }
+  return raw;
+}
+
+export function buildAuditLogCsv(entries: AuditEntry[]): string {
+  const header = 'seq,timestamp_utc,event,outcome,actor_role,actor_fingerprint,details,entry_hash';
+  const rows = entries.map((entry) => {
+    const cells = [
+      String(entry.seq),
+      new Date(entry.timestamp_unix_ms).toISOString(),
+      entry.event,
+      entry.outcome,
+      entry.actor_role ?? '',
+      entry.actor_fingerprint ?? '',
+      JSON.stringify(entry.details ?? {}),
+      entry.entry_hash,
+    ];
+    return cells.map((cell) => escapeCsvCell(cell)).join(',');
+  });
+  return `${[header, ...rows].join('\n')}\n`;
+}

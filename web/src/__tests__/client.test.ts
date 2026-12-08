@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   apiFetch,
   ApiForbiddenError,
+  buildAuditLogCsv,
   buildCohortExportUrl,
   buildSearchUrl,
   buildWadoImageId,
@@ -32,6 +33,7 @@ import {
   getPresetsForModality,
   parseContentDispositionFilename,
   parseTagListInput,
+  previewDeidPolicy,
   reembedDatasets,
   routeStudyToPacs,
   runLakehouseSql,
@@ -46,6 +48,8 @@ import {
   updateSeriesTags,
   uploadDicomFiles,
 } from '../api/client';
+import { clampCineFps, nextCineSliceIndex } from '../cornerstone/cine';
+import { computeIntensityHistogram, windowRangeFraction } from '../cornerstone/histogram';
 import {
   buildSqlCsvContent,
   formatSqlCellValue,
@@ -1434,6 +1438,126 @@ describe('DICOM Lance API helpers', () => {
     expect(matchHangingProtocol(flatMr).id).toBe('mr-brain-neuro');
     expect(getApplicableProtocols(flatMr).every((p) => !p.requiresVolumetric)).toBe(true);
     expect(BUILT_IN_HANGING_PROTOCOLS.some((p) => p.id === 'ct-chest-vr')).toBe(true);
+  });
+
+  it('steps Cine playback loops and clamps FPS safely', () => {
+    expect(clampCineFps(Number.NaN)).toBe(8);
+    expect(clampCineFps(0)).toBe(1);
+    expect(clampCineFps(120)).toBe(30);
+    expect(clampCineFps(11.6)).toBe(12);
+
+    expect(nextCineSliceIndex(0, 1, 'boomerang', 1)).toEqual({ index: 0, direction: 1 });
+    expect(nextCineSliceIndex(2, 3, 'loop', 1)).toEqual({ index: 0, direction: 1 });
+    expect(nextCineSliceIndex(2, 3, 'boomerang', 1)).toEqual({ index: 1, direction: -1 });
+    expect(nextCineSliceIndex(0, 3, 'boomerang', -1)).toEqual({ index: 1, direction: 1 });
+
+    expect(
+      resolveWorkstationShortcut('p', {}, {
+        viewMode: 'stack',
+        isVolumetric: true,
+        hasSegmentations: false,
+        hasOpenDrawer: false,
+        presetCount: 3,
+        canCine: true,
+      }),
+    ).toEqual({ type: 'toggleCine' });
+    expect(
+      resolveWorkstationShortcut('P', {}, {
+        viewMode: 'stack',
+        isVolumetric: false,
+        hasSegmentations: false,
+        hasOpenDrawer: false,
+        presetCount: 3,
+        canCine: false,
+      }),
+    ).toBeNull();
+    expect(
+      resolveWorkstationShortcut('i', {}, {
+        viewMode: 'compare',
+        isVolumetric: true,
+        hasSegmentations: false,
+        hasOpenDrawer: false,
+        presetCount: 3,
+      }),
+    ).toEqual({ type: 'toggleHistogram' });
+  });
+
+  it('computes HU/intensity histograms, W/L band fractions, audit CSV, and De-ID preview', async () => {
+    expect(computeIntensityHistogram([])).toBeNull();
+
+    const constant = computeIntensityHistogram(new Int16Array([42, 42, 42]), {
+      binCount: 16,
+      modality: 'MR',
+    });
+    expect(constant).not.toBeNull();
+    expect(constant!.unit).toBe('Intensity');
+    expect(constant!.min).toBe(42);
+    expect(constant!.max).toBe(42);
+    expect(constant!.bins[0].normalizedHeight).toBe(1);
+
+    const ctPixels = new Int16Array(200);
+    for (let i = 0; i < ctPixels.length; i += 1) {
+      ctPixels[i] = i;
+    }
+    const ctHist = computeIntensityHistogram(ctPixels, {
+      binCount: 20,
+      rescaleSlope: 2,
+      rescaleIntercept: -1024,
+      modality: 'CT',
+      maxSamples: 50,
+    });
+    expect(ctHist).not.toBeNull();
+    expect(ctHist!.unit).toBe('HU');
+    expect(ctHist!.min).toBe(-1024);
+    expect(ctHist!.sampleCount).toBeLessThanOrEqual(50);
+
+    const band = windowRangeFraction(-1000, 1000, -200, 800);
+    expect(band.leftPct).toBeCloseTo(20, 4);
+    expect(band.widthPct).toBeCloseTo(40, 4);
+
+    const csv = buildAuditLogCsv([
+      {
+        seq: 7,
+        timestamp_unix_ms: 1_700_000_000_000,
+        event: 'deid.preview',
+        outcome: 'ok',
+        actor_role: 'admin',
+        actor_fingerprint: 'tok:abcd',
+        details: { profile: 'basic', note: 'hello, "world"' },
+        prev_hash: '0',
+        entry_hash: 'a',
+      },
+    ]);
+    expect(csv.startsWith('seq,timestamp_utc,event,outcome,actor_role,actor_fingerprint,details,entry_hash\n')).toBe(
+      true,
+    );
+    expect(csv).toContain('7,2023-11-14T22:13:20.000Z,deid.preview,ok,admin,tok:abcd');
+    expect(csv).toContain('""profile""');
+    expect(csv).toContain('""world\\""');
+
+    const previewReport = {
+      profile: 'basic',
+      date_strategy: 'generalize_year',
+      deidentification_method: 'DICOM PS3.15 Basic Profile',
+      total_input_tags: 4,
+      removed_count: 1,
+      modified_count: 1,
+      retained_count: 2,
+      entries: [
+        { tag: '00100010', action: 'removed', before: 'Doe^Jane', after: null },
+      ],
+    };
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Response(JSON.stringify(previewReport), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const res = await previewDeidPolicy({ profile: 'basic', dicom_json: {} });
+    expect(res.removed_count).toBe(1);
+    expect(fetchMock).toHaveBeenCalledWith('/api/deid/preview', expect.anything());
   });
 
   afterEach(() => {

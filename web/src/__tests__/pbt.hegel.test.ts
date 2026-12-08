@@ -31,6 +31,8 @@ import {
   getDefaultVolume3dPreset,
   getVolume3dPresetsForModality,
 } from '../cornerstone/volume3d';
+import { nextCineSliceIndex } from '../cornerstone/cine';
+import { computeIntensityHistogram } from '../cornerstone/histogram';
 
 const uidGen = gs.fromRegex('1\\.2\\.[0-9]{1,6}(\\.[0-9]{1,6}){1,5}');
 
@@ -435,6 +437,52 @@ describe('Hegel PBT — frontend helpers & Cornerstone frame mapping', () => {
       expect(vrList.length).toBeGreaterThanOrEqual(3);
       const defPreset = getDefaultVolume3dPreset(modality, bodyPart);
       expect(vrList.some((p) => p.id === defPreset)).toBe(true);
+    });
+  });
+
+  test('nextCineSliceIndex and computeIntensityHistogram satisfy structural and statistical invariants', () => {
+    hegel.test((tc) => {
+      const total = tc.draw(gs.integers({ minValue: 1, maxValue: 64 }));
+      const current = tc.draw(gs.integers({ minValue: -5, maxValue: total + 5 }));
+      const mode = tc.draw(gs.sampledFrom(['loop', 'boomerang'] as const));
+      const dir = tc.draw(gs.sampledFrom([1, -1] as const));
+
+      const next = nextCineSliceIndex(current, total, mode, dir);
+      expect(Number.isInteger(next.index)).toBe(true);
+      expect(next.index).toBeGreaterThanOrEqual(0);
+      expect(next.index).toBeLessThan(total);
+      if (total <= 1) {
+        expect(next.index).toBe(0);
+        expect(next.direction).toBe(1);
+      } else if (mode === 'loop') {
+        expect(next.direction).toBe(1);
+        const clamped = Math.min(total - 1, Math.max(0, current));
+        expect(next.index).toBe((clamped + 1) % total);
+      }
+    });
+
+    hegel.test((tc) => {
+      const binCount = tc.draw(gs.integers({ minValue: 4, maxValue: 64 }));
+      const vals = tc.draw(
+        gs.arrays(gs.integers({ minValue: -1024, maxValue: 3071 }), { minSize: 1, maxSize: 256 }),
+      );
+      const hist = computeIntensityHistogram(vals, {
+        binCount,
+        modality: 'CT',
+      });
+      expect(hist).not.toBeNull();
+      const res = hist!;
+      expect(res.unit).toBe('HU');
+      expect(res.bins).toHaveLength(binCount);
+      expect(res.bins.reduce((acc, b) => acc + b.count, 0)).toBe(res.sampleCount);
+      expect(res.min).toBeLessThanOrEqual(res.p5);
+      expect(res.p5).toBeLessThanOrEqual(res.p95);
+      expect(res.p95).toBeLessThanOrEqual(res.max);
+      expect(res.min).toBeLessThanOrEqual(res.mean);
+      expect(res.mean).toBeLessThanOrEqual(res.max);
+      expect(res.stdDev).toBeGreaterThanOrEqual(0);
+      expect(res.bins.every((b) => b.normalizedHeight >= 0 && b.normalizedHeight <= 1)).toBe(true);
+      expect(res.bins.some((b) => b.normalizedHeight === 1)).toBe(true);
     });
   });
 });

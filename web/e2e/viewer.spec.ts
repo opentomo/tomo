@@ -1893,4 +1893,346 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
     expect(storageCounts).toEqual({ local: 0, session: 0 });
     expect(errors).toEqual([]);
   });
+
+  test('verifies v0.16.0 Live SSE pill, Parquet export, Worklist modal, Cine loop, HU Histogram, De-ID Preview, and Audit filters with Axe WCAG 2.2 AA', async ({
+    page,
+  }) => {
+    const CINE_STUDY = '1.2.826.0.1.3680043.10.5432.4001';
+    const CINE_SERIES = '1.2.826.0.1.3680043.10.5432.4001.1';
+
+    await page.route('**/api/stats', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          data_dir: '/tmp/mock',
+          embedder: 'local-multimodal-768',
+          dimse_move_destinations: ['PACS_ARCHIVE'],
+          blob_v2_kind_sample: 'Packed',
+          blob_v2_inline_threshold_bytes: 4096,
+          available_body_parts: ['CHEST'],
+          available_tags: ['qc-v16'],
+          auth_enabled: false,
+          current_role: 'admin',
+          oidc_enabled: false,
+          webhooks_configured: 0,
+          ups_open_workitems: 1,
+          embedding_provenance: {
+            active_embedder: 'local-multimodal-768',
+            series_by_model: { 'local-multimodal-768': 1 },
+            frames_by_model: { 'local-multimodal-768': 3 },
+            stale_series_count: 0,
+            stale_frames_count: 0,
+          },
+          series_dataset: {
+            exists: true,
+            version: 1,
+            row_count: 1,
+            fragment_count: 1,
+            storage_version: '2.2',
+            indexes: ['searchable_text_fts'],
+          },
+          frames_dataset: {
+            exists: true,
+            version: 1,
+            row_count: 3,
+            fragment_count: 1,
+            storage_version: '2.2',
+            indexes: ['frames_series_uid_btree'],
+          },
+        }),
+      }),
+    );
+
+    await page.route('**/api/search**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          studies: [
+            {
+              study_instance_uid: CINE_STUDY,
+              patient_id: 'PAT-V16-001',
+              patient_name: 'Kovacs^Andras',
+              accession_number: 'ACC-V16-001',
+              study_date: '20261201',
+              study_description: 'CT Thorax Cine & Histogram QC',
+              modalities: ['CT'],
+              max_score: 3.9,
+              series: [
+                {
+                  study_instance_uid: CINE_STUDY,
+                  series_instance_uid: CINE_SERIES,
+                  patient_id: 'PAT-V16-001',
+                  patient_name: 'Kovacs^Andras',
+                  accession_number: 'ACC-V16-001',
+                  study_date: '20261201',
+                  study_description: 'CT Thorax Cine & Histogram QC',
+                  modality: 'CT',
+                  body_part_examined: 'CHEST',
+                  series_number: 1,
+                  series_description: 'Thorax Cine Stack 3-slice',
+                  instance_count: 3,
+                  frame_count: 3,
+                  rows: 64,
+                  columns: 64,
+                  spacing_x_mm: 1,
+                  spacing_y_mm: 1,
+                  spacing_z_mm: 2.5,
+                  window_center_default: -600,
+                  window_width_default: 1500,
+                  is_volumetric: true,
+                  sr_text: '',
+                  cohort_tags: ['qc-v16'],
+                  thumbnail_url: null,
+                  score: 3.9,
+                },
+              ],
+            },
+          ],
+        }),
+      }),
+    );
+
+    await page.route(`**/api/studies/${CINE_STUDY}/series/${CINE_SERIES}/frames-manifest`, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          frames: [1, 2, 3].map((idx) => ({
+            sop_instance_uid: `${CINE_SERIES}.${idx}`,
+            sop_class_uid: '1.2.840.10008.5.1.4.1.1.2',
+            instance_number: idx,
+            frame_number: 1,
+            slice_sort_index: idx - 1,
+            rows: 64,
+            columns: 64,
+            window_center: -600,
+            window_width: 1500,
+            slice_location: (idx - 1) * 2.5,
+            ipp_z: (idx - 1) * 2.5,
+            transfer_syntax_uid: '1.2.840.10008.1.2.1',
+          })),
+        }),
+      }),
+    );
+
+    await page.route(`**/dicomweb/studies/${CINE_STUDY}/series/${CINE_SERIES}/metadata`, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/dicom+json',
+        body: JSON.stringify(
+          [1, 2, 3].map((idx) => ({
+            '00020010': { vr: 'UI', Value: ['1.2.840.10008.1.2.1'] },
+            '00080016': { vr: 'UI', Value: ['1.2.840.10008.5.1.4.1.1.2'] },
+            '00080018': { vr: 'UI', Value: [`${CINE_SERIES}.${idx}`] },
+            '00080060': { vr: 'CS', Value: ['CT'] },
+            '0020000D': { vr: 'UI', Value: [CINE_STUDY] },
+            '0020000E': { vr: 'UI', Value: [CINE_SERIES] },
+            '00200013': { vr: 'IS', Value: [idx] },
+            '00200032': { vr: 'DS', Value: [0, 0, (idx - 1) * 2.5] },
+            '00200037': { vr: 'DS', Value: [1, 0, 0, 0, 1, 0] },
+            '00280002': { vr: 'US', Value: [1] },
+            '00280004': { vr: 'CS', Value: ['MONOCHROME2'] },
+            '00280010': { vr: 'US', Value: [64] },
+            '00280011': { vr: 'US', Value: [64] },
+            '00280030': { vr: 'DS', Value: [1, 1] },
+            '00280100': { vr: 'US', Value: [16] },
+            '00280101': { vr: 'US', Value: [12] },
+            '00280102': { vr: 'US', Value: [11] },
+            '00280103': { vr: 'US', Value: [0] },
+            '00281050': { vr: 'DS', Value: [-600] },
+            '00281051': { vr: 'DS', Value: [1500] },
+            '00281052': { vr: 'DS', Value: [-1024] },
+            '00281053': { vr: 'DS', Value: [1] },
+          })),
+        ),
+      }),
+    );
+
+    await page.route('**/api/events*', (route) =>
+      route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        },
+        body: 'event: connected\ndata: {"ok":true}\n\n',
+      }),
+    );
+
+    await page.route('**/api/workitems**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          total: 1,
+          counts: { SCHEDULED: 1, 'IN PROGRESS': 0, COMPLETED: 0, CANCELED: 0 },
+          workitems: [
+            {
+              workitem_uid: '1.2.826.0.1.3680043.10.5432.999',
+              study_instance_uid: CINE_STUDY,
+              series_instance_uid: CINE_SERIES,
+              patient_name: 'Kovacs^Andras',
+              modality: 'CT',
+              procedure_step_label: 'AI Nodule Review',
+              worklist_label: 'AI_TRIAGE',
+              priority: 'HIGH',
+              state: 'SCHEDULED',
+              transaction_uid: null,
+              created_unix_ms: 1_765_000_000_000,
+              updated_unix_ms: 1_765_000_000_000,
+            },
+          ],
+        }),
+      }),
+    );
+
+    await page.route('**/api/deid/preview', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          profile: 'basic',
+          date_strategy: 'generalize_year',
+          deidentification_method: 'DICOM PS3.15 Basic Profile',
+          total_input_tags: 4,
+          removed_count: 1,
+          modified_count: 1,
+          retained_count: 2,
+          entries: [
+            { tag: '00100010', action: 'removed', before: 'Doe^Jane', after: null },
+            { tag: '00080020', action: 'modified', before: '20260415', after: '20260101' },
+            { tag: '00080060', action: 'retained', before: 'CT', after: 'CT' },
+          ],
+        }),
+      }),
+    );
+
+    await page.route('**/api/audit**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          enabled: true,
+          path: '/data/audit.ndjson',
+          chain_valid: true,
+          total_entries: 2,
+          entries: [
+            {
+              seq: 1,
+              timestamp_unix_ms: 1_765_000_000_000,
+              event: 'deid.preview',
+              outcome: 'ok',
+              actor_role: 'admin',
+              actor_fingerprint: 'tok:112233',
+              details: { profile: 'basic' },
+              prev_hash: '0'.repeat(64),
+              entry_hash: 'a'.repeat(64),
+            },
+            {
+              seq: 2,
+              timestamp_unix_ms: 1_765_000_005_000,
+              event: 'auth.rbac',
+              outcome: 'denied',
+              actor_role: 'read',
+              actor_fingerprint: 'tok:445566',
+              details: { route: '/api/deid/preview' },
+              prev_hash: 'a'.repeat(64),
+              entry_hash: 'b'.repeat(64),
+            },
+          ],
+        }),
+      }),
+    );
+
+    const errors = collectErrors(page);
+    await page.goto('/');
+
+    // 1. Live SSE pill visible in header
+    await expect(page.getByText('Live', { exact: true })).toBeVisible({ timeout: 15_000 });
+
+    // 2. Export Cohort modal includes Apache Parquet option
+    await page.getByRole('button', { name: 'Export Cohort' }).click();
+    const exportDialog = page.getByRole('dialog', {
+      name: /Export Lakehouse Cohort \(Time-Travel\)/i,
+    });
+    await expect(exportDialog).toBeVisible();
+    await expect(
+      exportDialog.getByRole('radio', { name: /Apache Parquet \(\.parquet/i }),
+    ).toBeVisible();
+    await exportDialog.getByRole('button', { name: 'Cancel' }).click();
+
+    // 3. Worklist modal opens and passes Axe WCAG 2.2 AA
+    await page.getByRole('button', { name: /Worklist \(1\)/i }).click();
+    const worklistDialog = page.getByRole('dialog', { name: /DICOMweb UPS-RS/i });
+    await expect(worklistDialog).toBeVisible();
+    await expect(worklistDialog.getByText(/AI Nodule Review/)).toBeVisible();
+    const worklistA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(worklistA11y.violations).toEqual([]);
+    await worklistDialog.getByRole('button', { name: 'Close' }).click();
+
+    // 4. Multi-slice Cine Loop controls + Histogram drawer
+    const playBtn = page.getByRole('button', { name: 'Play Cine' });
+    await expect(playBtn).toBeVisible({ timeout: 15_000 });
+    await page.getByLabel('Cine frame rate').selectOption('16');
+    await page.getByRole('button', { name: 'Loop', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Boomerang', exact: true })).toBeVisible();
+    await playBtn.click();
+    await expect(page.getByRole('button', { name: 'Pause Cine' })).toBeVisible();
+    await page.getByRole('button', { name: 'Pause Cine' }).click();
+
+    const histBtn = page.getByRole('button', { name: 'Histogram', exact: true });
+    await histBtn.click();
+    const histPanel = page.getByRole('complementary', { name: 'Intensity Histogram' });
+    await expect(histPanel).toBeVisible();
+    const histA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(histA11y.violations).toEqual([]);
+    await histPanel.getByRole('button', { name: 'Close' }).click();
+
+    // 5. De-ID Preview Admin modal + diff table + Axe WCAG 2.2 AA
+    await page.getByRole('button', { name: 'De-ID Preview' }).click();
+    const deidDialog = page.getByRole('dialog', { name: 'De-Identification Policy Preview' });
+    await expect(deidDialog).toBeVisible();
+    await deidDialog.getByRole('button', { name: 'Run Preview' }).click();
+    await expect(deidDialog.getByText('Removed: 1')).toBeVisible();
+    await expect(deidDialog.getByText('00100010')).toBeVisible();
+    const deidA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(deidA11y.violations).toEqual([]);
+    await deidDialog.getByRole('button', { name: 'Close' }).click();
+
+    // 6. Audit Log filter bar + CSV export + Axe WCAG 2.2 AA
+    await page.getByRole('button', { name: 'Audit Log' }).click();
+    const auditDialog = page.getByRole('dialog', { name: 'Security Audit Log' });
+    await expect(auditDialog).toBeVisible();
+    await expect(auditDialog.getByText('deid.preview')).toBeVisible();
+    await expect(auditDialog.getByText('auth.rbac')).toBeVisible();
+    await auditDialog.getByLabel('Filter audit outcome').selectOption('denied');
+    await expect(auditDialog.getByText('Showing 1 of 2 loaded rows')).toBeVisible();
+    await expect(auditDialog.getByText('auth.rbac')).toBeVisible();
+    await expect(auditDialog.getByRole('button', { name: 'Export CSV' })).toBeEnabled();
+    const auditA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(auditA11y.violations).toEqual([]);
+    await auditDialog.getByRole('button', { name: 'Close' }).click();
+
+    const storageCounts = await page.evaluate(() => ({
+      local: window.localStorage.length,
+      session: window.sessionStorage.length,
+      cookies: document.cookie,
+    }));
+    expect(storageCounts).toEqual({ local: 0, session: 0, cookies: '' });
+    expect(errors).toEqual([]);
+  });
 });

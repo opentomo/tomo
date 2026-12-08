@@ -4,6 +4,7 @@ export interface ShortcutContext {
   hasSegmentations: boolean;
   hasOpenDrawer: boolean;
   presetCount: number;
+  canCine?: boolean;
 }
 
 export type WorkstationAction =
@@ -13,6 +14,8 @@ export type WorkstationAction =
   | { type: 'toggleViewMode' }
   | { type: 'toggleSegOverlay' }
   | { type: 'toggleHeaderInspector' }
+  | { type: 'toggleCine' }
+  | { type: 'toggleHistogram' }
   | { type: 'toggleShortcutsHelp' }
   | { type: 'closeDrawer' };
 
@@ -23,6 +26,8 @@ export const WORKSTATION_SHORTCUTS: ReadonlyArray<{
 }> = [
   { keys: ['[', 'K'], label: 'Previous slice', scope: '2D Stack / Compare' },
   { keys: [']', 'J'], label: 'Next slice', scope: '2D Stack / Compare' },
+  { keys: ['P'], label: 'Play or pause Cine loop', scope: 'Multi-slice 2D Stack / Compare' },
+  { keys: ['I'], label: 'Toggle Intensity / HU Histogram', scope: '2D Stack / Compare' },
   { keys: ['1', '–', '5'], label: 'Apply W/L window preset', scope: 'Viewport' },
   { keys: ['R'], label: 'Reset W/L and camera pan/zoom', scope: 'Viewport' },
   { keys: ['M'], label: 'Toggle 2D Stack / 3D MPR', scope: 'Volumetric series' },
@@ -100,6 +105,16 @@ export function resolveWorkstationShortcut(
   }
   if (key === 'h' || key === 'H') {
     return { type: 'toggleHeaderInspector' };
+  }
+  if (
+    (key === 'p' || key === 'P') &&
+    (ctx.viewMode === 'stack' || ctx.viewMode === 'compare') &&
+    (ctx.canCine ?? true)
+  ) {
+    return { type: 'toggleCine' };
+  }
+  if ((key === 'i' || key === 'I') && (ctx.viewMode === 'stack' || ctx.viewMode === 'compare')) {
+    return { type: 'toggleHistogram' };
   }
 
   return null;

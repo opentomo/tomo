@@ -42,7 +42,18 @@ import {
   updateSeriesTags,
 } from '../api/client';
 import { getCompareSyncBasis, resolveCompareSliceIndex } from './compareSync';
+import {
+  CINE_FPS_OPTIONS,
+  clampCineFps,
+  type CinePlayMode,
+  nextCineSliceIndex,
+} from './cine';
 import { extractDicomTagRows, filterDicomTagRows } from './dicomTags';
+import {
+  computeIntensityHistogram,
+  type IntensityHistogramResult,
+  windowRangeFraction,
+} from './histogram';
 import { initCornerstoneOnce, prepareSeriesImageIds, type ToolMode } from './init';
 import {
   collectMeasurementsForSeries,
@@ -248,6 +259,11 @@ export function DicomWorkspace({
   const [headerDoc, setHeaderDoc] = useState<Record<string, unknown> | null>(null);
   const [headerCopyStatus, setHeaderCopyStatus] = useState<string | null>(null);
   const [mprFocalPoint, setMprFocalPoint] = useState<[number, number, number] | null>(null);
+  const [cinePlaying, setCinePlaying] = useState<boolean>(false);
+  const [cineFps, setCineFps] = useState<number>(8);
+  const [cineMode, setCineMode] = useState<CinePlayMode>('loop');
+  const [showHistogram, setShowHistogram] = useState<boolean>(false);
+  const [histogramData, setHistogramData] = useState<IntensityHistogramResult | null>(null);
 
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const stackElRef = useRef<HTMLDivElement | null>(null);
@@ -271,6 +287,17 @@ export function DicomWorkspace({
   const compareSyncingRef = useRef<boolean>(false);
   const syncScrollRef = useRef<boolean>(syncScroll);
   const syncWlRef = useRef<boolean>(syncWl);
+  const cineDirRef = useRef<1 | -1>(1);
+  const sliceIndexRef = useRef<number>(sliceIndex);
+
+  useEffect(() => {
+    sliceIndexRef.current = sliceIndex;
+  }, [sliceIndex]);
+
+  useEffect(() => {
+    setCinePlaying(false);
+    cineDirRef.current = 1;
+  }, [series?.series_instance_uid]);
 
   useEffect(() => {
     syncScrollRef.current = syncScroll;
@@ -1338,6 +1365,7 @@ export function DicomWorkspace({
     setShowReports(false);
     setShowTags(false);
     setShowHeaderInspector(false);
+    setShowHistogram(false);
     setShowSimilar(true);
     setSimilarLoading(true);
     setSimilarError(null);
@@ -1363,6 +1391,7 @@ export function DicomWorkspace({
     setShowReports(false);
     setShowTags(false);
     setShowHeaderInspector(false);
+    setShowHistogram(false);
     setShowMeasurements((prev) => !prev);
     syncMeasurements();
   };
@@ -1372,6 +1401,7 @@ export function DicomWorkspace({
     setShowMeasurements(false);
     setShowTags(false);
     setShowHeaderInspector(false);
+    setShowHistogram(false);
     setReportCopyStatus(null);
     setShowReports((prev) => !prev);
   };
@@ -1381,6 +1411,7 @@ export function DicomWorkspace({
     setShowMeasurements(false);
     setShowReports(false);
     setShowHeaderInspector(false);
+    setShowHistogram(false);
     setTagError(null);
     setTagStatus(null);
     setTagInteracted(false);
@@ -1392,8 +1423,18 @@ export function DicomWorkspace({
     setShowMeasurements(false);
     setShowReports(false);
     setShowTags(false);
+    setShowHistogram(false);
     setHeaderCopyStatus(null);
     setShowHeaderInspector((prev) => !prev);
+  }, []);
+
+  const handleToggleHistogram = useCallback(() => {
+    setShowSimilar(false);
+    setShowMeasurements(false);
+    setShowReports(false);
+    setShowTags(false);
+    setShowHeaderInspector(false);
+    setShowHistogram((prev) => !prev);
   }, []);
 
   useEffect(() => {
@@ -1838,6 +1879,74 @@ export function DicomWorkspace({
     [viewMode, frames, compareFrames],
   );
 
+  useEffect(() => {
+    if (!cinePlaying) return;
+    if ((viewMode !== 'stack' && viewMode !== 'compare') || frames.length <= 1) {
+      setCinePlaying(false);
+      return;
+    }
+    const intervalMs = Math.round(1000 / clampCineFps(cineFps));
+    const timer = window.setInterval(() => {
+      const next = nextCineSliceIndex(
+        sliceIndexRef.current,
+        frames.length,
+        cineMode,
+        cineDirRef.current,
+      );
+      cineDirRef.current = next.direction;
+      sliceIndexRef.current = next.index;
+      void handleSliceChange(next.index);
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [cinePlaying, cineFps, cineMode, viewMode, frames.length, handleSliceChange]);
+
+  useEffect(() => {
+    if (!showHistogram || (viewMode !== 'stack' && viewMode !== 'compare')) {
+      setHistogramData(null);
+      return;
+    }
+    const vpId = viewMode === 'compare' ? 'COMPARE_LEFT' : 'STACK_AXIAL';
+    const vp = engineRef.current?.getViewport(vpId) as
+      | (Types.IStackViewport & {
+          getCornerstoneImage?: () =>
+            | {
+                getPixelData?: () => ArrayLike<number>;
+                slope?: number;
+                intercept?: number;
+              }
+            | undefined;
+        })
+      | undefined;
+    if (!vp) {
+      setHistogramData(null);
+      return;
+    }
+    const csImg = typeof vp.getCornerstoneImage === 'function' ? vp.getCornerstoneImage() : undefined;
+    const csPixels = csImg?.getPixelData?.();
+    if (csPixels && csPixels.length > 0) {
+      setHistogramData(
+        computeIntensityHistogram(csPixels, {
+          binCount: 64,
+          rescaleSlope: csImg?.slope ?? 1,
+          rescaleIntercept: csImg?.intercept ?? 0,
+          modality: series?.modality,
+        }),
+      );
+      return;
+    }
+    const imgData = vp.getImageData?.() as { scalarData?: ArrayLike<number> } | undefined;
+    if (imgData?.scalarData && imgData.scalarData.length > 0) {
+      setHistogramData(
+        computeIntensityHistogram(imgData.scalarData, {
+          binCount: 64,
+          modality: series?.modality,
+        }),
+      );
+      return;
+    }
+    setHistogramData(null);
+  }, [showHistogram, viewMode, sliceIndex, series?.series_instance_uid, series?.modality, loadStatus]);
+
   const handleJumpToReportZ = useCallback(
     async (targetZMm: number) => {
       const targetIdx = findNearestSliceIndexForZ(frames, targetZMm);
@@ -1936,8 +2045,14 @@ export function DicomWorkspace({
           isVolumetric: Boolean(series?.is_volumetric),
           hasSegmentations: segmentations.length > 0,
           hasOpenDrawer:
-            showSimilar || showMeasurements || showReports || showTags || showHeaderInspector,
+            showSimilar ||
+            showMeasurements ||
+            showReports ||
+            showTags ||
+            showHeaderInspector ||
+            showHistogram,
           presetCount: activePresets.length,
+          canCine: frames.length > 1,
         },
       );
       if (!action) return;
@@ -1950,8 +2065,10 @@ export function DicomWorkspace({
           setShowReports(false);
           setShowTags(false);
           setShowHeaderInspector(false);
+          setShowHistogram(false);
           break;
         case 'sliceDelta': {
+          setCinePlaying(false);
           const next = Math.min(Math.max(0, sliceIndex + action.delta), Math.max(0, frames.length - 1));
           if (next !== sliceIndex && frames.length > 0) {
             void handleSliceChange(next);
@@ -1979,6 +2096,14 @@ export function DicomWorkspace({
             handleToggleHeaderInspector();
           }
           break;
+        case 'toggleCine':
+          if (frames.length > 1) {
+            setCinePlaying((prev) => !prev);
+          }
+          break;
+        case 'toggleHistogram':
+          handleToggleHistogram();
+          break;
         case 'toggleShortcutsHelp':
           break;
       }
@@ -1994,6 +2119,7 @@ export function DicomWorkspace({
     showReports,
     showTags,
     showHeaderInspector,
+    showHistogram,
     activePresets,
     sliceIndex,
     frames.length,
@@ -2002,6 +2128,7 @@ export function DicomWorkspace({
     handlePreset,
     handleResetView,
     handleToggleHeaderInspector,
+    handleToggleHistogram,
   ]);
 
   if (!series) {
@@ -2208,6 +2335,16 @@ export function DicomWorkspace({
             onClick={handleToggleHeaderInspector}
           >
             Header
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={viewMode !== 'stack' && viewMode !== 'compare'}
+            aria-pressed={showHistogram}
+            title="Toggle HU / Intensity Histogram (I)"
+            onClick={handleToggleHistogram}
+          >
+            Histogram
           </button>
           <button
             type="button"
@@ -3053,11 +3190,146 @@ export function DicomWorkspace({
             )}
           </aside>
         )}
+
+        {showHistogram && (
+          <aside className="similar-panel scroller histogram-panel" aria-label="Intensity Histogram">
+            <div className="similar-panel-header">
+              <h2 className="similar-panel-title">
+                {series.modality === 'CT' ? 'HU Histogram' : 'Intensity Histogram'}
+              </h2>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setShowHistogram(false)}
+              >
+                Close
+              </button>
+            </div>
+            <p className="similar-panel-sub">
+              Slice #{activeFrame?.instance_number ?? sliceIndex + 1} · Active W:{hudWw} L:{hudWc}
+            </p>
+            {histogramData ? (
+              <>
+                {(() => {
+                  const winBand = windowRangeFraction(
+                    histogramData.min,
+                    histogramData.max,
+                    hudWc,
+                    hudWw,
+                  );
+                  const bandX = (winBand.leftPct / 100) * 320;
+                  const bandW = (winBand.widthPct / 100) * 320;
+                  const barW = 320 / histogramData.bins.length;
+                  return (
+                    <svg
+                      className="histogram-svg"
+                      viewBox="0 0 320 110"
+                      role="img"
+                      aria-label={`${histogramData.unit} distribution from ${histogramData.min.toFixed(0)} to ${histogramData.max.toFixed(0)} ${histogramData.unit}, mean ${histogramData.mean.toFixed(1)}, active window center ${hudWc} width ${hudWw}`}
+                    >
+                      <rect x={0} y={0} width={320} height={110} fill="#020617" rx={6} />
+                      <rect
+                        x={bandX}
+                        y={6}
+                        width={Math.max(2, bandW)}
+                        height={98}
+                        fill="rgba(56, 189, 248, 0.16)"
+                        stroke="#38bdf8"
+                        strokeWidth={1}
+                        strokeDasharray="3 2"
+                      />
+                      {histogramData.bins.map((bin) => {
+                        const h = Math.max(1, bin.normalizedHeight * 92);
+                        return (
+                          <rect
+                            key={bin.index}
+                            x={bin.index * barW}
+                            y={104 - h}
+                            width={Math.max(1, barW - 0.8)}
+                            height={h}
+                            fill="#7dd3fc"
+                          />
+                        );
+                      })}
+                    </svg>
+                  );
+                })()}
+                <dl className="histogram-stats">
+                  <div>
+                    <dt>Min / Max</dt>
+                    <dd>
+                      {histogramData.min.toFixed(0)} / {histogramData.max.toFixed(0)}{' '}
+                      {histogramData.unit}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Mean ± SD</dt>
+                    <dd>
+                      {histogramData.mean.toFixed(1)} ± {histogramData.stdDev.toFixed(1)}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>P5 – P95</dt>
+                    <dd>
+                      {histogramData.p5.toFixed(0)} – {histogramData.p95.toFixed(0)}{' '}
+                      {histogramData.unit}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Sampled Pixels</dt>
+                    <dd>
+                      {histogramData.sampleCount.toLocaleString()} /{' '}
+                      {histogramData.totalPixels.toLocaleString()}
+                    </dd>
+                  </div>
+                </dl>
+              </>
+            ) : (
+              <p className="similar-status">
+                Pixel distribution unavailable until the active slice image finishes loading.
+              </p>
+            )}
+          </aside>
+        )}
       </div>
 
       <div className="slice-scrubber">
         {(viewMode === 'stack' || viewMode === 'compare') && frames.length > 1 && (
           <>
+            <div className="cine-controls" role="group" aria-label="Cine playback controls">
+              <button
+                type="button"
+                className="btn cine-btn"
+                aria-pressed={cinePlaying}
+                title="Play or pause Cine loop (P)"
+                onClick={() => setCinePlaying((prev) => !prev)}
+              >
+                {cinePlaying ? 'Pause Cine' : 'Play Cine'}
+              </button>
+              <select
+                aria-label="Cine frame rate"
+                className="cine-fps-select"
+                value={cineFps}
+                onChange={(e) => setCineFps(clampCineFps(Number(e.target.value)))}
+              >
+                {CINE_FPS_OPTIONS.map((fps) => (
+                  <option key={fps} value={fps}>
+                    {fps} fps
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="btn cine-btn"
+                title="Toggle Cine playback mode (Loop / Boomerang)"
+                aria-pressed={cineMode === 'boomerang'}
+                onClick={() =>
+                  setCineMode((prev) => (prev === 'loop' ? 'boomerang' : 'loop'))
+                }
+              >
+                {cineMode === 'loop' ? 'Loop' : 'Boomerang'}
+              </button>
+            </div>
             <label htmlFor="slice-slider">Slice index</label>
             <input
               id="slice-slider"
@@ -3067,6 +3339,7 @@ export function DicomWorkspace({
               max={frames.length - 1}
               value={sliceIndex}
               onChange={(e) => {
+                setCinePlaying(false);
                 void handleSliceChange(Number(e.target.value));
               }}
             />

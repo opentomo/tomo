@@ -2006,3 +2006,114 @@ dialog.upload-dialog.sql-dialog {
   --label-5: "Attempts";
   --label-6: "Details";
 }
+
+.audit-table.deid-diff-table {
+  --label-2: "Action";
+  --label-3: "Before";
+  --label-4: "After";
+}
+
+.cine-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-shrink: 0;
+}
+
+.cine-btn {
+  min-height: 30px;
+  padding: 0.2rem 0.55rem;
+  font-size: 0.78rem;
+}
+
+.cine-fps-select {
+  min-height: 30px;
+  padding: 0.2rem 0.45rem;
+  border-radius: 0.35rem;
+  border: 1px solid #475569;
+  background-color: #1e293b;
+  color: #f8fafc;
+  font: inherit;
+  font-size: 0.78rem;
+}
+
+.histogram-panel {
+  min-width: 280px;
+}
+
+.histogram-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  border: 1px solid #334155;
+  border-radius: 0.4rem;
+  margin-bottom: 0.65rem;
+}
+
+.histogram-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.45rem;
+  margin: 0;
+}
+
+.histogram-stats div {
+  background-color: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 0.35rem;
+  padding: 0.4rem 0.55rem;
+}
+
+.histogram-stats dt {
+  font-size: 0.72rem;
+  color: #cbd5e1;
+}
+
+.histogram-stats dd {
+  margin: 0.1rem 0 0;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: #f8fafc;
+}
+
+.audit-filters {
+  display: grid;
+  grid-template-columns: 2fr 1fr 1fr;
+  gap: 0.5rem;
+  margin-bottom: 0.65rem;
+}
+
+.deid-action-badge {
+  display: inline-block;
+  padding: 0.12rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  background-color: #1e293b;
+  color: #e2e8f0;
+  border: 1px solid #475569;
+}
+
+.deid-action-badge.action-removed,
+.deid-action-badge.action-remove {
+  background-color: #450a0a;
+  color: #fecaca;
+  border-color: #b91c1c;
+}
+
+.deid-action-badge.action-modified,
+.deid-action-badge.action-modify,
+.deid-action-badge.action-remapped,
+.deid-action-badge.action-shifted {
+  background-color: #422006;
+  color: #fde68a;
+  border-color: #d97706;
+}
+
+.deid-action-badge.action-retained,
+.deid-action-badge.action-retain {
+  background-color: #052e16;
+  color: #bbf7d0;
+  border-color: #15803d;
+}
