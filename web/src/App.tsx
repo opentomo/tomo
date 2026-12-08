@@ -49,6 +49,7 @@ import {
   type SqlQueryResponse,
   startCompactJob,
   startReembedJob,
+  subscribeServerEvents,
   testWebhookTarget,
   transitionWorkitemState,
   uploadDicomFiles,
@@ -260,6 +261,7 @@ export function App() {
   const [workitemStepLabel, setWorkitemStepLabel] = useState('Clinical & AI Nodule Review');
   const [workitemLabelInput, setWorkitemLabelInput] = useState('AI_TRIAGE');
   const [workitemPriority, setWorkitemPriority] = useState<UpsPriority>('HIGH');
+  const [sseConnected, setSseConnected] = useState(false);
 
   const bulkTargetSeries = useMemo<BulkTagSeriesTarget[]>(() => {
     const targets: BulkTagSeriesTarget[] = [];
@@ -347,6 +349,61 @@ export function App() {
     };
   }, [refreshData, handleApiError]);
 
+  useEffect(() => {
+    if (authRequired) {
+      setSseConnected(false);
+      return;
+    }
+    const controller = new AbortController();
+    let refreshTimer: number | null = null;
+    void subscribeServerEvents(
+      (ev) => {
+        if (
+          ev.event === 'study.ingested' ||
+          ev.event === 'sr.created' ||
+          ev.event === 'seg.imported' ||
+          ev.event === 'study.deleted' ||
+          ev.event === 'series.deleted' ||
+          ev.event === 'tags.updated' ||
+          ev.event === 'retention.completed' ||
+          ev.event === 'workitem.created' ||
+          ev.event === 'workitem.updated'
+        ) {
+          if (refreshTimer !== null) {
+            window.clearTimeout(refreshTimer);
+          }
+          refreshTimer = window.setTimeout(() => {
+            void refreshData(query, modality, searchMode, {
+              bodyPart: bodyPart || undefined,
+              studyDateFrom: studyDateFrom || undefined,
+              studyDateTo: studyDateTo || undefined,
+              tag: cohortTag || undefined,
+            }).catch(() => undefined);
+          }, 350);
+        }
+      },
+      setSseConnected,
+      controller.signal,
+    );
+    return () => {
+      if (refreshTimer !== null) {
+        window.clearTimeout(refreshTimer);
+      }
+      controller.abort();
+      setSseConnected(false);
+    };
+  }, [
+    authRequired,
+    query,
+    modality,
+    searchMode,
+    bodyPart,
+    studyDateFrom,
+    studyDateTo,
+    cohortTag,
+    refreshData,
+  ]);
+
   // Progressive fallback for browsers without native <dialog closedby="any">
   useEffect(() => {
     if ('closedBy' in HTMLDialogElement.prototype) return;
@@ -361,6 +418,8 @@ export function App() {
       routeDialogRef.current,
       sqlDialogRef.current,
       shortcutsDialogRef.current,
+      niftiDialogRef.current,
+      worklistDialogRef.current,
     ].filter((d): d is HTMLDialogElement => d !== null);
     if (dialogs.length === 0) return;
 
@@ -1541,6 +1600,9 @@ export function App() {
             {activeJobCount > 0 && (
               <span className="pill pill-warn">Jobs: {activeJobCount} active</span>
             )}
+            <span className="pill" aria-live="polite" title="Real-time SSE event stream status">
+              {sseConnected ? 'Live' : 'Offline'}
+            </span>
           </div>
         </div>
 
@@ -2247,6 +2309,18 @@ export function App() {
                   onChange={() => setExportFormat('json')}
                 />
                 <label htmlFor="export-fmt-json">JSON</label>
+              </span>
+              <span className="radio-option">
+                <input
+                  id="export-fmt-parquet"
+                  name="format"
+                  type="radio"
+                  value="parquet"
+                  className="radio-input"
+                  checked={exportFormat === 'parquet'}
+                  onChange={() => setExportFormat('parquet')}
+                />
+                <label htmlFor="export-fmt-parquet">Apache Parquet (.parquet)</label>
               </span>
             </div>
           </fieldset>

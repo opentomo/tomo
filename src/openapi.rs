@@ -128,18 +128,34 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/events",
+        json!({
+            "get": op(
+                "Stream live server-sent events (SSE) for ingests, tags, SR/SEG creation, jobs, and worklist updates",
+                "read",
+                &["Operations"],
+                Some(json!({
+                    "parameters": [
+                        { "name": "topics", "in": "query", "required": false, "schema": { "type": "string" } }
+                    ]
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/datasets/versions",
         json!({ "get": op("List committed Lance dataset snapshot versions for time-travel", "read", &["Lakehouse"], None) }),
     );
     add_path(
         &mut paths,
         "/api/export/series",
-        json!({ "get": op("Export filtered dicom_series cohort metadata (CSV, NDJSON, JSON)", "read", &["Lakehouse"], None) }),
+        json!({ "get": op("Export filtered dicom_series cohort metadata (CSV, NDJSON, JSON, Parquet)", "read", &["Lakehouse"], None) }),
     );
     add_path(
         &mut paths,
         "/api/export/frames",
-        json!({ "get": op("Export filtered dicom_frames cohort metadata (CSV, NDJSON, JSON)", "read", &["Lakehouse"], None) }),
+        json!({ "get": op("Export filtered dicom_frames cohort metadata (CSV, NDJSON, JSON, Parquet)", "read", &["Lakehouse"], None) }),
     );
     add_path(
         &mut paths,

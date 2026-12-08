@@ -34,8 +34,8 @@ use dicom_lance::dimse::{
 };
 use dicom_lance::embedding::{rrf_fuse, Embedder, LocalMultimodalEmbedder};
 use dicom_lance::export::{
-    escape_csv_field, format_cohort_ndjson, format_series_cohort_csv, negotiate_cohort_format,
-    parse_csv_records_rfc4180, parse_csv_row_rfc4180, CohortFormat,
+    escape_csv_field, format_cohort_ndjson, format_series_cohort_csv, format_series_cohort_parquet,
+    negotiate_cohort_format, parse_csv_records_rfc4180, parse_csv_row_rfc4180, CohortFormat,
 };
 use dicom_lance::fhir::{dicom_date_to_fhir, match_fhir_date_param};
 use dicom_lance::jobs::{JobCancelError, JobKind, JobManager, JobStatus};
@@ -3610,4 +3610,55 @@ fn pbt_ups_worklist_state_invariants(tc: TestCase) {
     let dcm = workitem_to_dicom_json(&done);
     let reparsed = parse_create_ups_payload(&dcm, None).unwrap();
     assert_eq!(reparsed.study_instance_uid.as_deref(), Some(study_uid.as_str()));
+}
+
+#[hegel::test(test_cases = 20)]
+fn pbt_parquet_cohort_export_roundtrip(tc: TestCase) {
+    assert_eq!(
+        negotiate_cohort_format(Some("parquet"), None).unwrap(),
+        CohortFormat::Parquet
+    );
+    assert_eq!(
+        negotiate_cohort_format(None, Some("application/vnd.apache.parquet")).unwrap(),
+        CohortFormat::Parquet
+    );
+    let mod_code = tc.draw(gs::sampled_from(&["CT", "MR", "US"]));
+    let frames = tc.draw(gs::integers::<i32>().min_value(1).max_value(256));
+    let rows = vec![SeriesSummary {
+        study_instance_uid: "1.2.826.0.1.3680043.10.5432.1".to_string(),
+        series_instance_uid: "1.2.826.0.1.3680043.10.5432.1.1".to_string(),
+        patient_id: "PAT-PBT".to_string(),
+        patient_name: "Test^Patient".to_string(),
+        accession_number: "ACC-1".to_string(),
+        study_date: "20261206".to_string(),
+        study_description: "Parquet Test".to_string(),
+        modality: mod_code.to_string(),
+        body_part_examined: "CHEST".to_string(),
+        series_number: 1,
+        series_description: "Series 1".to_string(),
+        instance_count: frames,
+        frame_count: frames,
+        rows: 64,
+        columns: 64,
+        spacing_x_mm: 1.0,
+        spacing_y_mm: 1.0,
+        spacing_z_mm: 2.0,
+        window_center_default: 40.0,
+        window_width_default: 400.0,
+        is_volumetric: frames > 1,
+        sr_text: String::new(),
+        cohort_tags: vec!["pbt".to_string()],
+        thumbnail_url: None,
+        score: None,
+    }];
+    let pq = format_series_cohort_parquet(&rows).unwrap();
+    assert_eq!(&pq[..4], b"PAR1");
+    let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+        Bytes::from(pq),
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+    let batches: Vec<arrow_array::RecordBatch> = reader.collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
 }

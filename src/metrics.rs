@@ -32,6 +32,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
         "/metrics" => "/metrics",
         "/api/openapi.json" => "/api/openapi.json",
         "/api/docs" => "/api/docs",
+        "/api/events" => "/api/events",
         "/api/stats" => "/api/stats",
         "/api/audit" => "/api/audit",
         "/api/deid/preview" => "/api/deid/preview",
@@ -227,6 +228,18 @@ impl Drop for ActiveJobGuard {
     }
 }
 
+pub struct SseClientGuard {
+    metrics: Arc<AppMetrics>,
+}
+
+impl Drop for SseClientGuard {
+    fn drop(&mut self) {
+        self.metrics
+            .sse_clients_active
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug)]
 pub struct AppMetrics {
     started_at: Instant,
@@ -258,6 +271,8 @@ pub struct AppMetrics {
     fhir_requests_total: AtomicU64,
     ups_counts: [AtomicU64; 4],
     ups_transitions_total: RwLock<BTreeMap<(&'static str, &'static str), u64>>,
+    sse_clients_active: AtomicI64,
+    sse_events_sent_total: AtomicU64,
 }
 
 impl Default for AppMetrics {
@@ -303,6 +318,8 @@ impl AppMetrics {
                 AtomicU64::new(0),
             ],
             ups_transitions_total: RwLock::new(BTreeMap::new()),
+            sse_clients_active: AtomicI64::new(0),
+            sse_events_sent_total: AtomicU64::new(0),
         }
     }
 
@@ -447,6 +464,17 @@ impl AppMetrics {
         if let Ok(mut map) = self.ups_transitions_total.write() {
             *map.entry((from, to)).or_insert(0) += 1;
         }
+    }
+
+    pub fn enter_sse_client(self: &Arc<Self>) -> SseClientGuard {
+        self.sse_clients_active.fetch_add(1, Ordering::Relaxed);
+        SseClientGuard {
+            metrics: Arc::clone(self),
+        }
+    }
+
+    pub fn record_sse_event_sent(&self) {
+        self.sse_events_sent_total.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Renders all counters, gauges, and latency histograms in Prometheus text exposition format (`0.0.4`).
@@ -813,6 +841,28 @@ impl AppMetrics {
                 );
             }
         }
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_sse_clients_active Currently connected SSE /api/events stream subscribers."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_sse_clients_active gauge");
+        let _ = writeln!(
+            out,
+            "dicom_lance_sse_clients_active {}",
+            self.sse_clients_active.load(Ordering::Relaxed).max(0)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_sse_events_sent_total Total live server-sent events published to EventHub."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_sse_events_sent_total counter");
+        let _ = writeln!(
+            out,
+            "dicom_lance_sse_events_sent_total {}",
+            self.sse_events_sent_total.load(Ordering::Relaxed)
+        );
 
         if let Some(st) = stats {
             let _ = writeln!(

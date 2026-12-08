@@ -1,11 +1,12 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path as AxumPath, Query, State};
@@ -15,6 +16,7 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Extension;
@@ -41,9 +43,10 @@ use crate::dicom_ingest::{
     decode_query_image_to_frame, parse_dicom_instances, parse_dicom_instances_with_deid,
     IngestError, MAX_QUERY_IMAGE_BYTES,
 };
+use crate::events::EventHub;
 use crate::export::{
-    format_cohort_ndjson, format_frames_cohort_csv, format_series_cohort_csv,
-    negotiate_cohort_format, CohortFormat,
+    format_cohort_ndjson, format_frames_cohort_csv, format_frames_cohort_parquet,
+    format_series_cohort_csv, format_series_cohort_parquet, negotiate_cohort_format, CohortFormat,
 };
 use crate::fhir::{
     build_capability_statement, build_diagnostic_report, build_imaging_study,
@@ -172,6 +175,7 @@ pub struct AppState {
     pub audit: Arc<AuditSink>,
     pub webhooks: Arc<WebhookDispatcher>,
     pub worklist: Arc<UpsWorklist>,
+    pub events: Arc<EventHub>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -674,6 +678,7 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
         )
         .unwrap_or_else(|e| panic!("failed to initialize UPS-RS worklist: {e}")),
     );
+    let events = Arc::new(EventHub::new(Arc::clone(&metrics)));
     let state = AppState {
         store,
         config: config_arc,
@@ -683,10 +688,12 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
         audit,
         webhooks,
         worklist,
+        events,
     };
 
     let protected_router = Router::new()
         .route("/metrics", get(get_metrics))
+        .route("/api/events", get(stream_server_events))
         .route("/api/openapi.json", get(get_openapi))
         .route("/api/stats", get(get_stats))
         .route("/api/audit", get(get_audit))
@@ -910,6 +917,98 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
             axum::http::header::HeaderName::from_static("cross-origin-resource-policy"),
             corp_value,
         ))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct EventsQuery {
+    topics: Option<String>,
+}
+
+fn emit_domain_event(state: &AppState, event: &str, payload: serde_json::Value) {
+    state.events.publish(event, payload.clone());
+    state.webhooks.dispatch_event(event, payload);
+}
+
+async fn stream_server_events(
+    State(state): State<AppState>,
+    Query(query): Query<EventsQuery>,
+) -> Response {
+    let topics: Option<HashSet<String>> = query
+        .topics
+        .as_deref()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect::<HashSet<_>>()
+        })
+        .filter(|set| !set.is_empty());
+    let topics_list: Vec<String> = topics
+        .as_ref()
+        .map(|s| s.iter().cloned().collect())
+        .unwrap_or_default();
+
+    let rx = state.events.subscribe();
+    let guard = state.metrics.enter_sse_client();
+
+    let event_stream = futures::stream::unfold(
+        (rx, guard, topics, topics_list, false),
+        |(mut rx, guard, topics, topics_list, mut sent_connected)| async move {
+            if !sent_connected {
+                sent_connected = true;
+                let init_payload = serde_json::json!({
+                    "ok": true,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "topics": topics_list,
+                })
+                .to_string();
+                let ev = Event::default().event("connected").data(init_payload);
+                return Some((Ok::<Event, Infallible>(ev), (rx, guard, topics, topics_list, sent_connected)));
+            }
+
+            loop {
+                match rx.recv().await {
+                    Ok(server_ev) => {
+                        if let Some(allowed) = &topics {
+                            if !allowed.contains(&server_ev.event.to_ascii_lowercase()) {
+                                continue;
+                            }
+                        }
+                        let data = serde_json::to_string(&server_ev).unwrap_or_else(|_| "{}".to_string());
+                        let ev = Event::default()
+                            .id(server_ev.id.to_string())
+                            .event(server_ev.event)
+                            .data(data);
+                        return Some((Ok(ev), (rx, guard, topics, topics_list, sent_connected)));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        let ev = Event::default()
+                            .event("lagged")
+                            .data(serde_json::json!({ "skipped": skipped }).to_string());
+                        return Some((Ok(ev), (rx, guard, topics, topics_list, sent_connected)));
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        drop(guard);
+                        return None;
+                    }
+                }
+            }
+        },
+    );
+
+    let sse = Sse::new(event_stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    );
+    let mut resp = sse.into_response();
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp.headers_mut().insert(
+        axum::http::header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    resp
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -1211,12 +1310,14 @@ async fn export_series_cohort(
     }
 
     let payload = match format {
-        CohortFormat::Csv => format_series_cohort_csv(&rows),
-        CohortFormat::Ndjson => {
-            format_cohort_ndjson(&rows).map_err(|e| ApiError::BadRequest(e.to_string()))?
-        }
-        CohortFormat::Json => {
-            serde_json::to_string(&rows).map_err(|e| ApiError::BadRequest(e.to_string()))?
+        CohortFormat::Csv => format_series_cohort_csv(&rows).into_bytes(),
+        CohortFormat::Ndjson => format_cohort_ndjson(&rows)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?
+            .into_bytes(),
+        CohortFormat::Json => serde_json::to_vec(&rows)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?,
+        CohortFormat::Parquet => {
+            format_series_cohort_parquet(&rows).map_err(ApiError::BadRequest)?
         }
     };
 
@@ -1272,12 +1373,14 @@ async fn export_frames_cohort(
         .await?;
 
     let payload = match format {
-        CohortFormat::Csv => format_frames_cohort_csv(&rows),
-        CohortFormat::Ndjson => {
-            format_cohort_ndjson(&rows).map_err(|e| ApiError::BadRequest(e.to_string()))?
-        }
-        CohortFormat::Json => {
-            serde_json::to_string(&rows).map_err(|e| ApiError::BadRequest(e.to_string()))?
+        CohortFormat::Csv => format_frames_cohort_csv(&rows).into_bytes(),
+        CohortFormat::Ndjson => format_cohort_ndjson(&rows)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?
+            .into_bytes(),
+        CohortFormat::Json => serde_json::to_vec(&rows)
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?,
+        CohortFormat::Parquet => {
+            format_frames_cohort_parquet(&rows).map_err(ApiError::BadRequest)?
         }
     };
 
@@ -1352,7 +1455,7 @@ async fn delete_study(
             "frames_deleted": report.frames_deleted,
         }),
     );
-    state.webhooks.dispatch_event(
+    emit_domain_event(&state, 
         "study.deleted",
         serde_json::json!({
             "study_instance_uid": report.study_instance_uid,
@@ -1387,7 +1490,7 @@ async fn delete_series(
             "frames_deleted": report.frames_deleted,
         }),
     );
-    state.webhooks.dispatch_event(
+    emit_domain_event(&state, 
         "series.deleted",
         serde_json::json!({
             "study_instance_uid": report.study_instance_uid,
@@ -1855,7 +1958,7 @@ async fn run_retention_policy(
         }),
     );
     if !report.dry_run {
-        state.webhooks.dispatch_event(
+        emit_domain_event(&state, 
             "retention.completed",
             serde_json::json!({
                 "cutoff_date": report.cutoff_date,
@@ -2192,6 +2295,14 @@ async fn update_series_tags(
             "tags": tags,
         }),
     );
+    state.events.publish(
+        "tags.updated",
+        serde_json::json!({
+            "study_instance_uid": study,
+            "series_instance_uid": series,
+            "tags": tags,
+        }),
+    );
     Ok(Json(UpdateSeriesTagsResponse {
         study_instance_uid: study,
         series_instance_uid: series,
@@ -2223,6 +2334,15 @@ async fn bulk_update_series_tags(
             "series_matched": report.series_matched,
             "series_updated": report.series_updated,
             "series_missing": report.series_missing,
+            "series_version": report.series_version,
+            "added_tags": report.added_tags,
+            "removed_tags": report.removed_tags,
+        }),
+    );
+    state.events.publish(
+        "tags.updated",
+        serde_json::json!({
+            "series_updated": report.series_updated,
             "series_version": report.series_version,
             "added_tags": report.added_tags,
             "removed_tags": report.removed_tags,
@@ -2687,7 +2807,7 @@ async fn import_nifti_segmentation(
             "seg_frames_written": result.seg_frames_written,
         }),
     );
-    state.webhooks.dispatch_event(
+    emit_domain_event(&state, 
         "seg.imported",
         serde_json::json!({
             "study_instance_uid": study,
@@ -2763,7 +2883,7 @@ async fn create_measurement_sr(
             "frames_ingested": report.frames_ingested,
         }),
     );
-    state.webhooks.dispatch_event(
+    emit_domain_event(&state, 
         "sr.created",
         serde_json::json!({
             "study_instance_uid": generated.study_instance_uid,
@@ -2863,7 +2983,7 @@ async fn seed_phantoms(
             "frames": report.frames_ingested,
         }),
     );
-    state.webhooks.dispatch_event(
+    emit_domain_event(&state, 
         "study.ingested",
         serde_json::json!({
             "source": "seed_phantoms",
@@ -2930,7 +3050,7 @@ async fn ingest_upload(
             "frames": report.frames_ingested,
         }),
     );
-    state.webhooks.dispatch_event(
+    emit_domain_event(&state, 
         "study.ingested",
         serde_json::json!({
             "source": "upload",
@@ -3048,7 +3168,7 @@ async fn ingest_directory(
             "frames": report.frames_ingested,
         }),
     );
-    state.webhooks.dispatch_event(
+    emit_domain_event(&state, 
         "study.ingested",
         serde_json::json!({
             "source": "directory",
@@ -3212,7 +3332,7 @@ async fn stow_studies(
             "frames": report.frames_ingested,
         }),
     );
-    state.webhooks.dispatch_event(
+    emit_domain_event(&state, 
         "study.ingested",
         serde_json::json!({
             "source": "stow_rs",
@@ -4346,7 +4466,8 @@ async fn auto_enqueue_ups_after_ingest(state: &AppState, study_uids: &[String]) 
         if let Ok(rows) = state.store.query_series_rows(Some(study_uid), None, None).await {
             let created = state.worklist.auto_enqueue_for_series_rows(&rows);
             for item in created {
-                state.webhooks.dispatch_event(
+                emit_domain_event(
+                    state,
                     "workitem.created",
                     serde_json::json!({
                         "workitem_uid": item.workitem_uid,
@@ -4637,7 +4758,8 @@ fn record_ups_created_audit_and_webhook(
             "worklist_label": item.worklist_label,
         }),
     );
-    state.webhooks.dispatch_event(
+    emit_domain_event(
+        state,
         "workitem.created",
         serde_json::json!({
             "workitem_uid": item.workitem_uid,
@@ -4666,7 +4788,8 @@ fn record_ups_updated_audit_and_webhook(
             "study_instance_uid": item.study_instance_uid,
         }),
     );
-    state.webhooks.dispatch_event(
+    emit_domain_event(
+        state,
         "workitem.updated",
         serde_json::json!({
             "workitem_uid": item.workitem_uid,

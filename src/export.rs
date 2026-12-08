@@ -1,6 +1,12 @@
 use std::cmp::Ordering;
 use std::fmt::Write;
+use std::sync::Arc;
 
+use arrow_array::{BooleanArray, Float64Array, Int32Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use parquet::arrow::ArrowWriter;
+use parquet::basic::Compression;
+use parquet::file::properties::WriterProperties;
 use serde::Serialize;
 
 use crate::codecs::{split_quoted_aware, unquote};
@@ -11,6 +17,7 @@ pub enum CohortFormat {
     Csv,
     Ndjson,
     Json,
+    Parquet,
 }
 
 impl CohortFormat {
@@ -19,6 +26,7 @@ impl CohortFormat {
             Self::Csv => "csv",
             Self::Ndjson => "ndjson",
             Self::Json => "json",
+            Self::Parquet => "parquet",
         }
     }
 
@@ -31,6 +39,7 @@ impl CohortFormat {
             Self::Csv => "text/csv; charset=utf-8",
             Self::Ndjson => "application/x-ndjson; charset=utf-8",
             Self::Json => "application/json",
+            Self::Parquet => "application/vnd.apache.parquet",
         }
     }
 }
@@ -45,8 +54,9 @@ pub fn negotiate_cohort_format(
             "csv" => Ok(CohortFormat::Csv),
             "ndjson" | "jsonl" => Ok(CohortFormat::Ndjson),
             "json" => Ok(CohortFormat::Json),
+            "parquet" | "pq" => Ok(CohortFormat::Parquet),
             other => Err(format!(
-                "unsupported export format {other:?}; supported formats: csv, ndjson, json"
+                "unsupported export format {other:?}; supported formats: csv, ndjson, json, parquet"
             )),
         };
     }
@@ -90,6 +100,9 @@ pub fn negotiate_cohort_format(
                 Some((2u8, CohortFormat::Ndjson))
             }
             "application/json" => Some((2u8, CohortFormat::Json)),
+            "application/vnd.apache.parquet" | "application/x-parquet" | "application/parquet" => {
+                Some((2u8, CohortFormat::Parquet))
+            }
             "*/*" | "text/*" | "application/*" => Some((0u8, CohortFormat::Csv)),
             _ => None,
         };
@@ -111,7 +124,7 @@ pub fn negotiate_cohort_format(
     }
 
     best.map(|(_, _, _, fmt)| fmt).ok_or_else(|| {
-        format!("unsupported Accept header {raw_accept:?} for cohort export; supported: text/csv, application/x-ndjson, application/json")
+        format!("unsupported Accept header {raw_accept:?} for cohort export; supported: text/csv, application/x-ndjson, application/json, application/vnd.apache.parquet")
     })
 }
 
@@ -324,4 +337,206 @@ pub fn format_cohort_ndjson<T: Serialize>(rows: &[T]) -> Result<String, serde_js
         let _ = writeln!(out, "{json}");
     }
     Ok(out)
+}
+
+fn write_parquet_batch(batch: &RecordBatch) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let props = WriterProperties::builder()
+        .set_compression(Compression::SNAPPY)
+        .build();
+    let mut writer = ArrowWriter::try_new(&mut buf, batch.schema(), Some(props))
+        .map_err(|e| format!("parquet writer init error: {e}"))?;
+    writer
+        .write(batch)
+        .map_err(|e| format!("parquet write error: {e}"))?;
+    writer
+        .close()
+        .map_err(|e| format!("parquet close error: {e}"))?;
+    Ok(buf)
+}
+
+/// Encodes `SeriesSummary` rows into a Snappy-compressed Apache Parquet byte stream (zero pixel blob I/O).
+pub fn format_series_cohort_parquet(rows: &[SeriesSummary]) -> Result<Vec<u8>, String> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("study_instance_uid", DataType::Utf8, false),
+        Field::new("series_instance_uid", DataType::Utf8, false),
+        Field::new("patient_id", DataType::Utf8, false),
+        Field::new("patient_name", DataType::Utf8, false),
+        Field::new("accession_number", DataType::Utf8, false),
+        Field::new("study_date", DataType::Utf8, false),
+        Field::new("study_description", DataType::Utf8, false),
+        Field::new("modality", DataType::Utf8, false),
+        Field::new("series_number", DataType::Int32, false),
+        Field::new("series_description", DataType::Utf8, false),
+        Field::new("body_part_examined", DataType::Utf8, false),
+        Field::new("instance_count", DataType::Int32, false),
+        Field::new("frame_count", DataType::Int32, false),
+        Field::new("rows", DataType::Int32, false),
+        Field::new("columns", DataType::Int32, false),
+        Field::new("spacing_x_mm", DataType::Float64, false),
+        Field::new("spacing_y_mm", DataType::Float64, false),
+        Field::new("spacing_z_mm", DataType::Float64, false),
+        Field::new("window_center_default", DataType::Float64, false),
+        Field::new("window_width_default", DataType::Float64, false),
+        Field::new("is_volumetric", DataType::Boolean, false),
+        Field::new("sr_text", DataType::Utf8, false),
+        Field::new("cohort_tags", DataType::Utf8, false),
+    ]));
+
+    let cohort_tags: Vec<String> = rows.iter().map(|r| r.cohort_tags.join(";")).collect();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.study_instance_uid.as_str()))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.series_instance_uid.as_str()))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.patient_id.as_str()))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.patient_name.as_str()))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.accession_number.as_str()))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.study_date.as_str()))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.study_description.as_str()))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.modality.as_str()))),
+            Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.series_number))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.series_description.as_str()))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.body_part_examined.as_str()))),
+            Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.instance_count))),
+            Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.frame_count))),
+            Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.rows))),
+            Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.columns))),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.spacing_x_mm))),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.spacing_y_mm))),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.spacing_z_mm))),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.window_center_default))),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.window_width_default))),
+            Arc::new(BooleanArray::from(rows.iter().map(|r| r.is_volumetric).collect::<Vec<_>>())),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.sr_text.as_str()))),
+            Arc::new(StringArray::from_iter_values(cohort_tags.iter().map(String::as_str))),
+        ],
+    )
+    .map_err(|e| format!("series parquet batch error: {e}"))?;
+
+    write_parquet_batch(&batch)
+}
+
+/// Encodes `FrameCohortRow` slices into a Snappy-compressed Apache Parquet byte stream (zero pixel data).
+pub fn format_frames_cohort_parquet(rows: &[FrameCohortRow]) -> Result<Vec<u8>, String> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("study_instance_uid", DataType::Utf8, false),
+        Field::new("series_instance_uid", DataType::Utf8, false),
+        Field::new("sop_instance_uid", DataType::Utf8, false),
+        Field::new("sop_class_uid", DataType::Utf8, false),
+        Field::new("modality", DataType::Utf8, false),
+        Field::new("patient_id", DataType::Utf8, false),
+        Field::new("patient_name", DataType::Utf8, false),
+        Field::new("study_date", DataType::Utf8, false),
+        Field::new("series_description", DataType::Utf8, false),
+        Field::new("instance_number", DataType::Int32, false),
+        Field::new("frame_number", DataType::Int32, false),
+        Field::new("slice_sort_index", DataType::Int32, false),
+        Field::new("rows", DataType::Int32, false),
+        Field::new("columns", DataType::Int32, false),
+        Field::new("samples_per_pixel", DataType::Int32, false),
+        Field::new("bits_allocated", DataType::Int32, false),
+        Field::new("pixel_representation", DataType::Int32, false),
+        Field::new("photometric_interpretation", DataType::Utf8, false),
+        Field::new("transfer_syntax_uid", DataType::Utf8, false),
+        Field::new("rescale_slope", DataType::Float64, false),
+        Field::new("rescale_intercept", DataType::Float64, false),
+        Field::new("window_center", DataType::Float64, false),
+        Field::new("window_width", DataType::Float64, false),
+        Field::new("slice_location", DataType::Float64, false),
+        Field::new("slice_thickness", DataType::Float64, false),
+        Field::new("pixel_spacing_row_mm", DataType::Float64, false),
+        Field::new("pixel_spacing_col_mm", DataType::Float64, false),
+        Field::new("ipp_x", DataType::Float64, false),
+        Field::new("ipp_y", DataType::Float64, false),
+        Field::new("ipp_z", DataType::Float64, false),
+    ]));
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.study_instance_uid.as_str()))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.series_instance_uid.as_str()))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.sop_instance_uid.as_str()))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.sop_class_uid.as_str()))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.modality.as_str()))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.patient_id.as_str()))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.patient_name.as_str()))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.study_date.as_str()))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.series_description.as_str()))),
+            Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.instance_number))),
+            Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.frame_number))),
+            Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.slice_sort_index))),
+            Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.rows))),
+            Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.columns))),
+            Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.samples_per_pixel))),
+            Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.bits_allocated))),
+            Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.pixel_representation))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.photometric_interpretation.as_str()))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.transfer_syntax_uid.as_str()))),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.rescale_slope))),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.rescale_intercept))),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.window_center))),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.window_width))),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.slice_location))),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.slice_thickness))),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.pixel_spacing_row_mm))),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.pixel_spacing_col_mm))),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.ipp_x))),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.ipp_y))),
+            Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.ipp_z))),
+        ],
+    )
+    .map_err(|e| format!("frames parquet batch error: {e}"))?;
+
+    write_parquet_batch(&batch)
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    use super::*;
+
+    #[test]
+    fn parquet_series_export_encodes_readable_snappy_file() {
+        let rows = vec![SeriesSummary {
+            study_instance_uid: "1.2.3".to_string(),
+            series_instance_uid: "1.2.3.1".to_string(),
+            patient_id: "PAT-1".to_string(),
+            patient_name: "Rivera^Elena".to_string(),
+            accession_number: "ACC-1".to_string(),
+            study_date: "20261206".to_string(),
+            study_description: "CT Chest".to_string(),
+            modality: "CT".to_string(),
+            body_part_examined: "CHEST".to_string(),
+            series_number: 1,
+            series_description: "Axial Lung".to_string(),
+            instance_count: 64,
+            frame_count: 64,
+            rows: 192,
+            columns: 192,
+            spacing_x_mm: 1.25,
+            spacing_y_mm: 1.25,
+            spacing_z_mm: 2.5,
+            window_center_default: -600.0,
+            window_width_default: 1500.0,
+            is_volumetric: true,
+            sr_text: String::new(),
+            cohort_tags: vec!["baseline".to_string()],
+            thumbnail_url: None,
+            score: None,
+        }];
+
+        let bytes = format_series_cohort_parquet(&rows).expect("encode series parquet");
+        assert_eq!(&bytes[..4], b"PAR1");
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        let batches: Vec<RecordBatch> = reader.collect::<Result<Vec<_>, _>>().unwrap();
+        let total: usize = batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total, 1);
+    }
 }

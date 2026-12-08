@@ -252,7 +252,7 @@ export interface DatasetVersionsReport {
 }
 
 export type CohortScope = 'series' | 'frames';
-export type CohortExportFormat = 'csv' | 'ndjson' | 'json';
+export type CohortExportFormat = 'csv' | 'ndjson' | 'json' | 'parquet';
 
 export interface CohortExportOptions {
   scope: CohortScope;
@@ -1492,4 +1492,109 @@ export async function deleteWorkitem(workitemUid: string): Promise<UpsWorkitem> 
     throw new Error(`Workitem delete failed (${res.status}): ${raw}`);
   }
   return (await res.json()) as UpsWorkitem;
+}
+
+export interface LiveServerEvent {
+  id?: string;
+  event: string;
+  data: Record<string, unknown>;
+}
+
+/**
+ * Streams authenticated Server-Sent Events from `GET /api/events` using `fetch`
+ * (compatible with RAM-only Bearer tokens and Zero Browser Storage).
+ */
+export async function subscribeServerEvents(
+  onEvent: (ev: LiveServerEvent) => void,
+  onStatus: (connected: boolean) => void,
+  signal: AbortSignal,
+): Promise<void> {
+  let attempt = 0;
+  while (!signal.aborted) {
+    try {
+      const res = await apiFetch('/api/events', {
+        headers: { Accept: 'text/event-stream' },
+        signal,
+      });
+      if (res.status === 401 || res.status === 403) {
+        onStatus(false);
+        return;
+      }
+      if (!res.ok || !res.body) {
+        onStatus(false);
+        throw new Error(`SSE HTTP ${res.status}`);
+      }
+      onStatus(true);
+      attempt = 0;
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (!signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+
+        let splitIdx = buffer.indexOf('\n\n');
+        while (splitIdx !== -1) {
+          const rawBlock = buffer.slice(0, splitIdx);
+          buffer = buffer.slice(splitIdx + 2);
+
+          let evName = 'message';
+          let evId: string | undefined;
+          const dataLines: string[] = [];
+          for (const line of rawBlock.split('\n')) {
+            if (!line || line.startsWith(':')) continue;
+            if (line.startsWith('event:')) {
+              evName = line.slice(6).trim();
+            } else if (line.startsWith('id:')) {
+              evId = line.slice(3).trim();
+            } else if (line.startsWith('data:')) {
+              dataLines.push(line.slice(5).trim());
+            }
+          }
+          if (dataLines.length > 0) {
+            const rawData = dataLines.join('\n');
+            let parsed: Record<string, unknown> = {};
+            try {
+              const j = JSON.parse(rawData) as unknown;
+              if (j && typeof j === 'object' && !Array.isArray(j)) {
+                parsed = j as Record<string, unknown>;
+              }
+            } catch {
+              parsed = { raw: rawData };
+            }
+            onEvent({ id: evId, event: evName, data: parsed });
+          }
+
+          splitIdx = buffer.indexOf('\n\n');
+        }
+      }
+    } catch {
+      if (signal.aborted) {
+        onStatus(false);
+        return;
+      }
+      onStatus(false);
+    }
+
+    if (signal.aborted) {
+      onStatus(false);
+      return;
+    }
+    const backoffMs = Math.min(10000, 1500 * Math.pow(2, Math.min(attempt, 3)));
+    attempt += 1;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, backoffMs);
+      signal.addEventListener(
+        'abort',
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        { once: true },
+      );
+    });
+  }
 }

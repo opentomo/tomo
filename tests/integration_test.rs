@@ -38,6 +38,7 @@ use dicom_lance::phantom::{
     generate_phantom_dicom_files, CT_DIM, CT_SEG_FRAMES, CT_SEG_SERIES_UID, CT_SERIES_UID,
     CT_SLICES, CT_SR_SERIES_UID, CT_STUDY_UID, MR_SERIES_UID, MR_SLICES, MR_STUDY_UID,
 };
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use dicom_lance::schema::{FrameRecord, SeriesRecord, EMBEDDING_DIM};
 use dicom_lance::seg::{rgb_to_dicom_cielab, SEGMENTATION_STORAGE_UID};
 use dicom_lance::store::{
@@ -9502,4 +9503,162 @@ async fn test_ups_rs_worklist_lifecycle_auto_enqueue_and_rbac() {
             .unwrap();
     assert!(metrics_text.contains("dicom_lance_ups_workitems{state=\"SCHEDULED\"} 2"));
     assert!(metrics_text.contains("dicom_lance_ups_transitions_total"));
+}
+
+#[tokio::test]
+async fn test_parquet_cohort_export_and_live_sse_events() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DicomLanceStore::new(temp_dir.path().to_path_buf()));
+    seed_phantoms_into_store(&store).await.unwrap();
+
+    let metrics = Arc::new(AppMetrics::new());
+    let cfg = ServerConfig {
+        read_tokens: vec!["sse-read".to_string()],
+        annotate_tokens: vec!["sse-ann".to_string()],
+        ..ServerConfig::default()
+    };
+    let app = build_router_with_metrics(store, None, cfg, Arc::clone(&metrics));
+
+    // 1. Export series & frames as Apache Parquet (?format=parquet and Accept header)
+    let pq_series_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/export/series?format=parquet")
+                .header(header::AUTHORIZATION, "Bearer sse-read")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pq_series_res.status(), StatusCode::OK);
+    assert_eq!(
+        pq_series_res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(""),
+        "application/vnd.apache.parquet"
+    );
+    let pq_series_bytes = pq_series_res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&pq_series_bytes[..4], b"PAR1");
+    let series_reader = ParquetRecordBatchReaderBuilder::try_new(pq_series_bytes)
+        .unwrap()
+        .build()
+        .unwrap();
+    let series_rows: usize = series_reader
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .iter()
+        .map(|b| b.num_rows())
+        .sum();
+    assert_eq!(series_rows, 4);
+
+    let pq_frames_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/export/frames?limit=10")
+                .header(header::AUTHORIZATION, "Bearer sse-read")
+                .header(header::ACCEPT, "application/vnd.apache.parquet")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pq_frames_res.status(), StatusCode::OK);
+    let pq_frames_bytes = pq_frames_res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&pq_frames_bytes[..4], b"PAR1");
+    let frames_reader = ParquetRecordBatchReaderBuilder::try_new(pq_frames_bytes)
+        .unwrap()
+        .build()
+        .unwrap();
+    let frames_rows: usize = frames_reader
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .iter()
+        .map(|b| b.num_rows())
+        .sum();
+    assert_eq!(frames_rows, 10);
+
+    // 2. Unauthenticated SSE /api/events returns 401
+    let unauth_sse = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/events")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_sse.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Authenticated live SSE stream over TCP receives connected + live mutation event
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let sse_resp = client
+        .get(format!("http://{addr}/api/events"))
+        .header("Authorization", "Bearer sse-read")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+    let mut sse_resp = sse_resp;
+
+    // First chunk is immediate `event: connected`
+    let first_chunk = tokio::time::timeout(std::time::Duration::from_secs(5), sse_resp.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let first_text = String::from_utf8_lossy(&first_chunk);
+    assert!(
+        first_text.contains("event: connected"),
+        "expected connected SSE frame, got: {first_text}"
+    );
+
+    // Trigger cohort tag mutation and assert SSE client receives `event: tags.updated`
+    let tag_res = client
+        .put(format!(
+            "http://{addr}/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/tags"
+        ))
+        .header("Authorization", "Bearer sse-ann")
+        .json(&serde_json::json!({ "tags": ["sse-live"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tag_res.status(), reqwest::StatusCode::OK);
+
+    let second_chunk = tokio::time::timeout(std::time::Duration::from_secs(5), sse_resp.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let second_text = String::from_utf8_lossy(&second_chunk);
+    assert!(
+        second_text.contains("event: tags.updated") && second_text.contains("sse-live"),
+        "expected tags.updated SSE frame, got: {second_text}"
+    );
+
+    // Check active SSE gauge before & after drop + metrics counter
+    let metrics_mid = client
+        .get(format!("http://{addr}/metrics"))
+        .header("Authorization", "Bearer sse-read")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_mid.contains("dicom_lance_sse_clients_active 1"));
+    assert!(metrics_mid.contains("dicom_lance_sse_events_sent_total 1"));
+
+    drop(sse_resp);
+    server_handle.abort();
 }

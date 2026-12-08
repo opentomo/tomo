@@ -7,6 +7,7 @@ pub mod deid;
 pub mod dicom_ingest;
 pub mod dimse;
 pub mod embedding;
+pub mod events;
 pub mod export;
 pub mod fhir;
 pub mod jobs;

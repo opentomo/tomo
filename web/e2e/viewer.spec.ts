@@ -456,6 +456,17 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
       }),
     );
 
+    await page.route('**/api/events*', (route) =>
+      route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        },
+        body: 'event: connected\ndata: {"ok":true,"version":"0.15.0","topics":[]}\n\n',
+      }),
+    );
+
     await page.route('**/api/export/**', (route) =>
       route.fulfill({
         status: 200,
@@ -550,6 +561,17 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
   test('renders telemetry, search, SR view, upload modal, Zero Browser Storage, and WCAG 2.2 AA', async ({
     page,
   }) => {
+    await page.route('**/api/events*', (route) =>
+      route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        },
+        body: 'event: connected\ndata: {"ok":true}\n\n',
+      }),
+    );
+
     const errors = collectErrors(page);
     await page.goto('/');
 
@@ -1104,6 +1126,17 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
       });
     });
 
+    await page.route('**/api/events*', (route) =>
+      route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        },
+        body: 'event: connected\ndata: {"ok":true}\n\n',
+      }),
+    );
+
     const errors = collectErrors(page);
     await page.goto('/');
 
@@ -1300,6 +1333,17 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
       }),
     );
 
+    await page.route('**/api/events*', (route) =>
+      route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        },
+        body: 'event: connected\ndata: {"ok":true}\n\n',
+      }),
+    );
+
     const errors = collectErrors(page);
     await page.goto('/');
 
@@ -1379,6 +1423,17 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
       });
     });
 
+    await page.route('**/api/events*', (route) =>
+      route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        },
+        body: 'event: connected\ndata: {"ok":true}\n\n',
+      }),
+    );
+
     const errors = collectErrors(page);
     await page.goto('/');
 
@@ -1439,6 +1494,17 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
         },
       });
     });
+
+    await page.route('**/api/events*', (route) =>
+      route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        },
+        body: 'event: connected\ndata: {"ok":true}\n\n',
+      }),
+    );
 
     const errors = collectErrors(page);
     await page.goto('/');
@@ -1585,6 +1651,17 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
         }),
       });
     });
+
+    await page.route('**/api/events*', (route) =>
+      route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        },
+        body: 'event: connected\ndata: {"ok":true}\n\n',
+      }),
+    );
 
     const errors = collectErrors(page);
     await page.goto('/');
@@ -1765,6 +1842,17 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
             '00281053': { vr: 'DS', Value: [1] },
           })),
         ),
+      }),
+    );
+
+    await page.route('**/api/events*', (route) =>
+      route.fulfill({
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        },
+        body: 'event: connected\ndata: {"ok":true}\n\n',
       }),
     );
 
