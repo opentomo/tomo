@@ -2,7 +2,7 @@
 
 ## Scope & Threat Model
 
-`dicom-lance` is an experimental **research and development reference implementation** — it is **not** FDA-cleared, CE-marked, or intended for primary clinical diagnosis, and it **does not terminate TLS or emit external audit logs**.
+Tomo is an experimental **research and development reference implementation** — it is **not** FDA-cleared, CE-marked, or intended for primary clinical diagnosis, and it **does not terminate TLS or emit external audit logs**.
 
 By default, the binary binds strictly to loopback (`127.0.0.1:8090`) and leaves authentication disabled for local Cornerstone3D development.
 

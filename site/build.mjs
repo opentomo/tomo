@@ -431,7 +431,7 @@ function renderDocPage(doc, contentHtml, toc) {
     <footer class="site-footer">
       <div class="container footer-inner">
         <div>
-          <strong>Tomo (<code>dicom-lance</code>)</strong> · Apache License 2.0
+          <strong>Tomo</strong> · Apache License 2.0
           <p class="footer-disclaimer">
             Research / Non-Diagnostic Use Only: Tomo is an experimental reference implementation. It
             is not FDA-cleared, CE-marked, or intended for primary clinical diagnosis.

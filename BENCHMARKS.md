@@ -1,6 +1,6 @@
-# dicom-lance Benchmarks (`v0.17.0`)
+# Tomo Benchmarks (`v0.17.0`)
 
-Reproducible storage, DICOMweb retrieval, streaming WADO-RS, server-side rendering, hybrid search, vector KNN, lakehouse cohort/retention/ZIP workflows, and Python ML DataLoader benchmarks for `dicom-lance` (`v0.17.0`) backed by **Lance v2.2 (`BlobKind::Packed` sidecars + FTS + dynamic IVF_FLAT/IVF_PQ vector + BTree scalar indexes)**.
+Reproducible storage, DICOMweb retrieval, streaming WADO-RS, server-side rendering, hybrid search, vector KNN, lakehouse cohort/retention/ZIP workflows, and Python ML DataLoader benchmarks for **Tomo** (`v0.17.0`) backed by **Lance v2.2 (`BlobKind::Packed` sidecars + FTS + dynamic IVF_FLAT/IVF_PQ vector + BTree scalar indexes)**.
 
 ## Quick Reproduction
 
@@ -85,7 +85,7 @@ Optional Rust CLI flags:
 - **Dataset**: **16 studies**, **32 series**, **4,096 frames** (`512x512` 16-bit LE = **2,048.0 MiB** / **2.0 GiB** raw uncompressed pixel payload, chunked at `8` studies = `2` ingest batches exercising incremental index optimization) + `16.0 MiB` 32-frame Enhanced CT probe
 - **Storage**: Lance `2.2` (`Packed`): **`2,072.97 MiB` across `66` files** (`dicom_series.lance`: `0.18 MiB`, `dicom_frames.lance`: `2,072.79 MiB`) vs Flat-File PACS: **`2,048.71 MiB` across `8,192` files** (**`124.1x` fewer files** with Lance)
 
-| Metric | `dicom-lance` (Lance v2.2 + Axum) | Flat-File PACS (`.raw` + `.json`) | Comparison |
+| Metric | **Tomo** (Lance v2.2 + Axum) | Flat-File PACS (`.raw` + `.json`) | Comparison |
 | --- | ---: | ---: | --- |
 | Bulk Ingest (8-study chunks) | **7,758.9 ms** (**528 fps**) | 4,064.9 ms (1,008 fps) | Lance builds BM25 + BTree + IVF_FLAT inline |
 | Incremental 1-study MergeInsert (`256` frames = `128 MiB`) | **372.8 ms** | — | Incremental `OptimizeOptions::append()` index update |
@@ -121,7 +121,7 @@ Measured on the same Apple M2 with `2,048` diagnostic **`512x512`** 16-bit LE fr
 
 ## When Lance Wins vs. When Flat Files Are Competitive
 
-1. **Where `dicom-lance` Wins Decisively**:
+1. **Where Tomo Wins Decisively**:
    - **No File/Object Explosion (`124x–525x` fewer files)**: Replacing `20,480` per-frame objects with `39` packed files eliminates inode exhaustion locally and avoids expensive S3/GCS `LIST`, `PUT`, and small-object `GET` request amplification in cloud deployments.
    - **Single-Binary Consolidation & Lakehouse Ops**: Replaces object/file PACS + relational DB + vector engine with one transactional directory (`1.38–3.45 ms` BM25/Vector/Hybrid search, `3.58–4.83 ms` 768-d slice KNN across `4k–10k` frames, `0.80–0.92 ms` atomic bulk cohort tagging, and `0.74–1.02 ms` zero-blob cohort export / retention checks).
    - **Columnar Zero-Pixel-I/O Metadata Manifests (`3.2x–6.5x` faster)**: `/frames-manifest` reads only geometry/UID columns in `1.38–1.61 ms` p50 vs `4.41–10.44 ms` parsing `256` individual JSON sidecars.

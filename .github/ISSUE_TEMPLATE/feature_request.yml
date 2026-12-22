@@ -1,0 +1,29 @@
+name: Feature Request
+description: Suggest an improvement, new capability, or workflow enhancement for Tomo
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What clinical, imaging lakehouse, gateway, or research problem are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe how you would like this to work (API, CLI, DICOM/FHIR profile, SQL, or viewer UX).
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Any alternative designs, tools, or workarounds you have considered.
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context
+      description: Relevant DICOM/FHIR specs, Lance features, links, or screenshots.

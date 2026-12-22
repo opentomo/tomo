@@ -1,8 +1,8 @@
 # Deployment & Operations Guide
 
-`dicom-lance` runs cleanly as a single **CPU-only** container (`no GPU required`) serving HTTP/DICOMweb (`8090`), the Cornerstone3D static viewer, and an optional asynchronous DICOM DIMSE `C-ECHO` / `C-STORE` / `C-FIND` / `C-GET` / `C-MOVE` SCP listener (`11112`) backed by persistent Lance v2.2 storage.
+Tomo runs cleanly as a single **CPU-only** container (`no GPU required`) serving HTTP/DICOMweb (`8090`), the Cornerstone3D static viewer, and an optional asynchronous DICOM DIMSE `C-ECHO` / `C-STORE` / `C-FIND` / `C-GET` / `C-MOVE` SCP listener (`11112`) backed by persistent Lance v2.2 storage.
 
-> **Research / Non-Diagnostic Use Only**: `dicom-lance` is an experimental reference implementation. Do not deploy without TLS termination, strong authentication tokens, encrypted storage volumes, and your institution's compliance review.
+> **Research / Non-Diagnostic Use Only**: Tomo is an experimental reference implementation. Do not deploy without TLS termination, strong authentication tokens, encrypted storage volumes, and your institution's compliance review.
 
 ---
 
@@ -99,7 +99,7 @@ curl -sf http://127.0.0.1:8091/api/stats | jq
 
 - **Custom Cloud & Multi-Tenant Deployments**:
   1. Build the binary/image with `--features cloud-all` (or `cloud`, `cloud-s3`, `cloud-gcs`, `cloud-azure`; `Dockerfile` accepts `--build-arg CARGO_FEATURES=cloud-s3` and installs `cmake` automatically when `CARGO_FEATURES` is non-empty).
-  2. Configure `DATASET_URI=s3://your-bucket/dicom-lance` (or `gs://...`, or `LANCE_WAREHOUSE_URI` / `--warehouse-uri` with optional `TENANT_SLUG` / `--tenant-slug` and `--register-lance-namespace` for `DirectoryNamespace` registration) and provide cloud workload identity / IAM credentials (`AWS_*`, `AWS_ENDPOINT`, `AWS_ALLOW_HTTP=true` for MinIO HTTP, `AWS_VIRTUAL_HOSTED_STYLE_REQUEST=false` for path-style buckets, `GOOGLE_APPLICATION_CREDENTIALS`, etc.).
+  2. Configure `DATASET_URI=s3://your-bucket/tomo` (or `gs://...`, or `LANCE_WAREHOUSE_URI` / `--warehouse-uri` with optional `TENANT_SLUG` / `--tenant-slug` and `--register-lance-namespace` for `DirectoryNamespace` registration) and provide cloud workload identity / IAM credentials (`AWS_*`, `AWS_ENDPOINT`, `AWS_ALLOW_HTTP=true` for MinIO HTTP, `AWS_VIRTUAL_HOSTED_STYLE_REQUEST=false` for path-style buckets, `GOOGLE_APPLICATION_CREDENTIALS`, etc.).
 
 ---
 
@@ -119,7 +119,7 @@ curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
 
 ## 5. Prometheus `/metrics` & Security Audit Logs
 
-`dicom-lance` exposes an OpenMetrics / Prometheus text endpoint at **`GET /metrics`** (`text/plain; version=0.0.4; charset=utf-8`):
+Tomo exposes an OpenMetrics / Prometheus text endpoint at **`GET /metrics`** (`text/plain; version=0.0.4; charset=utf-8`):
 
 - **Metrics Covered**:
   - HTTP request counts & latency histogram (`dicom_lance_http_requests_total` with UID-free normalized route labels, `dicom_lance_http_request_duration_seconds_*`)
@@ -170,7 +170,7 @@ sha256sum -c tomo-v0.23.0-SHA256SUMS.txt --ignore-missing
 tar -xzf tomo-v0.23.0-aarch64-unknown-linux-gnu.tar.gz -C /usr/local/bin tomo
 
 # Or build the container locally with zero emulation
-docker build -t dicom-lance:0.23.0 .
+docker build -t tomo:0.23.0 .
 ```
 
 The container image provides both `/usr/local/bin/dicom-lance` and `/usr/local/bin/tomo` (symlinked aliases), so either CLI name works seamlessly.

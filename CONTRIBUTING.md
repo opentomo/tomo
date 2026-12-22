@@ -1,6 +1,6 @@
-# Contributing to `dicom-lance`
+# Contributing to Tomo
 
-Thank you for your interest in contributing to `dicom-lance`!
+Thank you for your interest in contributing to Tomo!
 
 ## Prerequisites
 

@@ -5,7 +5,7 @@
     <img alt="Tomo — Open Medical Imaging Lakehouse" src="docs/assets/tomo-logo-light.svg" width="380" />
   </picture>
 
-  <h1>Tomo (<code>dicom-lance</code>)</h1>
+  <h1>Tomo</h1>
 
   <p>
     <a href="https://github.com/opentomo/tomo/actions/workflows/ci.yml"><img src="https://github.com/opentomo/tomo/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -14,9 +14,9 @@
   </p>
 </div>
 
-**Tomo — Open Medical Imaging Lakehouse & Gateway** powered by **Rust**, **Lance v2.2 (`Blob V2`)** multimodal storage + Hybrid BM25 & 768-d Vector Search (with acquisition metadata facets for scanner, institution, protocol, kernel, slice thickness, & `CTDIvol`), **DICOMweb (`STOW-RS`, `QIDO-RS`, `WADO-RS`, `WADO-URI`, `UPS-RS`)**, **DICOM GSPS (`PR`) & Secondary Capture (`SC`)**, **HL7 FHIR R4 (`ImagingStudy`, `DiagnosticReport`, `Task`)**, **NIfTI-1 AI Interop**, **Interactive AI Inference Runner**, **Prior-Study Prefetch (`C-FIND`/`C-MOVE`)**, **Durable WAL Study Spooler**, & **DIMSE/TLS**, paired with a pluggable **React 19 + TypeScript + Cornerstone3D v4** 2D Stack (with Cine loop, HU Histogram, Acquisition Inspector & GSPS annotations), 2-Up Compare (with **1-Click Compare Prior**), 3D MPR (Composite / MIP / MinIP / Average + slab thickness), & **3D Volume Rendering (`VOLUME_3D`)** workstation with **Hanging Protocols**, **Worklist**, **Gateway** (live zero-PHI DIMSE/TLS, WAL spooler, durable runtime peer registry, peer `C-ECHO`/STOW-RS probes, & Admin spool flush), **Run AI**, **Save SC**, **Cohort Analytics**, **De-ID Preview**, and **SQL Explorer** *(runs as `tomo` or `dicom-lance` CLI binaries for full backwards compatibility)*.
+**Tomo — Open Medical Imaging Lakehouse & Gateway** powered by **Rust**, **Lance v2.2 (`Blob V2`)** multimodal storage + Hybrid BM25 & 768-d Vector Search (with acquisition metadata facets for scanner, institution, protocol, kernel, slice thickness, & `CTDIvol`), **DICOMweb (`STOW-RS`, `QIDO-RS`, `WADO-RS`, `WADO-URI`, `UPS-RS`)**, **DICOM GSPS (`PR`) & Secondary Capture (`SC`)**, **HL7 FHIR R4 (`ImagingStudy`, `DiagnosticReport`, `Task`)**, **NIfTI-1 AI Interop**, **Interactive AI Inference Runner**, **Prior-Study Prefetch (`C-FIND`/`C-MOVE`)**, **Durable WAL Study Spooler**, & **DIMSE/TLS**, paired with a pluggable **React 19 + TypeScript + Cornerstone3D v4** 2D Stack (with Cine loop, HU Histogram, Acquisition Inspector & GSPS annotations), 2-Up Compare (with **1-Click Compare Prior**), 3D MPR (Composite / MIP / MinIP / Average + slab thickness), & **3D Volume Rendering (`VOLUME_3D`)** workstation with **Hanging Protocols**, **Worklist**, **Gateway** (live zero-PHI DIMSE/TLS, WAL spooler, durable runtime peer registry, peer `C-ECHO`/STOW-RS probes, & Admin spool flush), **Run AI**, **Save SC**, **Cohort Analytics**, **De-ID Preview**, and **SQL Explorer**.
 
-![Tomo (dicom-lance) Chest CT SEG Overlay, HU Histogram, Cine Controls, and Clinical Workstation](docs/preview.png)
+![Tomo Chest CT SEG Overlay, HU Histogram, Cine Controls, and Clinical Workstation](docs/preview.png)
 
 ## Architecture
 
@@ -131,11 +131,11 @@ docker compose up -d
 
 # Or deploy to Kubernetes (raw manifests or production Helm v3 chart with Ingress/NetworkPolicy/ServiceMonitor)
 kubectl apply -f deploy/k8s/dicom-lance.yaml
-helm upgrade --install dicom-lance ./deploy/helm/dicom-lance
+helm upgrade --install tomo ./deploy/helm/dicom-lance
 
 # Or build locally (multi-stage Dockerfile with cargo-chef dependency layer caching)
-docker build -t dicom-lance .
-docker run --rm -p 8090:8090 -e SEED_ON_START=true dicom-lance
+docker build -t tomo .
+docker run --rm -p 8090:8090 -e SEED_ON_START=true tomo
 ```
 
 See [compose.yaml](compose.yaml), [deploy/k8s/dicom-lance.yaml](deploy/k8s/dicom-lance.yaml), and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for production hardening, TLS reverse-proxy setup, DIMSE isolation, and Lance compaction runbooks. Open **http://127.0.0.1:8090** in your browser.
@@ -247,7 +247,7 @@ npm run test:e2e:live
 
 ## Security & Clinical Disclaimer
 
-- **Research / Non-Diagnostic Use Only**: `dicom-lance` is an experimental reference implementation. It is **not** FDA-cleared, CE-marked, or intended for primary clinical diagnosis.
+- **Research / Non-Diagnostic Use Only**: Tomo is an experimental reference implementation. It is **not** FDA-cleared, CE-marked, or intended for primary clinical diagnosis.
 - **Network Exposure**: By default the HTTP server binds to `127.0.0.1:8090` without authentication enabled. For shared or network-exposed deployments, configure `--api-token` (`API_TOKEN`), `--cors-origin` (`CORS_ORIGINS`), `--deidentify` (`DEIDENTIFY=true`), and TLS termination via a reverse proxy before serving traffic. See [SECURITY.md](SECURITY.md) for deployment guidance.
 
 ## Contributing, Changelog & License
