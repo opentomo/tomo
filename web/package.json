@@ -24,7 +24,7 @@
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.10.2",
-    "@hegeldev/hegel": "^0.6.1",
+    "@hegeldev/hegel": "^0.6.8",
     "@originjs/vite-plugin-commonjs": "^1.0.3",
     "@playwright/test": "^1.56.1",
     "@testing-library/react": "^16.3.0",
