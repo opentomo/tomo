@@ -16,7 +16,7 @@
   },
   "dependencies": {
     "@cornerstonejs/core": "^4.1.0",
-    "@cornerstonejs/dicom-image-loader": "^4.1.0",
+    "@cornerstonejs/dicom-image-loader": "^5.29.8",
     "@cornerstonejs/tools": "^4.1.0",
     "dicom-parser": "^1.8.21",
     "react": "^19.2.0",
