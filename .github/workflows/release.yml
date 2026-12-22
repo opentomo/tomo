@@ -34,7 +34,7 @@ jobs:
             arch_id: arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - uses: docker/setup-buildx-action@v4
 
@@ -136,7 +136,7 @@ jobs:
   publish-helm:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Helm v3
         uses: azure/setup-helm@v5
@@ -182,7 +182,7 @@ jobs:
             cross: true
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install system dependencies (Linux)
         if: matrix.os == 'linux'
