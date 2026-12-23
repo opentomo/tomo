@@ -14,7 +14,8 @@ RUN apt-get update \
 WORKDIR /build
 
 FROM chef AS planner
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY proto ./proto
 COPY src ./src
 RUN cargo chef prepare --recipe-path recipe.json
 
@@ -30,7 +31,8 @@ RUN if [ -n "$CARGO_FEATURES" ]; then \
     else \
       cargo chef cook --release --locked --recipe-path recipe.json --bin tomo; \
     fi
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY proto ./proto
 COPY src ./src
 RUN if [ -n "$CARGO_FEATURES" ]; then \
       cargo build --release --locked --features "$CARGO_FEATURES" --bin tomo; \

@@ -784,19 +784,15 @@ pub fn build_router_with_metrics_jobs_audit_and_webhooks(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_router_with_gateway_services(
+pub fn build_app_state_with_gateway_services(
     store: Arc<DicomLanceStore>,
-    static_dir: Option<PathBuf>,
     config: ServerConfig,
     metrics: Arc<AppMetrics>,
     jobs: Arc<JobManager>,
     audit: Arc<AuditSink>,
     webhooks: Arc<WebhookDispatcher>,
     spooler: Option<Arc<crate::spool::StudySpooler>>,
-) -> Router {
-    let parsed_origins = parse_cors_origins(&config.cors_origins)
-        .expect("CORS origins should be validated at server startup");
-    let has_cors_allowlist = !parsed_origins.is_empty();
+) -> AppState {
     let config_arc = Arc::new(config);
     let oidc_verifier = config_arc
         .oidc
@@ -873,11 +869,11 @@ pub fn build_router_with_gateway_services(
     } else {
         (None, None)
     };
-    let state = AppState {
+    AppState {
         store,
         config: config_arc,
         oidc_verifier,
-        metrics: Arc::clone(&metrics),
+        metrics,
         jobs,
         audit,
         webhooks,
@@ -891,7 +887,31 @@ pub fn build_router_with_gateway_services(
         calling_aes,
         outbound_queue,
         _outbound_shutdown: outbound_shutdown,
-    };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_router_with_gateway_services(
+    store: Arc<DicomLanceStore>,
+    static_dir: Option<PathBuf>,
+    config: ServerConfig,
+    metrics: Arc<AppMetrics>,
+    jobs: Arc<JobManager>,
+    audit: Arc<AuditSink>,
+    webhooks: Arc<WebhookDispatcher>,
+    spooler: Option<Arc<crate::spool::StudySpooler>>,
+) -> Router {
+    let state = build_app_state_with_gateway_services(
+        store, config, metrics, jobs, audit, webhooks, spooler,
+    );
+    build_router_from_state(state, static_dir)
+}
+
+pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> Router {
+    let parsed_origins = parse_cors_origins(&state.config.cors_origins)
+        .expect("CORS origins should be validated at server startup");
+    let has_cors_allowlist = !parsed_origins.is_empty();
+    let metrics = Arc::clone(&state.metrics);
 
     let protected_router = Router::new()
         .route("/metrics", get(get_metrics))
@@ -1340,7 +1360,7 @@ pub struct GatewayStatusResponse {
     pub telemetry: crate::metrics::GatewayMetricsSnapshot,
 }
 
-fn classify_gateway_peer(
+pub(crate) fn classify_gateway_peer(
     ae_title: &str,
     target: &str,
     global_outbound_tls: bool,
@@ -1693,18 +1713,24 @@ struct EnqueueOutboundResponse {
     job: crate::outbound_queue::OutboundJobRecord,
 }
 
-async fn enqueue_gateway_outbound(
-    State(state): State<AppState>,
-    auth_ext: Option<Extension<AuthContext>>,
-    Json(req): Json<EnqueueOutboundRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn enqueue_outbound_core(
+    state: &AppState,
+    study_uid: &str,
+    series_uid: Option<&str>,
+    destination_ae: &str,
+    destination_url: Option<&str>,
+    bearer_token: Option<String>,
+    idempotency_key: Option<String>,
+    auth_ctx: Option<&AuthContext>,
+) -> Result<(bool, crate::outbound_queue::OutboundJobRecord), ApiError> {
     let Some(queue) = state.outbound_queue.as_ref() else {
         return Err(ApiError::BadRequest(
             "outbound writeback queue is not configured on this server".to_string(),
         ));
     };
 
-    let raw_study = req.study_uid.trim();
+    let raw_study = study_uid.trim();
     if raw_study.is_empty() {
         return Err(ApiError::BadRequest("study_uid must not be empty".to_string()));
     }
@@ -1715,9 +1741,7 @@ async fn enqueue_gateway_outbound(
             clean_study = resolved;
         }
     }
-    let clean_series = req
-        .series_uid
-        .as_deref()
+    let clean_series = series_uid
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
@@ -1725,13 +1749,11 @@ async fn enqueue_gateway_outbound(
         validate_sql_literal(s_uid, "series_instance_uid")?;
     }
 
-    let explicit_url = req
-        .destination_url
-        .as_deref()
+    let explicit_url = destination_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
-    let dest_ae_raw = req.destination_ae.trim().to_string();
+    let dest_ae_raw = destination_ae.trim().to_string();
 
     let (dest_label, destination_endpoint, transport) = if let Some(url_str) = explicit_url {
         let parsed = parse_stow_destination_uri(&url_str).map_err(ApiError::BadRequest)?;
@@ -1774,8 +1796,7 @@ async fn enqueue_gateway_outbound(
         ));
     };
 
-    if let Some(key) = req
-        .idempotency_key
+    if let Some(key) = idempotency_key
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1784,7 +1805,7 @@ async fn enqueue_gateway_outbound(
             state.audit.record(
                 "gateway_outbound_enqueued",
                 "ok",
-                auth_ext.as_ref().map(|Extension(c)| c),
+                auth_ctx,
                 serde_json::json!({
                     "job_id": job.job_id,
                     "study_uid_sha256": job.study_uid_sha256,
@@ -1793,13 +1814,7 @@ async fn enqueue_gateway_outbound(
                     "instance_count": job.instance_count,
                 }),
             );
-            return Ok((
-                StatusCode::OK,
-                Json(EnqueueOutboundResponse {
-                    deduplicated: true,
-                    job,
-                }),
-            ));
+            return Ok((true, job));
         }
     }
 
@@ -1869,13 +1884,13 @@ async fn enqueue_gateway_outbound(
 
     let (job, deduplicated) = queue
         .enqueue(crate::outbound_queue::EnqueueOutboundParams {
-            idempotency_key: req.idempotency_key,
+            idempotency_key,
             study_instance_uid: clean_study,
             series_instance_uid: clean_series,
             destination_ae: dest_label,
             destination_endpoint,
             transport,
-            bearer_token: req.bearer_token,
+            bearer_token,
             part10_files,
         })
         .await?;
@@ -1883,7 +1898,7 @@ async fn enqueue_gateway_outbound(
     state.audit.record(
         "gateway_outbound_enqueued",
         "ok",
-        auth_ext.as_ref().map(|Extension(c)| c),
+        auth_ctx,
         serde_json::json!({
             "job_id": job.job_id,
             "study_uid_sha256": job.study_uid_sha256,
@@ -1892,7 +1907,25 @@ async fn enqueue_gateway_outbound(
             "instance_count": job.instance_count,
         }),
     );
+    Ok((deduplicated, job))
+}
 
+async fn enqueue_gateway_outbound(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    Json(req): Json<EnqueueOutboundRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let (deduplicated, job) = enqueue_outbound_core(
+        &state,
+        &req.study_uid,
+        req.series_uid.as_deref(),
+        &req.destination_ae,
+        req.destination_url.as_deref(),
+        req.bearer_token,
+        req.idempotency_key,
+        auth_ext.as_ref().map(|Extension(c)| c),
+    )
+    .await?;
     let status = if deduplicated {
         StatusCode::OK
     } else {
@@ -2008,11 +2041,11 @@ async fn delete_gateway_peer(
     })))
 }
 
-async fn test_gateway_peer(
-    State(state): State<AppState>,
-    auth_ext: Option<Extension<AuthContext>>,
-    AxumPath(ae): AxumPath<String>,
-) -> Result<Json<GatewayPeerTestResponse>, ApiError> {
+pub(crate) async fn run_gateway_peer_test(
+    state: &AppState,
+    ae: &str,
+    auth_ctx: Option<&AuthContext>,
+) -> Result<GatewayPeerTestResponse, ApiError> {
     const PEER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
     let ae_clean = ae.trim().to_string();
@@ -2148,7 +2181,7 @@ async fn test_gateway_peer(
     state.audit.record(
         "gateway_peer_tested",
         outcome,
-        auth_ext.as_ref().map(|Extension(c)| c),
+        auth_ctx,
         serde_json::json!({
             "ae_title": peer.ae_title,
             "protocol": peer.protocol,
@@ -2161,7 +2194,7 @@ async fn test_gateway_peer(
         }),
     );
 
-    Ok(Json(GatewayPeerTestResponse {
+    Ok(GatewayPeerTestResponse {
         ae_title: peer.ae_title,
         protocol: peer.protocol,
         endpoint: peer.endpoint,
@@ -2171,7 +2204,16 @@ async fn test_gateway_peer(
         dimse_status,
         http_status,
         detail,
-    }))
+    })
+}
+
+async fn test_gateway_peer(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath(ae): AxumPath<String>,
+) -> Result<Json<GatewayPeerTestResponse>, ApiError> {
+    let resp = run_gateway_peer_test(&state, &ae, auth_ext.as_ref().map(|Extension(c)| c)).await?;
+    Ok(Json(resp))
 }
 
 async fn flush_gateway_spool(
@@ -3287,6 +3329,34 @@ struct PrefetchStudyRequest {
     match_body_part: Option<bool>,
     #[serde(default)]
     dry_run: Option<bool>,
+}
+
+pub(crate) struct PrefetchStudyParams {
+    pub source_ae: Option<String>,
+    pub move_destination_ae: Option<String>,
+    pub max_priors: Option<usize>,
+    pub lookback_days: Option<u32>,
+    pub match_modality: Option<bool>,
+    pub match_body_part: Option<bool>,
+    pub dry_run: Option<bool>,
+}
+
+pub(crate) async fn run_prefetch_for_study_params(
+    state: &AppState,
+    study_uid: &str,
+    params: &PrefetchStudyParams,
+    auth_ctx: Option<&AuthContext>,
+) -> Result<PrefetchExecutionReport, ApiError> {
+    let req = PrefetchStudyRequest {
+        source_ae: params.source_ae.clone(),
+        move_destination_ae: params.move_destination_ae.clone(),
+        max_priors: params.max_priors,
+        lookback_days: params.lookback_days,
+        match_modality: params.match_modality,
+        match_body_part: params.match_body_part,
+        dry_run: params.dry_run,
+    };
+    run_prefetch_for_study(state, study_uid, &req, auth_ctx).await
 }
 
 async fn run_prefetch_for_study(
@@ -7587,6 +7657,38 @@ pub async fn serve_with_gateway_services(
     audit: Arc<AuditSink>,
     webhooks: Arc<WebhookDispatcher>,
     spooler: Option<Arc<crate::spool::StudySpooler>>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    serve_with_gateway_services_and_grpc(
+        addr,
+        None,
+        store,
+        static_dir,
+        seed_on_start,
+        config,
+        metrics,
+        jobs,
+        audit,
+        webhooks,
+        spooler,
+        shutdown,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_gateway_services_and_grpc(
+    addr: SocketAddr,
+    grpc_addr: Option<SocketAddr>,
+    store: Arc<DicomLanceStore>,
+    static_dir: Option<PathBuf>,
+    seed_on_start: bool,
+    config: ServerConfig,
+    metrics: Arc<AppMetrics>,
+    jobs: Arc<JobManager>,
+    audit: Arc<AuditSink>,
+    webhooks: Arc<WebhookDispatcher>,
+    spooler: Option<Arc<crate::spool::StudySpooler>>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     parse_cors_origins(&config.cors_origins)?;
@@ -7632,9 +7734,8 @@ pub async fn serve_with_gateway_services(
         }
     }
 
-    let router = build_router_with_gateway_services(
+    let state = build_app_state_with_gateway_services(
         store,
-        static_dir,
         config,
         metrics,
         Arc::clone(&jobs),
@@ -7642,6 +7743,17 @@ pub async fn serve_with_gateway_services(
         webhooks,
         spooler,
     );
+    let grpc_handle = grpc_addr.map(|g_addr| {
+        let g_state = state.clone();
+        let g_shutdown = shutdown.clone();
+        tracing::info!(addr = %g_addr, "gateway gRPC server listening");
+        tokio::spawn(async move {
+            if let Err(err) = crate::grpc::serve_gateway_grpc(g_addr, g_state, g_shutdown).await {
+                tracing::error!(%err, "gateway gRPC server stopped with error");
+            }
+        })
+    });
+    let router = build_router_from_state(state, static_dir);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, "tomo server listening");
     axum::serve(listener, router)
@@ -7650,6 +7762,10 @@ pub async fn serve_with_gateway_services(
             tracing::info!("HTTP server shutdown requested; draining active connections");
         })
         .await?;
+
+    if let Some(handle) = grpc_handle {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), handle).await;
+    }
 
     let remaining = jobs.active_count();
     if remaining > 0 {

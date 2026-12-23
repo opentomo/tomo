@@ -487,6 +487,7 @@ pub struct StudySpooler {
     wake: Notify,
     next_seq: AtomicU64,
     inflight_bytes: AtomicU64,
+    assembled_tx: tokio::sync::broadcast::Sender<AssembledStudySummary>,
     bg_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -850,6 +851,7 @@ impl StudySpooler {
             );
         }
 
+        let (assembled_tx, _) = tokio::sync::broadcast::channel(256);
         let spooler = Arc::new(Self {
             config,
             store,
@@ -862,6 +864,7 @@ impl StudySpooler {
             wake: Notify::new(),
             next_seq: AtomicU64::new(1),
             inflight_bytes: AtomicU64::new(0),
+            assembled_tx,
             bg_handle: Mutex::new(None),
         });
 
@@ -882,6 +885,11 @@ impl StudySpooler {
 
     pub fn ingest_mode(&self) -> IngestMode {
         self.config.ingest_mode
+    }
+
+    /// Subscribes to zero-PHI [`AssembledStudySummary`] events emitted directly upon study flush.
+    pub fn subscribe_assembled(&self) -> tokio::sync::broadcast::Receiver<AssembledStudySummary> {
+        self.assembled_tx.subscribe()
     }
 
     /// Loads a persisted `StudyManifest` by raw `StudyInstanceUID` or 64-hex `study_uid_sha256`.
@@ -1689,6 +1697,8 @@ impl StudySpooler {
             });
             st.recent_assemblies.truncate(MAX_RECENT_ASSEMBLIES);
         }
+
+        let _ = self.assembled_tx.send(summary.clone());
 
         if let Some(webhooks) = &self.webhooks {
             // Zero-PHI payload: never include raw DICOM UIDs, PatientID, dates, or free-text descriptions.

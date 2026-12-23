@@ -209,6 +209,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --register-lance-namespace Opt-in DirectoryNamespace __manifest table registration\n  \
                        --seed-on-start            Seed built-in CT/SR/SEG + MR phantoms on boot\n  \
                        --dimse-port <PORT>        Enable DIMSE SCP TCP listener (e.g. 11112)\n  \
+                       --gateway-grpc-port <PORT> Enable gRPC/Protobuf GatewayService listener (e.g. 50051)\n  \
                        --dimse-ae-title <AE[,AE]> Local DIMSE AE Title, or comma-separated Called AEs (default: TOMO)\n  \
                        --dimse-allowed-calling-ae <AE[,AE]> Allowlisted Calling AE Titles (repeatable)\n  \
                        --ingest-mode <MODE>       DIMSE ingest mode: lance, header_only, staging, or both\n  \
@@ -464,6 +465,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let mut gateway_grpc_port: Option<u16> = std::env::var("GATEWAY_GRPC_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse().ok());
     let mut spool_grace_ms: u64 = std::env::var("SPOOL_GRACE_MS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -884,6 +888,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if !trimmed.is_empty() {
                         staging_uri = Some(trimmed.to_string());
                     }
+                }
+            }
+            "--gateway-grpc-port" => {
+                if let Some(v) = args.next() {
+                    gateway_grpc_port = Some(v.trim().parse()?);
                 }
             }
             "--spool-grace-ms" => {
@@ -1511,8 +1520,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let addr = SocketAddr::new(host, port);
-    let serve_res = crate::api::serve_with_gateway_services(
+    let grpc_addr = gateway_grpc_port.map(|gp| SocketAddr::new(host, gp));
+    let serve_res = crate::api::serve_with_gateway_services_and_grpc(
         addr,
+        grpc_addr,
         store_arc,
         Some(static_dir),
         seed_on_start,

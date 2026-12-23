@@ -1,0 +1,350 @@
+syntax = "proto3";
+
+package opentomo.gateway.v1;
+
+// GatewayService provides a typed Protobuf/gRPC control and event plane for
+// Tomo's DIMSE/STOW-RS gateway, mirroring the HTTP /api/gateway/* endpoints
+// and adding a zero-PHI server-streaming assembled-study feed.
+service GatewayService {
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+  rpc UpsertPeer(UpsertPeerRequest) returns (UpsertPeerResponse);
+  rpc DeletePeer(DeletePeerRequest) returns (DeletePeerResponse);
+  rpc TestPeer(TestPeerRequest) returns (TestPeerResponse);
+  rpc ReplaceCallingAes(ReplaceCallingAesRequest) returns (ReplaceCallingAesResponse);
+  rpc GetPeerPolicy(GetPeerPolicyRequest) returns (GetPeerPolicyResponse);
+  rpc UpsertPeerPolicy(UpsertPeerPolicyRequest) returns (UpsertPeerPolicyResponse);
+  rpc DeletePeerPolicy(DeletePeerPolicyRequest) returns (DeletePeerPolicyResponse);
+  rpc EnqueueOutbound(EnqueueOutboundRequest) returns (EnqueueOutboundResponse);
+  rpc GetOutboundStatus(GetOutboundStatusRequest) returns (GetOutboundStatusResponse);
+  rpc RetryOutboundJob(RetryOutboundJobRequest) returns (RetryOutboundJobResponse);
+  rpc TriggerPrefetch(TriggerPrefetchRequest) returns (TriggerPrefetchResponse);
+  rpc QueryMwl(QueryMwlRequest) returns (QueryMwlResponse);
+  rpc FlushSpool(FlushSpoolRequest) returns (FlushSpoolResponse);
+  rpc WatchAssembledStudies(WatchAssembledStudiesRequest) returns (stream AssembledStudyEvent);
+}
+
+message GetStatusRequest {}
+
+message PeerStatus {
+  string ae_title = 1;
+  string protocol = 2;
+  string endpoint = 3;
+  bool tls_enabled = 4;
+  bool supports_prefetch = 5;
+  string source = 6;
+  bool removable = 7;
+  bool has_egress_policy = 8;
+}
+
+message SpoolInflightStudy {
+  string study_uid_sha256 = 1;
+  uint64 sop_count = 2;
+  uint64 active_associations = 3;
+  uint64 age_ms = 4;
+  uint64 idle_ms = 5;
+  bool released = 6;
+  repeated string calling_aes = 7;
+}
+
+message SpoolRecentAssembly {
+  string study_uid_sha256 = 1;
+  string ingest_mode = 2;
+  uint64 sop_count = 3;
+  uint64 series_count = 4;
+  repeated string modalities = 5;
+  repeated string calling_aes = 6;
+  uint64 receive_count = 7;
+  bool is_duplicate_resend = 8;
+  uint64 lance_series_ingested = 9;
+  uint64 lance_frames_ingested = 10;
+  int64 assembled_at_micros = 11;
+}
+
+message SpoolStatus {
+  bool enabled = 1;
+  string ingest_mode = 2;
+  string spool_dir = 3;
+  uint64 grace_ms = 4;
+  uint64 idle_debounce_ms = 5;
+  uint64 max_study_wait_ms = 6;
+  uint64 inflight_bytes = 7;
+  uint64 max_inflight_bytes = 8;
+  double inflight_utilization_pct = 9;
+  uint64 inflight_studies_count = 10;
+  repeated SpoolInflightStudy inflight_studies = 11;
+  uint64 assembled_history_entries = 12;
+  uint64 max_history_entries = 13;
+  repeated SpoolRecentAssembly recent_assemblies = 14;
+}
+
+message GatewayTelemetry {
+  int64 dimse_associations_active = 1;
+  uint64 dimse_associations_accepted = 2;
+  uint64 dimse_associations_rejected = 3;
+  uint64 study_routes_total = 4;
+  uint64 stow_pushes_total = 5;
+  uint64 prefetch_runs_total = 6;
+  uint64 prefetch_priors_moved_total = 7;
+  int64 outbound_retry_queue_depth = 8;
+}
+
+message GetStatusResponse {
+  bool dimse_enabled = 1;
+  string dimse_ae_title = 2;
+  uint32 dimse_port = 3;
+  bool dimse_strict_ae = 4;
+  bool dimse_tls_enabled = 5;
+  bool dimse_mtls_enabled = 6;
+  bool dimse_outbound_tls_enabled = 7;
+  repeated string dimse_allowed_calling_aes = 8;
+  string ingest_mode = 9;
+  bool prefetch_enabled = 10;
+  string prefetch_source_ae = 11;
+  string prefetch_move_destination_ae = 12;
+  uint32 prefetch_max_priors = 13;
+  uint32 prefetch_lookback_days = 14;
+  bool prefetch_match_modality = 15;
+  bool prefetch_match_body_part = 16;
+  repeated PeerStatus peers = 17;
+  SpoolStatus spool = 18;
+  GatewayTelemetry telemetry = 19;
+}
+
+message UpsertPeerRequest {
+  string ae_title = 1;
+  string endpoint = 2;
+}
+
+message UpsertPeerResponse {
+  PeerStatus peer = 1;
+}
+
+message DeletePeerRequest {
+  string ae_title = 1;
+}
+
+message DeletePeerResponse {
+  bool deleted = 1;
+  string ae_title = 2;
+}
+
+message TestPeerRequest {
+  string ae_title = 1;
+}
+
+message TestPeerResponse {
+  string ae_title = 1;
+  string protocol = 2;
+  string endpoint = 3;
+  bool tls_enabled = 4;
+  bool ok = 5;
+  uint64 latency_ms = 6;
+  optional uint32 dimse_status = 7;
+  optional uint32 http_status = 8;
+  string detail = 9;
+}
+
+message ReplaceCallingAesRequest {
+  repeated string calling_aes = 1;
+}
+
+message ReplaceCallingAesResponse {
+  repeated string static_calling_aes = 1;
+  repeated string runtime_calling_aes = 2;
+  repeated string allowed_calling_aes = 3;
+  bool enforced = 4;
+}
+
+message PeerEgressPolicy {
+  string target_transfer_syntax = 1;
+  map<string, string> tag_overrides = 2;
+  repeated string strip_tags = 3;
+  bool strip_private_tags = 4;
+}
+
+message GetPeerPolicyRequest {
+  string ae_title = 1;
+}
+
+message GetPeerPolicyResponse {
+  string ae_title = 1;
+  bool configured = 2;
+  PeerEgressPolicy policy = 3;
+}
+
+message UpsertPeerPolicyRequest {
+  string ae_title = 1;
+  PeerEgressPolicy policy = 2;
+}
+
+message UpsertPeerPolicyResponse {
+  string ae_title = 1;
+  bool configured = 2;
+  PeerEgressPolicy policy = 3;
+}
+
+message DeletePeerPolicyRequest {
+  string ae_title = 1;
+}
+
+message DeletePeerPolicyResponse {
+  bool deleted = 1;
+  string ae_title = 2;
+}
+
+message OutboundJob {
+  string job_id = 1;
+  string idempotency_key = 2;
+  string study_uid_sha256 = 3;
+  string series_uid_sha256 = 4;
+  string destination_ae = 5;
+  string destination_endpoint = 6;
+  string transport = 7;
+  string state = 8;
+  uint32 attempts = 9;
+  uint32 max_attempts = 10;
+  uint64 instance_count = 11;
+  uint64 payload_bytes = 12;
+  uint64 next_attempt_at_ms = 13;
+  uint64 created_at_ms = 14;
+  uint64 updated_at_ms = 15;
+  string last_error = 16;
+}
+
+message EnqueueOutboundRequest {
+  string study_uid = 1;
+  string series_uid = 2;
+  string destination_ae = 3;
+  string destination_url = 4;
+  string bearer_token = 5;
+  string idempotency_key = 6;
+}
+
+message EnqueueOutboundResponse {
+  bool deduplicated = 1;
+  OutboundJob job = 2;
+}
+
+message GetOutboundStatusRequest {}
+
+message GetOutboundStatusResponse {
+  bool enabled = 1;
+  string queue_dir = 2;
+  uint64 pending = 3;
+  uint64 retrying = 4;
+  uint64 delivered = 5;
+  uint64 dead_letter = 6;
+  repeated OutboundJob recent_jobs = 7;
+}
+
+message RetryOutboundJobRequest {
+  string job_id = 1;
+}
+
+message RetryOutboundJobResponse {
+  OutboundJob job = 1;
+}
+
+message TriggerPrefetchRequest {
+  string study_uid = 1;
+  string source_ae = 2;
+  string move_destination_ae = 3;
+  optional uint32 max_priors = 4;
+  optional uint32 lookback_days = 5;
+  optional bool match_modality = 6;
+  optional bool match_body_part = 7;
+  bool dry_run = 8;
+}
+
+message TriggerPrefetchResponse {
+  string source_ae = 1;
+  string move_destination_ae = 2;
+  string study_uid_sha256 = 3;
+  uint64 candidates_found = 4;
+  uint64 moved_priors = 5;
+  uint64 already_local = 6;
+  uint64 failed = 7;
+  bool dry_run = 8;
+  uint64 selected_priors = 9;
+  uint64 total_completed_subops = 10;
+  uint64 total_failed_subops = 11;
+}
+
+message MwlWorklistItem {
+  string patient_id = 1;
+  string patient_name = 2;
+  string patient_birth_date = 3;
+  string patient_sex = 4;
+  string accession_number = 5;
+  string study_instance_uid = 6;
+  string study_uid_sha256 = 7;
+  string requested_procedure_id = 8;
+  string requested_procedure_description = 9;
+  string referring_physician_name = 10;
+  string scheduled_station_ae = 11;
+  string scheduled_start_date = 12;
+  string scheduled_start_time = 13;
+  string modality = 14;
+  string scheduled_procedure_step_id = 15;
+  string scheduled_procedure_step_description = 16;
+}
+
+message QueryMwlRequest {
+  string source_ae = 1;
+  string scheduled_station_ae = 2;
+  string modality = 3;
+  string scheduled_date = 4;
+  string accession_number = 5;
+  string patient_id = 6;
+  string study_instance_uid = 7;
+  optional uint32 limit = 8;
+}
+
+message QueryMwlResponse {
+  string source_ae = 1;
+  uint64 count = 2;
+  repeated MwlWorklistItem items = 3;
+}
+
+message FlushSpoolRequest {
+  string study_uid = 1;
+}
+
+message ZeroPhiSeriesSummary {
+  string series_uid_sha256 = 1;
+  string modality = 2;
+  int32 instance_count = 3;
+  int32 frame_count = 4;
+  optional string protocol_name = 5;
+  optional string convolution_kernel = 6;
+  optional string reconstruction_method = 7;
+  optional double slice_thickness_mm = 8;
+  optional string manufacturer = 9;
+  optional string manufacturer_model_name = 10;
+  optional double ctdi_vol = 11;
+}
+
+message AssembledStudyEvent {
+  string study_uid_sha256 = 1;
+  string series_uid_set_hash = 2;
+  string manifest_claim_uri = 3;
+  string ingest_mode = 4;
+  uint64 sop_count = 5;
+  uint64 series_count = 6;
+  repeated string modalities = 7;
+  repeated string calling_aes = 8;
+  repeated string called_aes = 9;
+  uint64 receive_count = 10;
+  bool is_duplicate_resend = 11;
+  uint64 lance_series_ingested = 12;
+  uint64 lance_frames_ingested = 13;
+  int64 assembled_at_micros = 14;
+  repeated ZeroPhiSeriesSummary series = 15;
+}
+
+message FlushSpoolResponse {
+  uint64 flushed_count = 1;
+  repeated AssembledStudyEvent assembled = 2;
+}
+
+message WatchAssembledStudiesRequest {}
