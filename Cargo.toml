@@ -55,7 +55,7 @@ parquet = { version = "58.0.0", default-features = false, features = ["arrow", "
 datafusion = { version = "54.0.0", default-features = false, features = ["sql", "string_expressions", "unicode_expressions", "datetime_expressions", "nested_expressions", "regex_expressions"] }
 axum = { version = "0.8", features = ["multipart"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["fs", "cors", "set-header"] }
+tower-http = { version = "0.7", features = ["fs", "cors", "set-header"] }
 bytes = "1"
 dicom-core = "0.10"
 dicom-dictionary-std = "0.10"
