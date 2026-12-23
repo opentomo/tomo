@@ -1,6 +1,6 @@
 services:
   tomo:
-    image: ghcr.io/opentomo/tomo:0.25.0
+    image: ghcr.io/opentomo/tomo:0.26.0
     build:
       context: ../..
       dockerfile: Dockerfile
