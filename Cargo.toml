@@ -42,7 +42,7 @@ lance-file = "14.0.3"
 lance-index = "14.0.3"
 lance-linalg = "14.0.3"
 lance-namespace = "14.0.3"
-lance-namespace-impls = { version = "14.0.3", default-features = false }
+lance-namespace-impls = { version = "15.0.0", default-features = false }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
 arrow-array = "58.0.0"
 arrow-buffer = "58.0.0"
