@@ -11,6 +11,7 @@ pub mod embedding;
 pub mod events;
 pub mod export;
 pub mod fhir;
+pub mod grpc;
 pub mod gsps;
 pub mod inference;
 pub mod jobs;
