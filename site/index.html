@@ -60,7 +60,7 @@
           <div class="hero-brand-row">
             <img class="hero-icon" src="./assets/tomo-icon.svg" alt="" width="72" height="72" />
           </div>
-          <div class="hero-badge">Apache-2.0 · v0.24.1 · Rust + Lance v2.2</div>
+          <div class="hero-badge">Apache-2.0 · v0.25.0 · Rust + Lance v2.2</div>
           <h1 id="main-content" tabindex="-1">Open Medical Imaging Lakehouse &amp; Gateway</h1>
           <p class="hero-subtitle">
             Store, search, route, query, and visualize DICOM studies directly on open
@@ -349,7 +349,7 @@ cargo run --release -- --seed-on-start --port 8090 --data-dir ./data</code></pre
             <div class="code-wrap">
               <button class="copy-btn" type="button">Copy</button>
               <pre><code>helm upgrade --install tomo oci://ghcr.io/opentomo/charts/tomo \
-  --version 0.24.1 \
+  --version 0.25.0 \
   --set corsOrigins="https://viewer.example.org" \
   --set networkPolicy.enabled=true \
   --set ingress.enabled=true</code></pre>
