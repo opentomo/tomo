@@ -117,6 +117,10 @@ impl From<dicom_object::ReadError> for SpoolError {
 #[derive(Debug, Clone)]
 pub struct SpoolConfig {
     pub spool_dir: PathBuf,
+    /// Optional object-storage URI prefix (e.g. `storage://bucket/staging`) used
+    /// when emitting `manifest_claim_uri` on `study.assembled` webhooks. Defaults
+    /// to `file://<canonical_manifest_path>` when unset.
+    pub staging_uri: Option<String>,
     pub ingest_mode: IngestMode,
     pub grace_ms: u64,
     pub idle_debounce_ms: u64,
@@ -131,6 +135,7 @@ impl Default for SpoolConfig {
     fn default() -> Self {
         Self {
             spool_dir: PathBuf::from("./tomo-spool"),
+            staging_uri: None,
             ingest_mode: IngestMode::Lance,
             grace_ms: 500,
             idle_debounce_ms: 5_000,
@@ -236,6 +241,31 @@ pub struct StudyManifest {
     pub series: Vec<ManifestSeriesEntry>,
 }
 
+/// Zero-PHI per-series acquisition summary emitted in `study.assembled` webhooks.
+/// Strictly excludes raw DICOM UIDs, `series_description`, `device_serial_number`,
+/// `institution_name`, `station_name`, dates, and patient identifiers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ZeroPhiSeriesSummary {
+    pub series_uid_sha256: String,
+    pub modality: String,
+    pub instance_count: i32,
+    pub frame_count: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convolution_kernel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconstruction_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_thickness_mm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manufacturer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manufacturer_model_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctdi_vol: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssembledStudySummary {
     pub study_uid_sha256: String,
@@ -253,6 +283,8 @@ pub struct AssembledStudySummary {
     pub lance_series_ingested: usize,
     pub lance_frames_ingested: usize,
     pub assembled_at_micros: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub series: Vec<ZeroPhiSeriesSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -405,6 +437,7 @@ impl SpoolStatusSnapshot {
 struct SpoolState {
     pending: BTreeMap<String, PendingStudy>,
     assembled_history: BTreeMap<String, ResendHistory>,
+    hash_to_study_uid: BTreeMap<String, String>,
     history_order: VecDeque<String>,
     recent_assemblies: VecDeque<SpoolRecentAssembly>,
 }
@@ -473,8 +506,46 @@ pub fn sha256_hex(input: &str) -> String {
     out
 }
 
+pub fn is_sha256_hex(input: &str) -> bool {
+    let trimmed = input.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn short_hash_16(hex_str: &str) -> &str {
     &hex_str[..hex_str.len().min(16)]
+}
+
+fn resolve_safe_staged_path(spool_dir: &Path, raw: &str) -> Result<PathBuf, SpoolError> {
+    use std::path::Component;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SpoolError::Config("empty staged path in manifest".to_string()));
+    }
+    let rel = Path::new(trimmed);
+    if rel.is_absolute() {
+        return Err(SpoolError::Config(format!(
+            "staged path must be relative to spool_dir: {trimmed}"
+        )));
+    }
+    for comp in rel.components() {
+        if matches!(comp, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
+            return Err(SpoolError::Config(format!(
+                "staged path escapes spool_dir: {trimmed}"
+            )));
+        }
+    }
+    let joined = spool_dir.join(rel);
+    if spool_dir.exists() && joined.exists() {
+        let canon_root = fs::canonicalize(spool_dir)?;
+        let canon_path = fs::canonicalize(&joined)?;
+        if !canon_path.starts_with(&canon_root) {
+            return Err(SpoolError::Config(format!(
+                "staged path escapes spool_dir via symlink: {trimmed}"
+            )));
+        }
+        return Ok(canon_path);
+    }
+    Ok(joined)
 }
 
 fn opt_tag_str(obj: &InMemDicomObject, tag: dicom_core::Tag) -> Option<String> {
@@ -715,6 +786,9 @@ fn replay_journal(
                 ..
             } => {
                 state.pending.remove(&study_uid);
+                state
+                    .hash_to_study_uid
+                    .insert(study_uid_sha256.clone(), study_uid);
                 state.record_assembled_history(
                     study_uid_sha256,
                     ResendHistory {
@@ -807,6 +881,128 @@ impl StudySpooler {
 
     pub fn ingest_mode(&self) -> IngestMode {
         self.config.ingest_mode
+    }
+
+    /// Loads a persisted `StudyManifest` by raw `StudyInstanceUID` or 64-hex `study_uid_sha256`.
+    pub async fn load_staged_manifest(
+        &self,
+        study_or_hash: &str,
+    ) -> Result<Option<StudyManifest>, SpoolError> {
+        let trimmed = study_or_hash.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let hash = if is_sha256_hex(trimmed) {
+            trimmed.to_ascii_lowercase()
+        } else {
+            sha256_hex(trimmed)
+        };
+        let manifest_path = self
+            .config
+            .spool_dir
+            .join("manifests")
+            .join(short_hash_16(&hash))
+            .join("manifest.json");
+        if !manifest_path.exists() {
+            return Ok(None);
+        }
+        let expected_hash = hash.clone();
+        tokio::task::spawn_blocking(move || {
+            let bytes = fs::read(&manifest_path)?;
+            let manifest: StudyManifest = serde_json::from_slice(&bytes)?;
+            if !manifest.study_uid_sha256.eq_ignore_ascii_case(&expected_hash) {
+                return Ok(None);
+            }
+            Ok(Some(manifest))
+        })
+        .await?
+    }
+
+    /// Resolves a 64-hex `study_uid_sha256` to its local `StudyInstanceUID` using the
+    /// in-memory journal index or persisted `manifest.json`. Passes raw UIDs through unchanged.
+    pub async fn resolve_study_uid(&self, study_or_hash: &str) -> Option<String> {
+        let trimmed = study_or_hash.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if !is_sha256_hex(trimmed) {
+            return Some(trimmed.to_string());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(uid) = self.state.lock().await.hash_to_study_uid.get(&lower).cloned() {
+            return Some(uid);
+        }
+        match self.load_staged_manifest(&lower).await {
+            Ok(Some(manifest)) => {
+                let uid = manifest.study_instance_uid;
+                self.state
+                    .lock()
+                    .await
+                    .hash_to_study_uid
+                    .insert(lower, uid.clone());
+                Some(uid)
+            }
+            _ => None,
+        }
+    }
+
+    /// Reads staged Part-10 files for a study (optionally filtered by raw `SeriesInstanceUID`
+    /// or 64-hex `series_uid_sha256`), rejecting paths that escape `spool_dir`.
+    pub async fn read_staged_part10_files(
+        &self,
+        study_or_hash: &str,
+        series_uid: Option<&str>,
+    ) -> Result<Option<(String, Vec<Vec<u8>>)>, SpoolError> {
+        let Some(manifest) = self.load_staged_manifest(study_or_hash).await? else {
+            return Ok(None);
+        };
+        let series_filter = series_uid.map(str::trim).filter(|s| !s.is_empty());
+        let mut rel_paths: Vec<String> = Vec::new();
+        for s in &manifest.series {
+            if let Some(target) = series_filter {
+                let target_lower = target.to_ascii_lowercase();
+                let matches = s.series_instance_uid == target
+                    || (is_sha256_hex(target) && sha256_hex(&s.series_instance_uid) == target_lower);
+                if !matches {
+                    continue;
+                }
+            }
+            rel_paths.extend(s.staged_part10_paths.iter().cloned());
+        }
+        if rel_paths.is_empty() {
+            return Ok(Some((manifest.study_instance_uid, Vec::new())));
+        }
+        let spool_dir = self.config.spool_dir.clone();
+        let files = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<u8>>, SpoolError> {
+            let mut out = Vec::with_capacity(rel_paths.len());
+            for rel in rel_paths {
+                let full = resolve_safe_staged_path(&spool_dir, &rel)?;
+                out.push(fs::read(&full)?);
+            }
+            Ok(out)
+        })
+        .await??;
+        Ok(Some((manifest.study_instance_uid, files)))
+    }
+
+    /// Returns the persisted manifest and first safe existing staged Part-10 path for a study.
+    pub async fn first_staged_part10_path(
+        &self,
+        study_or_hash: &str,
+    ) -> Result<Option<(StudyManifest, PathBuf)>, SpoolError> {
+        let Some(manifest) = self.load_staged_manifest(study_or_hash).await? else {
+            return Ok(None);
+        };
+        let spool_dir = self.config.spool_dir.clone();
+        for s in &manifest.series {
+            for rel in &s.staged_part10_paths {
+                let full = resolve_safe_staged_path(&spool_dir, rel)?;
+                if full.exists() {
+                    return Ok(Some((manifest, full)));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Allocates a unique `.part` path on the same filesystem as `spool_dir` for zero-copy streaming C-STORE writes.
@@ -1310,6 +1506,7 @@ impl StudySpooler {
         let assembled_at_micros = now_micros();
         let mut modalities_set = BTreeSet::new();
         let mut manifest_series = Vec::with_capacity(parsed_series.len());
+        let mut zero_phi_series = Vec::with_capacity(parsed_series.len());
 
         for item in &parsed_series {
             let sr = &item.series;
@@ -1319,6 +1516,19 @@ impl StudySpooler {
             let staged_part10_paths = staged_paths_by_series
                 .remove(&sr.series_instance_uid)
                 .unwrap_or_default();
+            zero_phi_series.push(ZeroPhiSeriesSummary {
+                series_uid_sha256: sha256_hex(&sr.series_instance_uid),
+                modality: sr.modality.clone(),
+                instance_count: sr.instance_count,
+                frame_count: sr.frame_count,
+                protocol_name: sr.protocol_name.clone(),
+                convolution_kernel: sr.convolution_kernel.clone(),
+                reconstruction_method: sr.reconstruction_method.clone(),
+                slice_thickness_mm: sr.slice_thickness_mm,
+                manufacturer: sr.manufacturer.clone(),
+                manufacturer_model_name: sr.manufacturer_model_name.clone(),
+                ctdi_vol: sr.ctdi_vol,
+            });
             manifest_series.push(ManifestSeriesEntry {
                 series_instance_uid: sr.series_instance_uid.clone(),
                 modality: sr.modality.clone(),
@@ -1383,9 +1593,26 @@ impl StudySpooler {
         })
         .await??;
 
-        let canonical_manifest = fs::canonicalize(&manifest_path).unwrap_or_else(|_| manifest_path.clone());
-        let manifest_claim_uri = format!("file://{}", canonical_manifest.display());
+        let manifest_claim_uri = match self
+            .config
+            .staging_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(base) => format!(
+                "{}/manifests/{}/manifest.json",
+                base.trim_end_matches('/'),
+                short_hash_16(&study_uid_sha256)
+            ),
+            None => {
+                let canonical_manifest =
+                    fs::canonicalize(&manifest_path).unwrap_or_else(|_| manifest_path.clone());
+                format!("file://{}", canonical_manifest.display())
+            }
+        };
 
+        let study_uid_for_index = study_uid.clone();
         let assembled_entry = JournalEntry::StudyAssembled {
             study_uid,
             study_uid_sha256: study_uid_sha256.clone(),
@@ -1404,6 +1631,8 @@ impl StudySpooler {
 
         {
             let mut st = self.state.lock().await;
+            st.hash_to_study_uid
+                .insert(study_uid_sha256.clone(), study_uid_for_index);
             st.record_assembled_history(
                 study_uid_sha256.clone(),
                 ResendHistory {
@@ -1438,6 +1667,7 @@ impl StudySpooler {
             lance_series_ingested,
             lance_frames_ingested,
             assembled_at_micros,
+            series: zero_phi_series,
         };
 
         {
@@ -1477,6 +1707,7 @@ impl StudySpooler {
                     "lance_series_ingested": summary.lance_series_ingested,
                     "lance_frames_ingested": summary.lance_frames_ingested,
                     "assembled_at_micros": summary.assembled_at_micros,
+                    "series": summary.series,
                 }),
             );
         }
@@ -1869,6 +2100,7 @@ mod tests {
         let p10 = make_part10("1.2.3.300", "1.2.3.300.1", "1.2.3.300.1.1", 8, true);
         let cfg = SpoolConfig {
             spool_dir: dir.path().join("spool"),
+            staging_uri: None,
             ingest_mode: IngestMode::Staging,
             grace_ms: 5_000,
             idle_debounce_ms: 10_000,
@@ -1914,6 +2146,91 @@ mod tests {
         let flushed = spooler.flush_all().await.expect("flush");
         assert_eq!(flushed.len(), 1);
         assert_eq!(spooler.inflight_cached_bytes(), 0);
+        spooler.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn staging_uri_zero_phi_series_summary_and_hash_lookup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let study_uid = "1.2.3.400";
+        let series_uid = "1.2.3.400.1";
+        let study_hash = sha256_hex(study_uid);
+        let series_hash = sha256_hex(series_uid);
+        let p10 = make_part10(study_uid, series_uid, "1.2.3.400.1.1", 8, true);
+
+        let cfg = SpoolConfig {
+            spool_dir: dir.path().join("spool"),
+            staging_uri: Some("storage://example-bucket/staging/".to_string()),
+            ingest_mode: IngestMode::Staging,
+            grace_ms: 5_000,
+            idle_debounce_ms: 10_000,
+            max_study_wait_ms: 60_000,
+            scan_interval_ms: 50,
+            deid: None,
+            max_history_entries: 100,
+            max_inflight_bytes: 16 * 1024 * 1024,
+        };
+        let spooler = StudySpooler::open(cfg, None, None, None).expect("open");
+        spooler
+            .accept_sop(SopEnvelope {
+                sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+                sop_instance_uid: "1.2.3.400.1.1".to_string(),
+                transfer_syntax_uid: uids::EXPLICIT_VR_LITTLE_ENDIAN.to_string(),
+                study_instance_uid: None,
+                series_instance_uid: None,
+                calling_ae: Some("CT_01".to_string()),
+                called_ae: Some("TOMO".to_string()),
+                association_id: Some(1),
+                payload: SpoolPayload::Part10Bytes(p10),
+            })
+            .await
+            .expect("accept");
+
+        let flushed = spooler.flush_all().await.expect("flush");
+        assert_eq!(flushed.len(), 1);
+        let summary = &flushed[0];
+        assert_eq!(
+            summary.manifest_claim_uri,
+            format!(
+                "storage://example-bucket/staging/manifests/{}/manifest.json",
+                short_hash_16(&study_hash)
+            )
+        );
+        assert_eq!(summary.series.len(), 1);
+        assert_eq!(summary.series[0].series_uid_sha256, series_hash);
+        let series_json = serde_json::to_string(&summary.series).expect("serialize series");
+        assert!(!series_json.contains(series_uid));
+        assert!(!series_json.contains("series_instance_uid"));
+        assert!(!series_json.contains("series_description"));
+        assert!(!series_json.contains("device_serial_number"));
+        assert!(!series_json.contains("patient_id"));
+
+        // Hash resolution and staged Part-10 reading by study hash + series hash.
+        assert_eq!(
+            spooler.resolve_study_uid(&study_hash).await.as_deref(),
+            Some(study_uid)
+        );
+        let (resolved_uid, files) = spooler
+            .read_staged_part10_files(&study_hash, Some(&series_hash))
+            .await
+            .expect("read staged")
+            .expect("manifest exists");
+        assert_eq!(resolved_uid, study_uid);
+        assert_eq!(files.len(), 1);
+
+        // Path traversal guards.
+        assert!(resolve_safe_staged_path(dir.path(), "../secret.dcm").is_err());
+        assert!(resolve_safe_staged_path(dir.path(), "/etc/passwd").is_err());
+
+        // First staged Part-10 path exists for staging-mode prefetch.
+        let (manifest, path) = spooler
+            .first_staged_part10_path(&study_hash)
+            .await
+            .expect("first staged")
+            .expect("exists");
+        assert_eq!(manifest.study_uid_sha256, study_hash);
+        assert!(path.exists());
+
         spooler.shutdown().await.expect("shutdown");
     }
 }

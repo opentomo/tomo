@@ -2376,8 +2376,13 @@ async fn route_study_to_pacs(
     AxumPath(study): AxumPath<String>,
     Json(req): Json<RouteStudyRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let clean_study = study.trim().to_string();
+    let mut clean_study = study.trim().to_string();
     validate_sql_literal(&clean_study, "study_instance_uid")?;
+    if let Some(spooler) = &state.spooler {
+        if let Some(resolved) = spooler.resolve_study_uid(&clean_study).await {
+            clean_study = resolved;
+        }
+    }
     let clean_series = req
         .series_uid
         .as_deref()
@@ -2480,28 +2485,56 @@ async fn route_study_to_pacs(
         ));
     };
 
-    let (dataset, handles) = state
+    let lance_result = match state
         .store
         .resolve_instance_handles(&clean_study, clean_series.as_deref(), None)
-        .await?;
-    if handles.is_empty() {
+        .await
+    {
+        Ok(res) => Some(res),
+        Err(StoreError::NotFound(_)) if state.spooler.is_some() => None,
+        Err(err) => return Err(err.into()),
+    };
+    let part10_files: Vec<Vec<u8>> = if let Some((dataset, handles)) =
+        lance_result.filter(|(_, h)| !h.is_empty())
+    {
+        let mut files = Vec::with_capacity(handles.len());
+        for handle in &handles {
+            let input = DicomLanceStore::read_resolved_instance(&dataset, handle).await?;
+            let dcm_bytes = tokio::task::spawn_blocking(move || {
+                encode_reconstructed_part10(&input, Part10TransferSyntax::ExplicitVrLittleEndian)
+            })
+            .await
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?
+            .map_err(ApiError::BadRequest)?;
+            files.push(dcm_bytes);
+        }
+        files
+    } else if let Some(spooler) = &state.spooler {
+        match spooler
+            .read_staged_part10_files(study.trim(), clean_series.as_deref())
+            .await
+            .map_err(|e| {
+                ApiError::Io(std::io::Error::other(format!(
+                    "failed reading staged study files: {e}"
+                )))
+            })?
+        {
+            Some((staged_study_uid, files)) if !files.is_empty() => {
+                clean_study = staged_study_uid;
+                files
+            }
+            _ => {
+                return Err(ApiError::NotFound(format!(
+                    "no instances found for study {clean_study}"
+                )));
+            }
+        }
+    } else {
         return Err(ApiError::NotFound(format!(
             "no instances found for study {clean_study}"
         )));
-    }
-
-    let total = handles.len();
-    let mut part10_files: Vec<Vec<u8>> = Vec::with_capacity(total);
-    for handle in &handles {
-        let input = DicomLanceStore::read_resolved_instance(&dataset, handle).await?;
-        let dcm_bytes = tokio::task::spawn_blocking(move || {
-            encode_reconstructed_part10(&input, Part10TransferSyntax::ExplicitVrLittleEndian)
-        })
-        .await
-        .map_err(|e| ApiError::BadRequest(e.to_string()))?
-        .map_err(ApiError::BadRequest)?;
-        part10_files.push(dcm_bytes);
-    }
+    };
+    let total = part10_files.len();
 
     let slices: Vec<&[u8]> = part10_files.iter().map(Vec::as_slice).collect();
     let (dest_label, sent, failed) = match route_target {
@@ -2742,17 +2775,92 @@ async fn run_prefetch_for_study(
     };
     let dry_run = req.dry_run.unwrap_or(false);
 
-    let rows = state
-        .store
-        .query_series_rows(Some(study_uid), None, None)
-        .await?;
-    let Some(current) = study_candidate_from_series(&rows) else {
-        return Err(ApiError::NotFound(format!(
-            "no series found for study {study_uid}"
-        )));
+    let resolved_study = if let Some(spooler) = &state.spooler {
+        spooler
+            .resolve_study_uid(study_uid)
+            .await
+            .unwrap_or_else(|| study_uid.to_string())
+    } else {
+        study_uid.to_string()
     };
 
-    let study_uid_sha256 = sha256_hex(study_uid);
+    let rows = match state
+        .store
+        .query_series_rows(Some(&resolved_study), None, None)
+        .await
+    {
+        Ok(r) => r,
+        Err(StoreError::NotFound(_)) if state.spooler.is_some() => Vec::new(),
+        Err(err) => return Err(err.into()),
+    };
+    let current = match study_candidate_from_series(&rows) {
+        Some(cand) => cand,
+        None => {
+            if let Some(spooler) = &state.spooler {
+                match spooler
+                    .first_staged_part10_path(study_uid)
+                    .await
+                    .map_err(|e| {
+                        ApiError::Io(std::io::Error::other(format!(
+                            "failed reading staged manifest for prefetch: {e}"
+                        )))
+                    })? {
+                    Some((manifest, path)) => {
+                        let fallback_uid = manifest.study_instance_uid.clone();
+                        let fallback_modality = manifest
+                            .series
+                            .first()
+                            .map(|s| s.modality.clone())
+                            .unwrap_or_default();
+                        tokio::task::spawn_blocking(move || {
+                            let obj = dicom_object::OpenFileOptions::new()
+                                .read_until(dicom_dictionary_std::tags::PIXEL_DATA)
+                                .open_file(&path)
+                                .map_err(|e| {
+                                    ApiError::Io(std::io::Error::other(format!(
+                                        "failed reading staged DICOM header for prefetch: {e}"
+                                    )))
+                                })?;
+                            let get_str = |tag| {
+                                obj.element_opt(tag)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|el| el.to_str().ok())
+                                    .map(|s| s.trim().trim_end_matches('\0').trim().to_string())
+                                    .unwrap_or_default()
+                            };
+                            let uid = get_str(dicom_dictionary_std::tags::STUDY_INSTANCE_UID);
+                            let modality = get_str(dicom_dictionary_std::tags::MODALITY);
+                            Ok::<_, ApiError>(crate::prefetch::StudyCandidate {
+                                study_instance_uid: if uid.is_empty() { fallback_uid } else { uid },
+                                patient_id: get_str(dicom_dictionary_std::tags::PATIENT_ID),
+                                study_date: get_str(dicom_dictionary_std::tags::STUDY_DATE),
+                                modality: if modality.is_empty() {
+                                    fallback_modality
+                                } else {
+                                    modality
+                                },
+                                body_part: get_str(dicom_dictionary_std::tags::BODY_PART_EXAMINED),
+                            })
+                        })
+                        .await
+                        .map_err(|e| ApiError::Io(std::io::Error::other(e.to_string())))??
+                    }
+                    None => {
+                        return Err(ApiError::NotFound(format!(
+                            "no series found for study {study_uid}"
+                        )));
+                    }
+                }
+            } else {
+                return Err(ApiError::NotFound(format!(
+                    "no series found for study {study_uid}"
+                )));
+            }
+        }
+    };
+
+    let study_uid_sha256 = sha256_hex(&current.study_instance_uid);
     let report = match execute_prior_prefetch_with_guard(
         &state.store,
         &current,

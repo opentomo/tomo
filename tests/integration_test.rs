@@ -11983,6 +11983,7 @@ async fn test_gateway_status_api_spool_peers_and_redaction() {
     let spooler = dicom_lance::spool::StudySpooler::open(
         dicom_lance::spool::SpoolConfig {
             spool_dir,
+            staging_uri: None,
             ingest_mode: dicom_lance::spool::IngestMode::Both,
             grace_ms: 60_000,
             idle_debounce_ms: 60_000,
@@ -12205,6 +12206,7 @@ async fn test_gateway_control_plane_peer_echo_stow_probe_and_spool_flush() {
     let spooler = dicom_lance::spool::StudySpooler::open(
         dicom_lance::spool::SpoolConfig {
             spool_dir,
+            staging_uri: None,
             ingest_mode: dicom_lance::spool::IngestMode::Both,
             grace_ms: 60_000,
             idle_debounce_ms: 60_000,
@@ -13561,4 +13563,159 @@ async fn test_cli_export_subcommand_parquet_arrow_and_nifti_end_to_end() {
     assert_eq!(&nii_bytes[..2], &[0x1f, 0x8b]);
     let decoded = dicom_lance::nifti::decode_nifti_volume(&nii_bytes).unwrap();
     assert_eq!(decoded.dims[2], 48);
+}
+
+#[tokio::test]
+async fn staging_mode_route_by_study_uid_sha256_routes_to_stow() {
+    use axum::routing::post;
+    use axum::Json;
+    use axum::Router;
+    use tokio::net::TcpListener;
+
+    let tmp = TempDir::new().unwrap();
+    let lake_dir = tmp.path().join("lake");
+    let spool_dir = tmp.path().join("spool");
+    let phantom_dir = tmp.path().join("phantoms");
+
+    let store = Arc::new(DicomLanceStore::new(&lake_dir));
+    let metrics = Arc::new(AppMetrics::new());
+    let jobs = Arc::new(dicom_lance::jobs::JobManager::new());
+    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
+    let webhooks = Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
+        Vec::new(),
+        Arc::clone(&metrics),
+    ));
+
+    let stow_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stow_hits_srv = Arc::clone(&stow_hits);
+    let stow_app = Router::new().route(
+        "/studies",
+        post(move |_body: axum::body::Bytes| {
+            let hits = Arc::clone(&stow_hits_srv);
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (StatusCode::OK, Json(serde_json::json!({})))
+            }
+        }),
+    );
+    let stow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stow_addr = stow_listener.local_addr().unwrap();
+    let stow_task = tokio::spawn(async move {
+        let _ = axum::serve(stow_listener, stow_app).await;
+    });
+
+    let spooler = dicom_lance::spool::StudySpooler::open(
+        dicom_lance::spool::SpoolConfig {
+            spool_dir,
+            staging_uri: Some("storage://example-bucket/staging".to_string()),
+            ingest_mode: dicom_lance::spool::IngestMode::Staging,
+            grace_ms: 60_000,
+            idle_debounce_ms: 60_000,
+            max_study_wait_ms: 120_000,
+            scan_interval_ms: 60_000,
+            deid: None,
+            max_history_entries: 16,
+            max_inflight_bytes: 64 * 1024 * 1024,
+        },
+        None,
+        Some(Arc::clone(&webhooks)),
+        Some(Arc::clone(&metrics)),
+    )
+    .unwrap();
+
+    let phantom_files = dicom_lance::phantom::generate_phantom_dicom_files(&phantom_dir).unwrap();
+    let ct_file = phantom_files
+        .into_iter()
+        .find(|p| p.to_string_lossy().contains("ct") && p.extension().is_some_and(|e| e == "dcm"))
+        .expect("phantom ct dcm");
+    let raw_ct = bytes::Bytes::from(std::fs::read(&ct_file).unwrap());
+    let obj = dicom_object::open_file(&ct_file).unwrap();
+    let study_uid = obj
+        .element(dicom_dictionary_std::tags::STUDY_INSTANCE_UID)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .trim()
+        .to_string();
+    let sop_uid = obj
+        .element(dicom_dictionary_std::tags::SOP_INSTANCE_UID)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .trim()
+        .to_string();
+    let sop_class = obj
+        .element(dicom_dictionary_std::tags::SOP_CLASS_UID)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .trim()
+        .to_string();
+    let study_hash = dicom_lance::spool::sha256_hex(&study_uid);
+
+    spooler
+        .accept_sop(dicom_lance::spool::SopEnvelope {
+            sop_class_uid: sop_class,
+            sop_instance_uid: sop_uid,
+            transfer_syntax_uid: "1.2.840.10008.1.2.1".to_string(),
+            study_instance_uid: None,
+            series_instance_uid: None,
+            calling_ae: Some("CT_ED".to_string()),
+            called_ae: Some("TOMO_GW".to_string()),
+            association_id: Some(1),
+            payload: dicom_lance::spool::SpoolPayload::Part10Bytes(raw_ct),
+        })
+        .await
+        .unwrap();
+    let assembled = spooler.flush_all().await.unwrap();
+    assert_eq!(assembled.len(), 1);
+    assert!(assembled[0]
+        .manifest_claim_uri
+        .starts_with("storage://example-bucket/staging/manifests/"));
+    assert_eq!(assembled[0].series.len(), 1);
+
+    // Mount Axum router with empty Lance store and staging spooler.
+    let cfg = ServerConfig {
+        ingest_mode: dicom_lance::spool::IngestMode::Staging,
+        ..ServerConfig::default()
+    };
+    let app = dicom_lance::api::build_router_with_gateway_services(
+        store,
+        None,
+        cfg,
+        metrics,
+        jobs,
+        audit,
+        webhooks,
+        Some(Arc::clone(&spooler)),
+    );
+
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/api/studies/{study_hash}/route"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "destination_ae": "PARTNER_STOW",
+                "destination_url": format!("http://{stow_addr}/studies"),
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "route by hash failed: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["instances_sent"], 1);
+    assert_eq!(parsed["study_instance_uid"], study_uid);
+    assert_eq!(stow_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    stow_task.abort();
+    spooler.shutdown().await.unwrap();
 }

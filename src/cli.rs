@@ -213,6 +213,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --dimse-allowed-calling-ae <AE[,AE]> Allowlisted Calling AE Titles (repeatable)\n  \
                        --ingest-mode <MODE>       DIMSE ingest mode: lance, header_only, staging, or both\n  \
                        --spool-dir <PATH>         WAL study spool & staging directory\n  \
+                       --staging-uri <URI>        Object-storage URI prefix for study.assembled manifest_claim_uri\n  \
                        --spool-grace-ms <N>       Post-release study debounce settle ms (default: 500)\n  \
                        --spool-idle-ms <N>        In-study idle debounce ms (default: 5000)\n  \
                        --spool-max-wait-ms <N>    Max study assembly wait cap ms (default: 60000)\n  \
@@ -459,6 +460,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let mut staging_uri = std::env::var("STAGING_URI")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let mut spool_grace_ms: u64 = std::env::var("SPOOL_GRACE_MS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -870,6 +875,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let trimmed = v.trim();
                     if !trimmed.is_empty() {
                         spool_dir = Some(PathBuf::from(trimmed));
+                    }
+                }
+            }
+            "--staging-uri" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        staging_uri = Some(trimmed.to_string());
                     }
                 }
             }
@@ -1399,6 +1412,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             Some(StudySpooler::open(
                 SpoolConfig {
                     spool_dir: resolved_spool_dir,
+                    staging_uri: staging_uri.clone(),
                     ingest_mode,
                     grace_ms: spool_grace_ms,
                     idle_debounce_ms: spool_idle_ms,
