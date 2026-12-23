@@ -4,6 +4,23 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.0] - 2026-12-22
+
+### Changed (Breaking)
+- **Complete Internal Rename (`dicom-lance` → `tomo`, `#38`)**:
+  - Renamed Rust crate and binaries to `tomo` and `tomo-bench` (removed duplicate `src/bin/tomo.rs` and legacy Docker symlink).
+  - Renamed Prometheus metrics prefix (`dicom_lance_*` → `tomo_*`), default DIMSE AE title (`DICOMLANCE` → `TOMO`), WADO/STOW boundaries & export/ZIP filenames (`tomo-*`), default de-identification salt, OTLP tracer/service name, OpenAPI explorer title, FHIR software name, NIfTI description, and OIDC role prefix (`tomo:` only).
+  - Moved Kubernetes manifest (`deploy/k8s/dicom-lance.yaml` → `deploy/k8s/tomo.yaml`) and Helm chart (`deploy/helm/dicom-lance/` → `deploy/helm/tomo/`).
+  - Renamed web package (`dicom-lance-viewer` → `tomo-viewer`) and Python embedding package (`dicom-lance-embed` / `dicom_lance_embed` → `tomo-embed` / `tomo_embed`, `DICOM_LANCE_BIN` → `TOMO_BIN`).
+
+### Added
+- **Refreshed Workstation Preview & Grouped Dependabot (`#38`)**:
+  - Re-captured `docs/preview.png` (`1600×900`) showing the new Tomo header icon mark, Gateway/Run AI/Save SC actions, acquisition metadata, Chest CT SEG overlay, and HU Histogram.
+  - Grouped weekly Dependabot updates for `cargo`, `npm` (`/web`), and `github-actions` in `.github/dependabot.yml`.
+
+### Dependencies
+- Upgraded GitHub Actions workflow pins (`#39`), `/web` dev dependencies (`#40`, `jsdom 31.3.0` `#21`, `vitest 5.1.2` `#16`), `opentelemetry-otlp 0.33.1` (`#19`), `sha2 0.11.1` (`#27`), and `tower-http 0.7.1` (`#29`).
+
 ## [0.24.1] - 2026-12-22
 
 ### Fixed
