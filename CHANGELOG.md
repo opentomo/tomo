@@ -4,6 +4,15 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.26.0] - 2026-12-22
+
+### Added
+- **gRPC Protobuf Gateway Control Plane (`#41`)**:
+  - Added `proto/opentomo/gateway/v1/gateway.proto` and `src/grpc.rs` implementing the 15-RPC `opentomo.gateway.v1.GatewayService` via `tonic` and `prost` (`build.rs` compiles protos with `tonic-build` / `protoc`).
+  - Added RPCs for status, peer management (`UpsertPeer`, `DeletePeer`, `TestPeer`, `ReplaceCallingAes`), peer policies (`GetPeerPolicy`, `UpsertPeerPolicy`, `DeletePeerPolicy`), outbound routing (`EnqueueOutbound`, `GetOutboundStatus`, `RetryOutboundJob`), prefetch (`TriggerPrefetch`), MWL query (`QueryMwl`), and spool flush (`FlushSpool`).
+  - Added `--gateway-grpc-port <PORT>` CLI flag and `GATEWAY_GRPC_PORT` environment variable to serve the gRPC listener alongside HTTP and DIMSE (`serve_with_gateway_services_and_grpc`).
+  - Added server-streaming `WatchAssembledStudies` RPC emitting real-time `AssembledStudyEvent` notifications as studies finish spooling.
+
 ## [0.25.0] - 2026-12-22
 
 ### Changed (Breaking)
