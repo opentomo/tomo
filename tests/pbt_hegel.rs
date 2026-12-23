@@ -7,24 +7,24 @@ use bytes::Bytes;
 use dicom_core::value::{DataSetSequence, PixelFragmentSequence};
 use dicom_core::{DataElement, Length, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::{tags, uids};
-use dicom_lance::api::{
+use tomo::api::{
     constant_time_token_eq, encode_multipart_related, extract_boundary, parse_cors_origins,
     parse_frame_numbers, parse_range_header, seed_phantoms_into_store, split_multipart_related,
 };
-use dicom_lance::auth::{extract_oidc_role, oidc_actor_fingerprint, Role as AuthRole};
-use dicom_lance::codecs::{
+use tomo::auth::{extract_oidc_role, oidc_actor_fingerprint, Role as AuthRole};
+use tomo::codecs::{
     encode_rle_lossless_frame, negotiate_wado_accept, NegotiatedTransferSyntax,
     TS_DEFLATED_IMAGE_FRAME, TS_EXPLICIT_VR_LE, TS_IMPLICIT_VR_LE, TS_RLE_LOSSLESS,
 };
-use dicom_lance::deid::{
+use tomo::deid::{
     parse_dicom_tag_hex, shift_dicom_date, DeidConfig, DeidDateStrategy, DeidPolicyFile,
     DeidProfile,
 };
-use dicom_lance::dicom_ingest::{
+use tomo::dicom_ingest::{
     decode_query_image_to_frame, extract_sr_text, parse_dicom_instances, render_thumbnail_png,
     slice_normal_projection,
 };
-use dicom_lance::dimse::{
+use tomo::dimse::{
     build_part10_from_dimse_dataset, decode_p_data_pdvs, encode_associate_ac, encode_associate_rq,
     encode_dimse_command, encode_p_data_pdv, extract_dimse_dataset_from_part10, parse_associate_ac,
     parse_associate_rq, parse_dimse_command, parse_move_destination_uri, AcceptedContext,
@@ -32,54 +32,54 @@ use dicom_lance::dimse::{
     APPLICATION_CONTEXT_UID, CMD_C_GET_RSP, CMD_C_STORE_RQ, DIMSE_DATASET_PRESENT,
     DIMSE_NO_DATASET, DIMSE_STATUS_PENDING,
 };
-use dicom_lance::embedding::{rrf_fuse, Embedder, LocalMultimodalEmbedder};
-use dicom_lance::export::{
+use tomo::embedding::{rrf_fuse, Embedder, LocalMultimodalEmbedder};
+use tomo::export::{
     escape_csv_field, format_cohort_ndjson, format_series_cohort_csv, format_series_cohort_parquet,
     negotiate_cohort_format, parse_csv_records_rfc4180, parse_csv_row_rfc4180, CohortFormat,
 };
-use dicom_lance::fhir::{dicom_date_to_fhir, match_fhir_date_param};
-use dicom_lance::jobs::{JobCancelError, JobKind, JobManager, JobStatus};
-use dicom_lance::metrics::{
+use tomo::fhir::{dicom_date_to_fhir, match_fhir_date_param};
+use tomo::jobs::{JobCancelError, JobKind, JobManager, JobStatus};
+use tomo::metrics::{
     classify_http_route, escape_prom_label_value, AppMetrics, LATENCY_BUCKETS_SECS,
 };
-use dicom_lance::nifti::{
+use tomo::nifti::{
     build_dicom_seg_from_nifti_mask, decode_nifti_volume, encode_nifti_volume,
     NiftiSegImportOptions, NiftiSliceInput,
 };
-use dicom_lance::onnx_embed::{
+use tomo::onnx_embed::{
     adapt_embedding_to_768, parse_image_norm_preset, pool_sequence_output,
     preprocess_frame_to_nchw_rgb, ImageNormPreset,
 };
-use dicom_lance::part10::{
+use tomo::part10::{
     encode_reconstructed_dimse_dataset, encode_reconstructed_part10,
     negotiate_wado_instance_accept, InstanceReconstructionInput, Part10TransferSyntax,
 };
-use dicom_lance::phantom::{CT_SERIES_UID, CT_STUDY_UID};
-use dicom_lance::qido::{match_dicom_date_range, match_dicom_wildcard, match_uid_list};
-use dicom_lance::render::{
+use tomo::phantom::{CT_SERIES_UID, CT_STUDY_UID};
+use tomo::qido::{match_dicom_date_range, match_dicom_wildcard, match_uid_list};
+use tomo::render::{
     negotiate_rendered_accept, parse_viewport_param, parse_window_param, render_frame_image,
     RenderFrameInput, RenderOptions, RenderedImageFormat, VoiLutFunction,
 };
-use dicom_lance::schema::{
+use tomo::schema::{
     decode_cohort_tags, encode_cohort_tags, FrameRecord, SeriesRecord, EMBEDDING_DIM,
 };
-use dicom_lance::seg::{dicom_cielab_to_rgb, rgb_to_dicom_cielab, unpack_bitpacked_frames};
-use dicom_lance::sql::{
+use tomo::seg::{dicom_cielab_to_rgb, rgb_to_dicom_cielab, unpack_bitpacked_frames};
+use tomo::sql::{
     format_sql_result_csv, validate_readonly_sql, QueryFormat, SqlQueryColumn, SqlQueryResult,
 };
-use dicom_lance::sr::{
+use tomo::sr::{
     build_tid1500_measurement_sr, MeasurementInput, MeasurementSrRequest, MeasurementToolKind,
 };
-use dicom_lance::store::{
+use tomo::store::{
     normalize_cohort_tags, parse_storage_root, validate_cohort_tag, validate_sql_literal,
     validate_study_date_yyyymmdd, DicomLanceStore, SeriesSummary, MAX_COHORT_TAGS_PER_SERIES,
 };
-use dicom_lance::ups::{
+use tomo::ups::{
     parse_create_ups_payload, workitem_to_dicom_json, ChangeUpsStateRequest,
     CreateUpsWorkitemRequest, UpsError, UpsState, UpsWorklist,
 };
-use dicom_lance::wado_uri::{parse_wado_uri_request, WadoUriError, WadoUriQuery, WadoUriTarget};
-use dicom_lance::webhooks::{
+use tomo::wado_uri::{parse_wado_uri_request, WadoUriError, WadoUriQuery, WadoUriTarget};
+use tomo::webhooks::{
     hmac_sha256_hex, validate_webhook_events, validate_webhook_url, SUPPORTED_WEBHOOK_EVENTS,
 };
 use dicom_object::{from_reader, FileMetaTableBuilder, InMemDicomObject};
@@ -2192,7 +2192,7 @@ fn pbt_prometheus_metrics_formatting_and_histogram_invariants(tc: TestCase) {
     let body = metrics.render_prometheus(None);
     let mut bucket_vals = Vec::with_capacity(LATENCY_BUCKETS_SECS.len());
     for bound in LATENCY_BUCKETS_SECS {
-        let needle = format!("dicom_lance_http_request_duration_seconds_bucket{{le=\"{bound}\"}} ");
+        let needle = format!("tomo_http_request_duration_seconds_bucket{{le=\"{bound}\"}} ");
         let line = body.lines().find(|l| l.starts_with(&needle)).unwrap();
         let val = line[needle.len()..].trim().parse::<u64>().unwrap();
         bucket_vals.push(val);
@@ -2205,7 +2205,7 @@ fn pbt_prometheus_metrics_formatting_and_histogram_invariants(tc: TestCase) {
     }
     let inf_line = body
         .lines()
-        .find(|l| l.starts_with("dicom_lance_http_request_duration_seconds_bucket{le=\"+Inf\"} "))
+        .find(|l| l.starts_with("tomo_http_request_duration_seconds_bucket{le=\"+Inf\"} "))
         .unwrap();
     let inf_val = inf_line
         .split_whitespace()
@@ -2215,7 +2215,7 @@ fn pbt_prometheus_metrics_formatting_and_histogram_invariants(tc: TestCase) {
         .unwrap();
     let count_line = body
         .lines()
-        .find(|l| l.starts_with("dicom_lance_http_request_duration_seconds_count "))
+        .find(|l| l.starts_with("tomo_http_request_duration_seconds_count "))
         .unwrap();
     let count_val = count_line
         .split_whitespace()
@@ -2604,8 +2604,8 @@ fn pbt_bulk_tag_set_algebra_and_route(tc: TestCase) {
         .collect();
 
     let once =
-        dicom_lance::store::apply_cohort_tag_delta(&existing, &add_tags, &remove_tags).unwrap();
-    let twice = dicom_lance::store::apply_cohort_tag_delta(&once, &add_tags, &remove_tags).unwrap();
+        tomo::store::apply_cohort_tag_delta(&existing, &add_tags, &remove_tags).unwrap();
+    let twice = tomo::store::apply_cohort_tag_delta(&once, &add_tags, &remove_tags).unwrap();
 
     assert_eq!(once, twice, "bulk tag delta must be idempotent");
     assert!(once.len() <= MAX_COHORT_TAGS_PER_SERIES);
@@ -2621,8 +2621,8 @@ fn pbt_bulk_tag_set_algebra_and_route(tc: TestCase) {
 
 #[hegel::test]
 fn pbt_rbac_role_lattice_and_audit_hash_chain(tc: TestCase) {
-    use dicom_lance::audit::{verify_audit_file, AuditSink};
-    use dicom_lance::auth::{
+    use tomo::audit::{verify_audit_file, AuditSink};
+    use tomo::auth::{
         authenticate_token, required_role_for_request, token_fingerprint, AuthContext, Role,
     };
 
@@ -2727,10 +2727,10 @@ fn pbt_rbac_role_lattice_and_audit_hash_chain(tc: TestCase) {
 
 #[hegel::test]
 fn pbt_zip_archive_round_trip_and_cmove_command_codec(tc: TestCase) {
-    use dicom_lance::dimse::{
+    use tomo::dimse::{
         parse_dimse_command, parse_move_destinations, CMD_C_MOVE_RQ, DIMSE_DATASET_PRESENT,
     };
-    use dicom_lance::part10::{build_zip_archive, parse_zip_and_verify, ZipEntryInput};
+    use tomo::part10::{build_zip_archive, parse_zip_and_verify, ZipEntryInput};
 
     let n_files = tc.draw(gs::integers::<usize>().min_value(0).max_value(6));
     let mut entries = Vec::with_capacity(n_files);
@@ -2767,7 +2767,7 @@ fn pbt_zip_archive_round_trip_and_cmove_command_codec(tc: TestCase) {
 
     let ae = tc.draw(gs::from_regex(r"[A-Z0-9_]{1,15}"));
     let move_cmd = DimseCommand {
-        affected_sop_class_uid: dicom_lance::dimse::STUDY_ROOT_QR_MOVE_UID.to_string(),
+        affected_sop_class_uid: tomo::dimse::STUDY_ROOT_QR_MOVE_UID.to_string(),
         command_field: CMD_C_MOVE_RQ,
         message_id: Some(11),
         message_id_being_responded_to: None,
@@ -2809,9 +2809,9 @@ fn pbt_zip_archive_round_trip_and_cmove_command_codec(tc: TestCase) {
 
 #[hegel::test]
 fn pbt_openapi_spec_and_route_rbac_invariants(tc: TestCase) {
-    use dicom_lance::auth::{required_role_for_request, Role};
-    use dicom_lance::metrics::classify_http_route;
-    use dicom_lance::openapi::build_openapi_spec;
+    use tomo::auth::{required_role_for_request, Role};
+    use tomo::metrics::classify_http_route;
+    use tomo::openapi::build_openapi_spec;
 
     let spec = build_openapi_spec();
     assert_eq!(spec["openapi"].as_str(), Some("3.1.0"));
@@ -3000,7 +3000,7 @@ fn pbt_openapi_spec_and_route_rbac_invariants(tc: TestCase) {
 
 #[hegel::test]
 fn pbt_retention_policy_cutoff_and_tag_protection_invariants(tc: TestCase) {
-    use dicom_lance::store::{
+    use tomo::store::{
         civil_yyyymmdd_from_unix_days, resolve_retention_cutoff_date, select_retention_candidates,
         SeriesSummary, StudySummary,
     };
@@ -3078,7 +3078,7 @@ fn prop_oidc_role_extraction_is_monotonic_and_fingerprint_stable(tc: TestCase) {
         "annotate",
         "curator",
         "tomo:admin",
-        "dicom-lance:annotate",
+        "tomo:annotate",
         "offline_access",
         "uma_authorization",
         "unknown_role",
@@ -3091,7 +3091,7 @@ fn prop_oidc_role_extraction_is_monotonic_and_fingerprint_stable(tc: TestCase) {
         chosen.push(role_str);
         let mapped = match role_str {
             "read" | "viewer" => Some(AuthRole::Read),
-            "annotate" | "curator" | "dicom-lance:annotate" => Some(AuthRole::Annotate),
+            "annotate" | "curator" | "tomo:annotate" => Some(AuthRole::Annotate),
             "tomo:admin" => Some(AuthRole::Admin),
             _ => None,
         };
@@ -3536,7 +3536,7 @@ fn pbt_nifti_volume_and_seg_roundtrip(tc: TestCase) {
     }
     let mask_nii = encode_nifti_volume(&mask_slices, gzip).unwrap();
     let decoded_mask = decode_nifti_volume(&mask_nii).unwrap();
-    let summary = dicom_lance::store::SeriesSummary {
+    let summary = tomo::store::SeriesSummary {
         study_instance_uid: "1.2.3".to_string(),
         series_instance_uid: "1.2.3.4".to_string(),
         patient_id: "P".to_string(),
@@ -3709,11 +3709,11 @@ fn pbt_parquet_cohort_export_roundtrip(tc: TestCase) {
 
 #[hegel::test(test_cases = 20)]
 fn pbt_ai_inference_connected_component_and_radiomics_invariants(tc: TestCase) {
-    use dicom_lance::inference::{
+    use tomo::inference::{
         run_builtin_inference, InferenceConfig, InferenceRequest, MODEL_CT_NODULE,
         MODEL_RADIOMICS_QC,
     };
-    use dicom_lance::nifti::NiftiSliceInput;
+    use tomo::nifti::NiftiSliceInput;
 
     let lesion_hu = tc.draw(gs::integers::<i16>().min_value(-150).max_value(200));
     let bg_hu = tc.draw(gs::integers::<i16>().min_value(-950).max_value(-650));
@@ -3811,18 +3811,18 @@ fn pbt_ai_inference_connected_component_and_radiomics_invariants(tc: TestCase) {
 
 #[hegel::test(test_cases = 20)]
 fn pbt_gsps_fhir_task_and_jpeg_transcode_invariants(tc: TestCase) {
-    use dicom_lance::codecs::{
+    use tomo::codecs::{
         encode_jpeg_baseline_frame, negotiate_wado_accept, NegotiatedTransferSyntax,
         TS_JPEG_BASELINE,
     };
-    use dicom_lance::fhir::{
+    use tomo::fhir::{
         build_fhir_task, fhir_priority_to_ups, fhir_task_status_to_ups, parse_fhir_task_create,
         ups_priority_to_fhir, ups_state_to_fhir_task_status,
     };
-    use dicom_lance::gsps::{
+    use tomo::gsps::{
         build_gsps_part10, parse_gsps_from_dicom_json, CreateGspsRequest, GspsTextAnnotation,
     };
-    use dicom_lance::ups::{UpsPriority, UpsState, UpsWorkitem};
+    use tomo::ups::{UpsPriority, UpsState, UpsWorkitem};
 
     let rot_idx = tc.draw(gs::integers::<usize>().min_value(0).max_value(3));
     let rotation_deg = [0, 90, 180, 270][rot_idx];
@@ -3975,8 +3975,8 @@ fn pbt_arrow_ipc_cohort_export_and_saved_sql_invariants(tc: TestCase) {
     use std::io::Cursor;
 
     use arrow_array::cast::AsArray;
-    use dicom_lance::export::format_series_cohort_arrow_ipc;
-    use dicom_lance::sql::{CreateSavedSqlRequest, SavedSqlStore};
+    use tomo::export::format_series_cohort_arrow_ipc;
+    use tomo::sql::{CreateSavedSqlRequest, SavedSqlStore};
 
     let n = tc.draw(gs::integers::<usize>().min_value(1).max_value(10));
     let mut rows = Vec::with_capacity(n);
@@ -4042,7 +4042,7 @@ fn pbt_arrow_ipc_cohort_export_and_saved_sql_invariants(tc: TestCase) {
 
 #[hegel::test]
 fn pbt_prefetch_selection_invariants(tc: TestCase) {
-    use dicom_lance::prefetch::{select_prior_studies, PrefetchPolicy, StudyCandidate};
+    use tomo::prefetch::{select_prior_studies, PrefetchPolicy, StudyCandidate};
 
     let max_priors = tc.draw(gs::integers::<usize>().min_value(0).max_value(5));
     let lookback_days = tc.draw(gs::integers::<u32>().min_value(1).max_value(730));

@@ -1,27 +1,23 @@
 [package]
-name = "dicom-lance"
+name = "tomo"
 version = "0.24.1"
 edition = "2021"
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/opentomo/tomo"
-homepage = "https://github.com/opentomo/tomo"
-default-run = "dicom-lance"
-description = "Tomo (dicom-lance) — Open Medical Imaging Lakehouse: DICOM Part-10, Lance v2.2 Blob V2, DICOMweb/DIMSE, and Cornerstone3D viewer"
+homepage = "https://opentomo.github.io/tomo/"
+default-run = "tomo"
+description = "Tomo — Open Medical Imaging Lakehouse: DICOM Part-10, Lance v2.2 Blob V2, DICOMweb/DIMSE, and Cornerstone3D viewer"
 keywords = ["dicom", "lance", "dicomweb", "medical-imaging", "cornerstone3d"]
 categories = ["science", "multimedia::images", "web-programming"]
 
 [[bin]]
-name = "dicom-lance"
+name = "tomo"
 path = "src/main.rs"
 
 [[bin]]
-name = "tomo"
-path = "src/bin/tomo.rs"
-
-[[bin]]
-name = "dicom-lance-bench"
-path = "src/bin/dicom-lance-bench.rs"
+name = "tomo-bench"
+path = "src/bin/tomo-bench.rs"
 
 [features]
 default = []

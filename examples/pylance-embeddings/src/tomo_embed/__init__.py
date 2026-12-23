@@ -1,12 +1,12 @@
-"""Python / AI ecosystem interop package for dicom-lance datasets."""
+"""Python / AI ecosystem interop package for tomo datasets."""
 
-from dicom_lance_embed.dataset import (
+from tomo_embed.dataset import (
     LanceCohortDataset,
     assign_patient_split,
     assign_patient_splits,
     decode_cohort_tags,
 )
-from dicom_lance_embed.embedders import (
+from tomo_embed.embedders import (
     EMBEDDING_DIM,
     PIXEL_DIMS,
     TEXT_DIMS,
@@ -15,7 +15,7 @@ from dicom_lance_embed.embedders import (
     RadiomicsEmbedder,
     l2_normalize,
 )
-from dicom_lance_embed.loader import (
+from tomo_embed.loader import (
     decode_frame_pixels,
     iter_lance_frames,
     list_lance_versions,
@@ -23,7 +23,7 @@ from dicom_lance_embed.loader import (
     open_lance_dataset,
     window_to_uint8,
 )
-from dicom_lance_embed.writer import (
+from tomo_embed.writer import (
     UpdateReport,
     invalidate_server_cache,
     update_embeddings,

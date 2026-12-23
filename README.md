@@ -70,7 +70,7 @@ flowchart LR
 - **Configurable PS3.15 De-identification Profiles (`src/deid.rs`)**: Enable server-wide via `--deidentify` (`DEIDENTIFY=true`) with `--deidentify-salt` (`DEIDENTIFY_SALT`), `--deid-profile` (`basic`, `retain_longitudinal_dates`, `retain_safe_private`, `research_custom`), optional `--deid-policy <PATH>` JSON tag/creator rules, per-request `?deidentify=true` on upload / STOW-RS / seed / archive ZIP endpoints (`De-identify PHI` checkbox in the Upload modal or **De-ID ZIP** in the study sidebar), and dry-run tag diffs via Admin `POST /api/deid/preview`. Strips non-allowlisted private tags and direct PHI/observer attributes, shifts or generalizes dates while preserving longitudinal intervals, pseudonymizes patient identifiers, and deterministically remaps Study/Series/SOP/FrameOfReference UIDs so multi-series `CT`/`SR`/`SEG` links remain intact.
 - **Scoped RBAC, OIDC Tenant Isolation, Startup Guards & CORS Allowlist (`src/auth.rs`, `src/api.rs`, `src/main.rs`)**: Enable fixed-time `Authorization: Bearer` checks on all `/api/*` and `/dicomweb/*` routes with `--api-token` (`API_TOKEN`, legacy `admin`), or role-scoped `--api-token-read` (`API_TOKEN_READ`), `--api-token-annotate` (`API_TOKEN_ANNOTATE`), and `--api-token-admin` (`API_TOKEN_ADMIN`), or OIDC JWTs with tenant claim enforcement (`--oidc-tenant-claim` / `--expected-tenant`), startup security guards (`--disable-static-tokens`, explicit non-default `--deidentify-salt` on non-loopback hosts), and repeatable `--cors-origin` (`CORS_ORIGINS`). Binding a non-loopback `--host` automatically disables `/api/ingest/directory` (`403 Forbidden`) unless `--allow-directory-ingest` is explicitly set.
 - **Prometheus Telemetry, OTLP Tracing, Webhooks & Zero-PHI Audit (`src/metrics.rs`, `src/webhooks.rs`, `src/audit.rs`)**: Exposes lock-free OpenMetrics/Prometheus gauges & counters at `GET /metrics` (plus optional OpenTelemetry OTLP gRPC tracing via `--features otlp` & `--otlp-endpoint`), structured zero-PHI stdout JSON audit emission (`--audit-stdout-json`), an optional append-only SHA-256 hash-chained NDJSON sink (`--audit-log` / `AUDIT_LOG_PATH`, Admin `GET /api/audit`), and signed event-driven webhooks (`--webhook-url`, `--webhook-secret`, `--webhook-events`, Admin `/api/webhooks` + Workstation **Webhooks** modal) with exponential backoff retries and `X-Tomo-Signature-256` HMAC-SHA256 signatures.
-- **Study & Series Deletion, Retention Policy, Async Jobs, Compaction & Live Re-Embedding (`src/store.rs`, `src/jobs.rs`, `web/src/App.tsx`)**: Remove entire studies (`DELETE /api/studies/{study}`) or individual series (`DELETE /api/studies/{study}/series/{series}`) across both Lance datasets with two-step `Delete` -> `Confirm` confirmation in the sidebar (`dicom_lance_studies_deleted_total`, `dicom_lance_series_deleted_total`), evaluate or apply tag-protected expiration policies via `POST /api/maintenance/retention` (`dry_run: true` preview + **Study Retention Policy** in the **Maintenance** modal), compact deleted fragments & old versions/blobs via `POST /api/maintenance/compact`, inspect active embedders or incrementally recompute stale embeddings via `POST /api/maintenance/reembed`, and run long maintenance asynchronously via `?async=true` + `/api/jobs/{id}` (`202 Accepted` progress polling and cooperative cancellation) alongside graceful `SIGINT`/`SIGTERM` shutdown.
+- **Study & Series Deletion, Retention Policy, Async Jobs, Compaction & Live Re-Embedding (`src/store.rs`, `src/jobs.rs`, `web/src/App.tsx`)**: Remove entire studies (`DELETE /api/studies/{study}`) or individual series (`DELETE /api/studies/{study}/series/{series}`) across both Lance datasets with two-step `Delete` -> `Confirm` confirmation in the sidebar (`tomo_studies_deleted_total`, `tomo_series_deleted_total`), evaluate or apply tag-protected expiration policies via `POST /api/maintenance/retention` (`dry_run: true` preview + **Study Retention Policy** in the **Maintenance** modal), compact deleted fragments & old versions/blobs via `POST /api/maintenance/compact`, inspect active embedders or incrementally recompute stale embeddings via `POST /api/maintenance/reembed`, and run long maintenance asynchronously via `?async=true` + `/api/jobs/{id}` (`202 Accepted` progress polling and cooperative cancellation) alongside graceful `SIGINT`/`SIGTERM` shutdown.
 
 ```bash
 # Hardened server startup with PS3.15 de-identification, Bearer auth, and CORS allowlist
@@ -117,10 +117,10 @@ brew install ./packaging/homebrew/tomo.rb
 
 # Run offline read-only lakehouse diagnostics, test a DIMSE C-ECHO peer, or push DICOM files (C-STORE / STOW-RS):
 tomo doctor --data-dir ./data --json
-tomo echo 127.0.0.1:11112 --called-ae DICOMLANCE --json
-tomo find 127.0.0.1:11112 --called-ae DICOMLANCE --level study --modality CT --redact-phi --json
-tomo get 127.0.0.1:11112 --called-ae DICOMLANCE --study-uid <STUDY_UID> --output ./retrieved --json
-tomo send 127.0.0.1:11112 ./study-dir --called-ae DICOMLANCE --json
+tomo echo 127.0.0.1:11112 --called-ae TOMO --json
+tomo find 127.0.0.1:11112 --called-ae TOMO --level study --modality CT --redact-phi --json
+tomo get 127.0.0.1:11112 --called-ae TOMO --study-uid <STUDY_UID> --output ./retrieved --json
+tomo send 127.0.0.1:11112 ./study-dir --called-ae TOMO --json
 DEID_SALT="<secret>" tomo deid ./study-dir --output ./study-deid --profile retain_longitudinal_dates --json
 tomo dump ./study-dir/slice-0.dcm --redact-phi --json
 DEID_SALT="<secret>" tomo ingest ./study-dir --data-dir ./data --deidentify --json
@@ -130,15 +130,15 @@ tomo export --data-dir ./data --kind series --format parquet --output ./series.p
 docker compose up -d
 
 # Or deploy to Kubernetes (raw manifests or production Helm v3 chart with Ingress/NetworkPolicy/ServiceMonitor)
-kubectl apply -f deploy/k8s/dicom-lance.yaml
-helm upgrade --install tomo ./deploy/helm/dicom-lance
+kubectl apply -f deploy/k8s/tomo.yaml
+helm upgrade --install tomo ./deploy/helm/tomo
 
 # Or build locally (multi-stage Dockerfile with cargo-chef dependency layer caching)
 docker build -t tomo .
 docker run --rm -p 8090:8090 -e SEED_ON_START=true tomo
 ```
 
-See [compose.yaml](compose.yaml), [deploy/k8s/dicom-lance.yaml](deploy/k8s/dicom-lance.yaml), and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for production hardening, TLS reverse-proxy setup, DIMSE isolation, and Lance compaction runbooks. Open **http://127.0.0.1:8090** in your browser.
+See [compose.yaml](compose.yaml), [deploy/k8s/tomo.yaml](deploy/k8s/tomo.yaml), and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for production hardening, TLS reverse-proxy setup, DIMSE isolation, and Lance compaction runbooks. Open **http://127.0.0.1:8090** in your browser.
 
 ### Example `curl` Commands
 
@@ -203,12 +203,12 @@ curl -s "http://127.0.0.1:8090/dicomweb/series?Modality=SEG&includefield=0010001
 curl -s "http://127.0.0.1:8090/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/instances?InstanceNumber=23&includefield=all" | jq
 
 # Optional bidirectional DIMSE SCP listener (C-ECHO / C-STORE / C-FIND / C-GET / C-MOVE)
-cargo run --release -- --port 8090 --dimse-port 11112 --dimse-ae-title DICOMLANCE --dimse-move-dest PACS2=127.0.0.1:11113 --data-dir ./data
-echoscu -aec DICOMLANCE 127.0.0.1 11112
-storescu -aec DICOMLANCE 127.0.0.1 11112 /path/to/study/*.dcm
-findscu -S -aec DICOMLANCE 127.0.0.1 11112 -k QueryRetrieveLevel=STUDY -k PatientName="Rivera*"
-getscu -S -aec DICOMLANCE 127.0.0.1 11112 -k QueryRetrieveLevel=SERIES -k SeriesInstanceUID=1.2.826.0.1.3680043.10.5432.2001.1
-movescu -S -aec DICOMLANCE -aem PACS2 127.0.0.1 11112 -k QueryRetrieveLevel=STUDY -k StudyInstanceUID=1.2.826.0.1.3680043.10.5432.2001
+cargo run --release -- --port 8090 --dimse-port 11112 --dimse-ae-title TOMO --dimse-move-dest PACS2=127.0.0.1:11113 --data-dir ./data
+echoscu -aec TOMO 127.0.0.1 11112
+storescu -aec TOMO 127.0.0.1 11112 /path/to/study/*.dcm
+findscu -S -aec TOMO 127.0.0.1 11112 -k QueryRetrieveLevel=STUDY -k PatientName="Rivera*"
+getscu -S -aec TOMO 127.0.0.1 11112 -k QueryRetrieveLevel=SERIES -k SeriesInstanceUID=1.2.826.0.1.3680043.10.5432.2001.1
+movescu -S -aec TOMO -aem PACS2 127.0.0.1 11112 -k QueryRetrieveLevel=STUDY -k StudyInstanceUID=1.2.826.0.1.3680043.10.5432.2001
 ```
 
 ## Benchmarks & Head-to-Head Comparisons
@@ -220,7 +220,7 @@ Measured in release mode on an Apple M2 (`24 GiB` RAM, local APFS NVMe SSD, `v0.
 - **Zero-Pixel-I/O Metadata & Streaming WADO-RS**: `/frames-manifest` in **`1.38–1.61 ms` p50** (**`3.2x–6.5x` faster** than directory scan + JSON header parsing), and 32-frame `16 MiB` `512×512` WADO-RS streaming at **`2.62 ms` p50 TTFB** (**`2.23x` faster TTFB** than buffered flat-file multipart assembly).
 - **Python ML DataLoader (`pylance` `take_blobs`, `2,048 × 512×512` = `1.0 GiB`)**: Full sequential epoch in **`1,145.9 ms`** (**`1,787 frames/sec`**) and random 32-frame mini-batches in **`25.52 ms` p50** (`1,266 fps`) from **`9` files** (**`227.7x` fewer files** and `-0.61 MiB` smaller footprint than SQLite WAL + `2,048` loose `.raw` files at `745.8 ms` / `16.77 ms` warm cache).
 
-See [BENCHMARKS.md](BENCHMARKS.md), `src/bin/dicom-lance-bench.rs`, and `examples/pylance-embeddings/src/dicom_lance_embed/bench.py` for full tables, trade-offs, and reproduction commands.
+See [BENCHMARKS.md](BENCHMARKS.md), `src/bin/tomo-bench.rs`, and `examples/pylance-embeddings/src/tomo_embed/bench.py` for full tables, trade-offs, and reproduction commands.
 
 ## Test Suites
 

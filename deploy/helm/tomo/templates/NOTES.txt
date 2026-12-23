@@ -1,0 +1,10 @@
+tomo has been deployed.
+
+- Service: {{ include "tomo.fullname" . }} (HTTP :{{ .Values.service.httpPort }} -> 8090{{- if .Values.dimse.enabled }}, DIMSE :{{ .Values.service.dimsePort }} ({{ .Values.dimse.aeTitle }}){{- end }})
+- Persistence: {{ include "tomo.pvcName" . }} ({{ .Values.persistence.size }} {{ .Values.persistence.accessMode }})
+{{- if .Values.audit.enabled }}
+- Durable SHA-256 Audit Sink: {{ .Values.audit.path }}
+{{- end }}
+
+Verify pod readiness:
+  kubectl get pods -l app.kubernetes.io/instance={{ .Release.Name }}

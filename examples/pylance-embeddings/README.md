@@ -1,6 +1,6 @@
 # Python / AI Interop (`uv` + `pylance`)
 
-Recompute and push 768-d multimodal embeddings directly into **`dicom_series.lance`** and **`dicom_frames.lance`** (`Lance v2.2` + `Blob V2`) from Python/NumPy/PyTorch while a `dicom-lance` server is live.
+Recompute and push 768-d multimodal embeddings directly into **`dicom_series.lance`** and **`dicom_frames.lance`** (`Lance v2.2` + `Blob V2`) from Python/NumPy/PyTorch while a `tomo` server is live.
 
 ## Quickstart (CPU-Only — No GPU Required)
 
@@ -11,17 +11,17 @@ cd examples/pylance-embeddings
 uv sync --locked
 
 # 1. Re-embed with pure-NumPy 768-d radiomics and invalidate live server dataset handles (CPU)
-uv run dicom-lance-embed --data-dir ../../data --reload-url http://127.0.0.1:8090
+uv run tomo-embed --data-dir ../../data --reload-url http://127.0.0.1:8090
 
 # 2. Reproduce the CPU Python ML DataLoader head-to-head benchmark (pylance vs SQLite + flat files)
-uv run python -m dicom_lance_embed.bench --frames 2048 --dim 512 --batch-size 32 --batches 64
+uv run python -m tomo_embed.bench --frames 2048 --dim 512 --batch-size 32 --batches 64
 ```
 
 ### Foundation Model & HTTP Embedding Backends
 
 1. **OpenAI-compatible `/v1/embeddings` (Ollama / `llama.cpp` server on CPU, TEI, OpenAI):**
    ```bash
-   uv run dicom-lance-embed --backend openai \
+   uv run tomo-embed --backend openai \
      --embedder-url http://127.0.0.1:11434/v1/embeddings \
      --model nomic-embed-text \
      --data-dir ../../data \
@@ -30,12 +30,12 @@ uv run python -m dicom_lance_embed.bench --frames 2048 --dim 512 --batch-size 32
 2. **BioMedCLIP (optional heavy dependency group, runs on CPU with `--device cpu`):**
    ```bash
    uv sync --extra biomedclip
-   uv run dicom-lance-embed --backend biomedclip --device cpu --data-dir ../../data --reload-url http://127.0.0.1:8090
+   uv run tomo-embed --backend biomedclip --device cpu --data-dir ../../data --reload-url http://127.0.0.1:8090
 
-   # Or export BioMedCLIP vision/text ONNX + tokenizer once for pure-Rust `dicom-lance --features onnx`,
+   # Or export BioMedCLIP vision/text ONNX + tokenizer once for pure-Rust `tomo --features onnx`,
    # then migrate an existing store in-place without rewriting Blob V2 pixels via:
    # curl -sf -X POST http://127.0.0.1:8090/api/maintenance/reembed | jq
-   uv run dicom-lance-export-onnx --output-dir ../../models/biomedclip-onnx --quantize-int8
+   uv run tomo-export-onnx --output-dir ../../models/biomedclip-onnx --quantize-int8
    ```
 
 ## How It Works
@@ -49,7 +49,7 @@ uv run python -m dicom_lance_embed.bench --frames 2048 --dim 512 --batch-size 32
 Filter curated cohorts directly by persistent `cohort_tags`, modality, and pinned `Lance` dataset versions with deterministic `patient_id`-grouped `train`/`val`/`test` splitting (zero patient/slice leakage across splits):
 
 ```python
-from dicom_lance_embed import (
+from tomo_embed import (
     LanceCohortDataset,
     assign_patient_splits,
     list_lance_versions,

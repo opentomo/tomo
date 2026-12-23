@@ -1,9 +1,9 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "dicom-lance.fullname" . }}
+  name: {{ include "tomo.fullname" . }}
   labels:
-    {{- include "dicom-lance.labels" . | nindent 4 }}
+    {{- include "tomo.labels" . | nindent 4 }}
 spec:
   # Single-writer Lance dataset layout requires one active writer with Recreate rollout.
   replicas: 1
@@ -11,11 +11,11 @@ spec:
     type: Recreate
   selector:
     matchLabels:
-      {{- include "dicom-lance.selectorLabels" . | nindent 6 }}
+      {{- include "tomo.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "dicom-lance.selectorLabels" . | nindent 8 }}
+        {{- include "tomo.selectorLabels" . | nindent 8 }}
     spec:
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
@@ -96,7 +96,7 @@ spec:
             - name: EMBEDDER_API_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "dicom-lance.secretName" . }}
+                  name: {{ include "tomo.secretName" . }}
                   key: EMBEDDER_API_KEY
             {{- end }}
             {{- end }}
@@ -111,7 +111,7 @@ spec:
             - name: WEBHOOK_SECRET
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "dicom-lance.secretName" . }}
+                  name: {{ include "tomo.secretName" . }}
                   key: WEBHOOK_SECRET
             {{- end }}
             {{- end }}
@@ -132,7 +132,7 @@ spec:
             - name: INFERENCE_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "dicom-lance.secretName" . }}
+                  name: {{ include "tomo.secretName" . }}
                   key: INFERENCE_TOKEN
             {{- end }}
             {{- end }}
@@ -226,28 +226,28 @@ spec:
             - name: API_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "dicom-lance.secretName" . }}
+                  name: {{ include "tomo.secretName" . }}
                   key: API_TOKEN
             {{- end }}
             {{- if .Values.rbac.readTokens }}
             - name: API_TOKEN_READ
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "dicom-lance.secretName" . }}
+                  name: {{ include "tomo.secretName" . }}
                   key: API_TOKEN_READ
             {{- end }}
             {{- if .Values.rbac.annotateTokens }}
             - name: API_TOKEN_ANNOTATE
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "dicom-lance.secretName" . }}
+                  name: {{ include "tomo.secretName" . }}
                   key: API_TOKEN_ANNOTATE
             {{- end }}
             {{- if .Values.rbac.adminTokens }}
             - name: API_TOKEN_ADMIN
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "dicom-lance.secretName" . }}
+                  name: {{ include "tomo.secretName" . }}
                   key: API_TOKEN_ADMIN
             {{- end }}
             {{- end }}
@@ -282,7 +282,7 @@ spec:
             - name: DEIDENTIFY_SALT
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "dicom-lance.secretName" . }}
+                  name: {{ include "tomo.secretName" . }}
                   key: DEIDENTIFY_SALT
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
@@ -317,7 +317,7 @@ spec:
         - name: data
           {{- if .Values.persistence.enabled }}
           persistentVolumeClaim:
-            claimName: {{ include "dicom-lance.pvcName" . }}
+            claimName: {{ include "tomo.pvcName" . }}
           {{- else }}
           emptyDir: {}
           {{- end }}

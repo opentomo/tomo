@@ -22,10 +22,10 @@ class OnnxExportResult:
 
 def build_export_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="dicom-lance-export-onnx",
+        prog="tomo-export-onnx",
         description=(
             "Export CPU-only ONNX vision/text graphs + HuggingFace tokenizer.json for "
-            "`dicom-lance --features onnx` (no GPU required)."
+            "`tomo --features onnx` (no GPU required)."
         ),
     )
     parser.add_argument(

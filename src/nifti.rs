@@ -344,7 +344,7 @@ fn build_nifti1_header(
     hdr[116..120].copy_from_slice(&scl_inter.to_le_bytes());
     hdr[123] = 2; // NIFTI_UNITS_MM
 
-    let descrip = b"Tomo dicom-lance NIfTI-1";
+    let descrip = b"Tomo NIfTI-1";
     hdr[148..148 + descrip.len()].copy_from_slice(descrip);
 
     hdr[252..254].copy_from_slice(&1i16.to_le_bytes()); // qform_code = 1 (scanner anat)

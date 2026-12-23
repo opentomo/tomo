@@ -1,4 +1,4 @@
-"""CLI entry point for updating dicom-lance embeddings from Python."""
+"""CLI entry point for updating tomo embeddings from Python."""
 
 from __future__ import annotations
 
@@ -8,23 +8,23 @@ import json
 import os
 import sys
 
-from dicom_lance_embed.embedders import (
+from tomo_embed.embedders import (
     BioMedClipEmbedder,
     OpenAICompatibleEmbedder,
     RadiomicsEmbedder,
 )
-from dicom_lance_embed.writer import update_embeddings
+from tomo_embed.writer import update_embeddings
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="dicom-lance-embed",
+        prog="tomo-embed",
         description="Compute 768-d embeddings over Lance v2.2 DICOM Blob V2 frames via pylance.",
     )
     parser.add_argument(
         "--data-dir",
         default="./data",
-        help="Root dicom-lance data directory containing lance/dicom_series.lance and dicom_frames.lance",
+        help="Root tomo data directory containing lance/dicom_series.lance and dicom_frames.lance",
     )
     parser.add_argument(
         "--backend",
@@ -56,7 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--reload-url",
         default=None,
-        help="Optional running dicom-lance URL (e.g. http://127.0.0.1:8090) to invalidate cached handles",
+        help="Optional running tomo URL (e.g. http://127.0.0.1:8090) to invalidate cached handles",
     )
     return parser
 

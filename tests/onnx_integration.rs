@@ -3,13 +3,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use dicom_lance::api::seed_phantoms_into_store;
-use dicom_lance::dicom_ingest::parse_dicom_instances;
-use dicom_lance::embedding::Embedder;
-use dicom_lance::onnx_embed::{OnnxEmbedder, OnnxEmbedderConfig};
-use dicom_lance::phantom::generate_phantom_dicom_files;
-use dicom_lance::schema::EMBEDDING_DIM;
-use dicom_lance::store::{DicomLanceStore, ReembedOptions, SearchMode};
+use tomo::api::seed_phantoms_into_store;
+use tomo::dicom_ingest::parse_dicom_instances;
+use tomo::embedding::Embedder;
+use tomo::onnx_embed::{OnnxEmbedder, OnnxEmbedderConfig};
+use tomo::phantom::generate_phantom_dicom_files;
+use tomo::schema::EMBEDDING_DIM;
+use tomo::store::{DicomLanceStore, ReembedOptions, SearchMode};
 
 fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
     loop {
@@ -126,7 +126,7 @@ fn wrap_onnx_model(graph_bytes: &[u8]) -> Vec<u8> {
     push_varint_field(2, 17, &mut opset); // Opset 17 (ai.onnx default domain)
     let mut model = Vec::new();
     push_varint_field(1, 8, &mut model); // IR version 8
-    push_bytes_field(2, b"dicom-lance-test", &mut model);
+    push_bytes_field(2, b"tomo-test", &mut model);
     push_bytes_field(7, graph_bytes, &mut model);
     push_bytes_field(8, &opset, &mut model);
     model

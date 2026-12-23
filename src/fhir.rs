@@ -132,7 +132,7 @@ pub fn build_capability_statement(version: &str) -> Value {
         "kind": "instance",
         "fhirVersion": "4.0.1",
         "software": {
-            "name": "Tomo (dicom-lance)",
+            "name": "Tomo",
             "version": version
         },
         "format": ["json", "application/fhir+json"],

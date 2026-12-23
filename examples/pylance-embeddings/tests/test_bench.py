@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dicom_lance_embed.bench import format_markdown_report, run_benchmark
+from tomo_embed.bench import format_markdown_report, run_benchmark
 
 
 def test_python_dataloader_bench_smoke() -> None:

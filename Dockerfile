@@ -26,16 +26,16 @@ RUN if [ -n "$CARGO_FEATURES" ]; then \
     fi
 COPY --from=planner /build/recipe.json recipe.json
 RUN if [ -n "$CARGO_FEATURES" ]; then \
-      cargo chef cook --release --locked --features "$CARGO_FEATURES" --recipe-path recipe.json --bin dicom-lance; \
+      cargo chef cook --release --locked --features "$CARGO_FEATURES" --recipe-path recipe.json --bin tomo; \
     else \
-      cargo chef cook --release --locked --recipe-path recipe.json --bin dicom-lance; \
+      cargo chef cook --release --locked --recipe-path recipe.json --bin tomo; \
     fi
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 RUN if [ -n "$CARGO_FEATURES" ]; then \
-      cargo build --release --locked --features "$CARGO_FEATURES" --bin dicom-lance; \
+      cargo build --release --locked --features "$CARGO_FEATURES" --bin tomo; \
     else \
-      cargo build --release --locked --bin dicom-lance; \
+      cargo build --release --locked --bin tomo; \
     fi
 
 # Stage 4: Minimal non-root runtime image
@@ -47,8 +47,7 @@ RUN apt-get update \
     && mkdir -p /data /app/web/dist \
     && chown -R dicom:dicom /data /app
 
-COPY --from=rust-builder /build/target/release/dicom-lance /usr/local/bin/dicom-lance
-RUN ln -s /usr/local/bin/dicom-lance /usr/local/bin/tomo
+COPY --from=rust-builder /build/target/release/tomo /usr/local/bin/tomo
 COPY --from=web-builder /build/web/dist /app/web/dist
 
 USER dicom
@@ -62,4 +61,4 @@ ENV HOST=0.0.0.0 \
 VOLUME ["/data"]
 EXPOSE 8090 11112
 
-ENTRYPOINT ["/usr/local/bin/dicom-lance"]
+ENTRYPOINT ["/usr/local/bin/tomo"]

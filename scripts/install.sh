@@ -8,7 +8,7 @@ DRY_RUN=0
 
 usage() {
   cat <<'EOF'
-Tomo (dicom-lance) CLI Installer
+Tomo CLI Installer
 
 Usage:
   install.sh [--version <tag>] [--install-dir <dir>] [--dry-run] [-h|--help]

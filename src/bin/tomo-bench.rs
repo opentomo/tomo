@@ -7,10 +7,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
-use dicom_lance::api::{build_router, encode_multipart_related};
-use dicom_lance::dicom_ingest::{render_thumbnail_png, IngestedSeries};
-use dicom_lance::schema::{FrameRecord, SeriesRecord, EMBEDDING_DIM};
-use dicom_lance::store::{DicomLanceStore, MaintenanceOptions, SearchMode};
+use tomo::api::{build_router, encode_multipart_related};
+use tomo::dicom_ingest::{render_thumbnail_png, IngestedSeries};
+use tomo::schema::{FrameRecord, SeriesRecord, EMBEDDING_DIM};
+use tomo::store::{DicomLanceStore, MaintenanceOptions, SearchMode};
 use futures::StreamExt;
 use serde::Serialize;
 use tower::ServiceExt;
@@ -23,7 +23,7 @@ impl BenchTempDir {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("dicom-lance-bench-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tomo-bench-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         Ok(Self(dir))
     }
@@ -187,7 +187,7 @@ fn parse_args() -> Result<BenchConfig, String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: dicom-lance-bench [--studies N] [--slices N] [--dim N] [--iters N] [--chunk-studies N] [--multiframe-batch N] [--compare-flat-files] [--keep-dir PATH] [--json-out PATH]"
+                    "Usage: tomo-bench [--studies N] [--slices N] [--dim N] [--iters N] [--chunk-studies N] [--multiframe-batch N] [--compare-flat-files] [--keep-dir PATH] [--json-out PATH]"
                 );
                 std::process::exit(0);
             }
@@ -655,7 +655,7 @@ fn run_flat_file_comparison(
                     )
                 })
                 .collect();
-            let mp = encode_multipart_related("dicom-lance-boundary", &part_refs);
+            let mp = encode_multipart_related("tomo-boundary", &part_refs);
             assert!(mp.len() > template.len() * batch_n);
             d_flat_mf.push(t0.elapsed());
         }
@@ -1157,7 +1157,7 @@ async fn run() -> Result<(), String> {
         flat_comparison,
     };
 
-    println!("# dicom-lance Benchmark Results\n");
+    println!("# tomo Benchmark Results\n");
     println!(
         "- Dataset: **{} studies**, **{} series**, **{} frames** (`{}x{}` 16-bit LE = **{:.1} MiB** raw pixels, chunked at `{}` studies)",
         full_report.studies,

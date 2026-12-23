@@ -39,13 +39,13 @@ def _resolve_tomo_binary() -> Path:
             return candidate
         raise FileNotFoundError(f"TOMO_BIN points to missing file: {candidate}")
 
-    for name in ("tomo", "dicom-lance"):
+    for name in ("tomo", "tomo"):
         for profile in ("debug", "release"):
             candidate = REPO_ROOT / "target" / profile / name
             if candidate.is_file():
                 return candidate
     raise FileNotFoundError(
-        "No compiled Tomo binary found under target/{debug,release}/{tomo,dicom-lance}. "
+        "No compiled Tomo binary found under target/{debug,release}/{tomo,tomo}. "
         "Run `cargo build --locked` at the repository root first."
     )
 

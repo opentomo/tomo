@@ -115,7 +115,7 @@ use crate::ups::{
 use crate::wado_uri::{parse_wado_uri_request, WadoUriError, WadoUriQuery, WadoUriTarget};
 use crate::webhooks::{WebhookDispatcher, WebhookError, WebhookTargetConfig};
 
-const WADO_BOUNDARY: &str = "dicom-lance-boundary";
+const WADO_BOUNDARY: &str = "tomo-boundary";
 const WADO_STREAM_CHUNK_FRAMES: usize = 8;
 
 #[derive(Debug, Clone)]
@@ -332,7 +332,7 @@ impl IntoResponse for ApiError {
                 StatusCode::UNAUTHORIZED,
                 [(
                     WWW_AUTHENTICATE,
-                    HeaderValue::from_static("Bearer realm=\"dicom-lance\""),
+                    HeaderValue::from_static("Bearer realm=\"tomo\""),
                 )],
                 Json(serde_json::json!({ "error": msg })),
             )
@@ -856,7 +856,7 @@ pub fn build_router_with_gateway_services(
         let local_ae = config_arc
             .dimse_ae_title
             .as_deref()
-            .unwrap_or("DICOMLANCE")
+            .unwrap_or("TOMO")
             .to_string();
         let q = crate::outbound_queue::OutboundQueue::open(
             crate::outbound_queue::OutboundQueueConfig {
@@ -1576,7 +1576,7 @@ async fn query_gateway_mwl(
         .config
         .dimse_ae_title
         .as_deref()
-        .unwrap_or("DICOMLANCE");
+        .unwrap_or("TOMO");
     match crate::mwl::query_mwl_peer(
         &dest_spec,
         local_ae,
@@ -2087,7 +2087,7 @@ async fn test_gateway_peer(
                                 .config
                                 .dimse_ae_title
                                 .as_deref()
-                                .unwrap_or("DICOMLANCE");
+                                .unwrap_or("TOMO");
                             match tokio::time::timeout(
                                 PEER_PROBE_TIMEOUT,
                                 crate::dimse::send_c_echo_to_resolved_target(
@@ -2525,7 +2525,7 @@ async fn export_series_cohort(
         .header(
             CONTENT_DISPOSITION,
             format!(
-                "attachment; filename=\"dicom-lance-series-v{resolved_version}.{}\"",
+                "attachment; filename=\"tomo-series-v{resolved_version}.{}\"",
                 format.extension()
             ),
         )
@@ -2591,7 +2591,7 @@ async fn export_frames_cohort(
         .header(
             CONTENT_DISPOSITION,
             format!(
-                "attachment; filename=\"dicom-lance-frames-v{resolved_version}.{}\"",
+                "attachment; filename=\"tomo-frames-v{resolved_version}.{}\"",
                 format.extension()
             ),
         )
@@ -2862,11 +2862,11 @@ async fn download_archive_zip(
         Some(orig_series) => {
             let label_series = effective_series_uid.as_deref().unwrap_or(orig_series);
             let safe_series = sanitize_archive_component(label_series, "series");
-            format!("dicom-lance-series-{safe_series}{deid_suffix}.zip")
+            format!("tomo-series-{safe_series}{deid_suffix}.zip")
         }
         None => {
             let safe_study = sanitize_archive_component(&manifest_study_uid, "study");
-            format!("dicom-lance-study-{safe_study}{deid_suffix}.zip")
+            format!("tomo-study-{safe_study}{deid_suffix}.zip")
         }
     };
 
@@ -3180,7 +3180,7 @@ async fn route_study_to_pacs(
                 .config
                 .dimse_ae_title
                 .as_deref()
-                .unwrap_or("DICOMLANCE");
+                .unwrap_or("TOMO");
             let statuses = crate::dimse::send_c_store_part10_batch_to_resolved_target(
                 addr,
                 &parsed,
@@ -3331,7 +3331,7 @@ async fn run_prefetch_for_study(
         .config
         .dimse_ae_title
         .as_deref()
-        .unwrap_or("DICOMLANCE");
+        .unwrap_or("TOMO");
     let move_dest_ae = req
         .move_destination_ae
         .as_deref()
@@ -5098,7 +5098,7 @@ pub async fn seed_phantoms_into_store_with_deid(
         (local_root.join("phantoms"), None)
     } else {
         let unique = format!(
-            "dicom-lance-phantoms-{}-{}",
+            "tomo-phantoms-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -7643,7 +7643,7 @@ pub async fn serve_with_gateway_services(
         spooler,
     );
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(%addr, "dicom-lance server listening");
+    tracing::info!(%addr, "tomo server listening");
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             let _ = shutdown.wait_for(|v| *v).await;

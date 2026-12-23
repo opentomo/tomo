@@ -2,9 +2,9 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: {{ include "dicom-lance.pvcName" . }}
+  name: {{ include "tomo.pvcName" . }}
   labels:
-    {{- include "dicom-lance.labels" . | nindent 4 }}
+    {{- include "tomo.labels" . | nindent 4 }}
 spec:
   accessModes:
     - {{ .Values.persistence.accessMode }}

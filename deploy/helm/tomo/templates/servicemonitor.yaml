@@ -2,16 +2,16 @@
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
-  name: {{ include "dicom-lance.fullname" . }}
+  name: {{ include "tomo.fullname" . }}
   labels:
-    {{- include "dicom-lance.labels" . | nindent 4 }}
+    {{- include "tomo.labels" . | nindent 4 }}
     {{- with .Values.serviceMonitor.labels }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
   selector:
     matchLabels:
-      {{- include "dicom-lance.selectorLabels" . | nindent 6 }}
+      {{- include "tomo.selectorLabels" . | nindent 6 }}
   endpoints:
     - port: http
       path: /metrics

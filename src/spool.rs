@@ -2038,7 +2038,7 @@ mod tests {
         for _ in 0..250 {
             if metrics
                 .render_prometheus(None)
-                .contains("dicom_lance_study_complete_duration_seconds_count 1")
+                .contains("tomo_study_complete_duration_seconds_count 1")
             {
                 first_completed = true;
                 break;
@@ -2071,8 +2071,8 @@ mod tests {
         assert_eq!(second[0].lance_frames_ingested, 0);
 
         let prom = metrics.render_prometheus(None);
-        assert!(prom.contains("dicom_lance_study_complete_duration_seconds_count 2"));
-        assert!(prom.contains("dicom_lance_spool_studies_active 0"));
+        assert!(prom.contains("tomo_study_complete_duration_seconds_count 2"));
+        assert!(prom.contains("tomo_spool_studies_active 0"));
 
         spooler.shutdown().await.expect("shutdown");
     }

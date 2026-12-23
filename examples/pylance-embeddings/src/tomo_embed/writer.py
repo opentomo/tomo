@@ -1,4 +1,4 @@
-"""Columnar Lance v2.2 embedding writer + live dicom-lance cache invalidation."""
+"""Columnar Lance v2.2 embedding writer + live tomo cache invalidation."""
 
 from __future__ import annotations
 
@@ -12,8 +12,8 @@ import lance
 import numpy as np
 import pyarrow as pa
 
-from dicom_lance_embed.embedders import EMBEDDING_DIM
-from dicom_lance_embed.loader import iter_lance_frames
+from tomo_embed.embedders import EMBEDDING_DIM
+from tomo_embed.loader import iter_lance_frames
 
 IVF_MIN_ROWS = 256
 
@@ -28,7 +28,7 @@ class UpdateReport:
 
 
 def invalidate_server_cache(reload_url: str, timeout: float = 10.0) -> dict[str, Any]:
-    """Notify a running dicom-lance server to drop cached Arc<Dataset> handles."""
+    """Notify a running tomo server to drop cached Arc<Dataset> handles."""
     url = f"{reload_url.rstrip('/')}/api/cache/invalidate"
     req = urllib.request.Request(url, data=b"", method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:

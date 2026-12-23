@@ -1,8 +1,8 @@
-{{- define "dicom-lance.name" -}}
+{{- define "tomo.name" -}}
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
 {{- end }}
 
-{{- define "dicom-lance.fullname" -}}
+{{- define "tomo.fullname" -}}
 {{- if .Values.fullnameOverride }}
 {{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
 {{- else }}
@@ -15,31 +15,31 @@
 {{- end }}
 {{- end }}
 
-{{- define "dicom-lance.labels" -}}
+{{- define "tomo.labels" -}}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
-app.kubernetes.io/name: {{ include "dicom-lance.name" . }}
+app.kubernetes.io/name: {{ include "tomo.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 
-{{- define "dicom-lance.selectorLabels" -}}
-app.kubernetes.io/name: {{ include "dicom-lance.name" . }}
+{{- define "tomo.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "tomo.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
-{{- define "dicom-lance.secretName" -}}
+{{- define "tomo.secretName" -}}
 {{- if .Values.rbac.existingSecret }}
 {{- .Values.rbac.existingSecret }}
 {{- else }}
-{{- printf "%s-secrets" (include "dicom-lance.fullname" .) }}
+{{- printf "%s-secrets" (include "tomo.fullname" .) }}
 {{- end }}
 {{- end }}
 
-{{- define "dicom-lance.pvcName" -}}
+{{- define "tomo.pvcName" -}}
 {{- if .Values.persistence.existingClaim }}
 {{- .Values.persistence.existingClaim }}
 {{- else }}
-{{- printf "%s-data" (include "dicom-lance.fullname" .) }}
+{{- printf "%s-data" (include "tomo.fullname" .) }}
 {{- end }}
 {{- end }}

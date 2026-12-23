@@ -177,7 +177,7 @@ def list_lance_versions(uri: str | Path) -> list[dict[str, Any]]:
 
 
 def load_cohort_manifest(path: str | Path) -> list[dict[str, Any]]:
-    """Load an exported dicom-lance cohort manifest from CSV, NDJSON, or JSON."""
+    """Load an exported tomo cohort manifest from CSV, NDJSON, or JSON."""
     manifest_path = Path(path)
     suffix = manifest_path.suffix.lower()
     if suffix == ".csv":

@@ -1,5 +1,5 @@
 {
-  "name": "dicom-lance-viewer",
+  "name": "tomo-viewer",
   "private": true,
   "version": "0.24.1",
   "license": "Apache-2.0",

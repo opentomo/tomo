@@ -12,9 +12,9 @@ import lance
 import numpy as np
 import pyarrow as pa
 import pytest
-from test_interop import _find_dicom_lance_binary, _free_port, _get_json, _wait_health
+from test_interop import _find_tomo_binary, _free_port, _get_json, _wait_health
 
-from dicom_lance_embed import (
+from tomo_embed import (
     LanceCohortDataset,
     assign_patient_split,
     assign_patient_splits,
@@ -270,7 +270,7 @@ def test_lance_cohort_dataset_legacy_without_cohort_tags_column(tmp_path: Path) 
 
 
 def test_live_rust_bulk_tags_and_time_travel_ml_dataset(tmp_path: Path) -> None:
-    bin_path = _find_dicom_lance_binary()
+    bin_path = _find_tomo_binary()
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
     proc = subprocess.Popen(

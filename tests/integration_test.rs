@@ -8,40 +8,40 @@ use axum::{Json, Router};
 use dicom_core::value::{DataSetSequence, PixelFragmentSequence};
 use dicom_core::{DataElement, Length, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::{tags, uids};
-use dicom_lance::api::{
+use tomo::api::{
     build_router, build_router_with_config, build_router_with_metrics,
     build_router_with_metrics_jobs_and_audit, build_router_with_metrics_jobs_audit_and_webhooks,
     encode_multipart_related, seed_phantoms_into_store, seed_phantoms_into_store_with_deid,
     split_multipart_related, ServerConfig,
 };
-use dicom_lance::auth::OidcConfig;
-use dicom_lance::codecs::{
+use tomo::auth::OidcConfig;
+use tomo::codecs::{
     encode_deflated_image_frame, encode_rle_lossless_frame, TS_DEFLATED_EXPLICIT_VR_LE,
     TS_DEFLATED_IMAGE_FRAME, TS_EXPLICIT_VR_LE, TS_IMPLICIT_VR_LE, TS_RLE_LOSSLESS,
 };
-use dicom_lance::deid::DeidConfig;
-use dicom_lance::dicom_ingest::IngestedSeries;
-use dicom_lance::dimse::{
+use tomo::deid::DeidConfig;
+use tomo::dicom_ingest::IngestedSeries;
+use tomo::dimse::{
     send_c_echo, send_c_echo_tls, send_c_find, send_c_get, send_c_store_part10_batch,
     send_c_store_part10_batch_tls, serve_dimse_scp, serve_dimse_scp_with_audit_and_shutdown,
     serve_dimse_scp_with_metrics, serve_dimse_scp_with_shutdown, DimseConfig, DimseError,
     DimseTlsClientConfig, DimseTlsConfig, DIMSE_STATUS_WARNING_SUBOPS_FAILURES,
     PATIENT_ROOT_QR_FIND_UID, STUDY_ROOT_QR_FIND_UID, STUDY_ROOT_QR_GET_UID,
 };
-use dicom_lance::embedding::{
+use tomo::embedding::{
     BoxFuture, EmbedError, Embedder, HttpEmbedder, LocalMultimodalEmbedder,
 };
-use dicom_lance::export::parse_csv_records_rfc4180;
-use dicom_lance::metrics::{AppMetrics, PROMETHEUS_CONTENT_TYPE};
-use dicom_lance::nifti::{decode_nifti_volume, encode_nifti_volume, NiftiSliceInput};
-use dicom_lance::phantom::{
+use tomo::export::parse_csv_records_rfc4180;
+use tomo::metrics::{AppMetrics, PROMETHEUS_CONTENT_TYPE};
+use tomo::nifti::{decode_nifti_volume, encode_nifti_volume, NiftiSliceInput};
+use tomo::phantom::{
     generate_phantom_dicom_files, CT_DIM, CT_SEG_FRAMES, CT_SEG_SERIES_UID, CT_SERIES_UID,
     CT_SLICES, CT_SR_SERIES_UID, CT_STUDY_UID, MR_SERIES_UID, MR_SLICES, MR_STUDY_UID,
 };
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use dicom_lance::schema::{FrameRecord, SeriesRecord, EMBEDDING_DIM};
-use dicom_lance::seg::{rgb_to_dicom_cielab, SEGMENTATION_STORAGE_UID};
-use dicom_lance::store::{
+use tomo::schema::{FrameRecord, SeriesRecord, EMBEDDING_DIM};
+use tomo::seg::{rgb_to_dicom_cielab, SEGMENTATION_STORAGE_UID};
+use tomo::store::{
     compute_ivf_nprobes, compute_ivf_partitions, parse_storage_root, should_use_ivf_pq,
     DicomLanceStore, SearchMode, StoreStats,
 };
@@ -84,7 +84,7 @@ fn extract_multipart_part(body: &[u8], boundary: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn end_to_end_dicom_lance_v2_2_stow_search_and_wado_rs() {
+async fn end_to_end_tomo_v2_2_stow_search_and_wado_rs() {
     let tmp = TempDir::new().unwrap();
     let store = Arc::new(DicomLanceStore::new(tmp.path()));
     let app = build_router(store.clone(), None);
@@ -255,7 +255,7 @@ async fn end_to_end_dicom_lance_v2_2_stow_search_and_wado_rs() {
         .to_string();
     assert!(ct_header.contains("multipart/related"));
     let frame_body = frame_res.into_body().collect().await.unwrap().to_bytes();
-    let raw_pixels = extract_multipart_part(&frame_body, "dicom-lance-boundary");
+    let raw_pixels = extract_multipart_part(&frame_body, "tomo-boundary");
     assert_eq!(raw_pixels.len(), CT_DIM * CT_DIM * 2);
 
     let read_hu = |row: usize, col: usize| -> i32 {
@@ -283,7 +283,7 @@ async fn end_to_end_dicom_lance_v2_2_stow_search_and_wado_rs() {
         .unwrap();
     assert_eq!(range_res.status(), StatusCode::OK);
     let range_body = range_res.into_body().collect().await.unwrap().to_bytes();
-    let range_part = extract_multipart_part(&range_body, "dicom-lance-boundary");
+    let range_part = extract_multipart_part(&range_body, "tomo-boundary");
     assert_eq!(range_part.len(), 1024);
     assert_eq!(range_part, &raw_pixels[..1024]);
 }
@@ -430,7 +430,7 @@ async fn api_error_paths_and_malformed_inputs() {
         .unwrap();
     let full_bytes = extract_multipart_part(
         &full_res.into_body().collect().await.unwrap().to_bytes(),
-        "dicom-lance-boundary",
+        "tomo-boundary",
     );
     assert_eq!(full_bytes.len(), CT_DIM * CT_DIM * 2);
 
@@ -450,7 +450,7 @@ async fn api_error_paths_and_malformed_inputs() {
     assert_eq!(umax_res.status(), StatusCode::OK);
     let umax_bytes = extract_multipart_part(
         &umax_res.into_body().collect().await.unwrap().to_bytes(),
-        "dicom-lance-boundary",
+        "tomo-boundary",
     );
     assert_eq!(umax_bytes, full_bytes);
 
@@ -469,7 +469,7 @@ async fn api_error_paths_and_malformed_inputs() {
     assert_eq!(open_res.status(), StatusCode::OK);
     let open_bytes = extract_multipart_part(
         &open_res.into_body().collect().await.unwrap().to_bytes(),
-        "dicom-lance-boundary",
+        "tomo-boundary",
     );
     assert_eq!(open_bytes, &full_bytes[1024..]);
 }
@@ -668,7 +668,7 @@ async fn qido_rs_upload_directory_ingest_and_duplicate_frames() {
         .unwrap();
     assert_eq!(dup_res.status(), StatusCode::OK);
     let dup_body = dup_res.into_body().collect().await.unwrap().to_bytes();
-    let parts = dicom_lance::api::split_multipart_related(&dup_body, "dicom-lance-boundary");
+    let parts = tomo::api::split_multipart_related(&dup_body, "tomo-boundary");
     assert_eq!(parts.len(), 2);
     assert_eq!(parts[0], parts[1]);
     assert_eq!(parts[0].len(), CT_DIM * CT_DIM * 2);
@@ -861,7 +861,7 @@ async fn remote_shared_memory_uri_end_to_end() {
         );
     }
 
-    let remote_uri = "shared-memory://dicom-lance-integration/v2-suite";
+    let remote_uri = "shared-memory://tomo-integration/v2-suite";
     let store = Arc::new(DicomLanceStore::from_uri(remote_uri).unwrap());
     assert!(store.local_root_dir().is_none());
     assert!(store.storage_root().is_remote());
@@ -1220,7 +1220,7 @@ async fn compressed_transfer_syntaxes_and_wado_accept_negotiation() {
     let wild_body = wild_res.into_body().collect().await.unwrap().to_bytes();
     assert!(String::from_utf8_lossy(&wild_body[..120]).contains(TS_EXPLICIT_VR_LE));
     assert_eq!(
-        extract_multipart_part(&wild_body, "dicom-lance-boundary"),
+        extract_multipart_part(&wild_body, "tomo-boundary"),
         raw_16
     );
 
@@ -1248,7 +1248,7 @@ async fn compressed_transfer_syntaxes_and_wado_accept_negotiation() {
         .unwrap()
         .contains("image/dicom-rle"));
     let rle_resp_body = rle_res.into_body().collect().await.unwrap().to_bytes();
-    let rle_part = extract_multipart_part(&rle_resp_body, "dicom-lance-boundary");
+    let rle_part = extract_multipart_part(&rle_resp_body, "tomo-boundary");
     assert_eq!(
         rle_part,
         encode_rle_lossless_frame(&raw_16, 16, 16, 1, 16).unwrap()
@@ -1271,7 +1271,7 @@ async fn compressed_transfer_syntaxes_and_wado_accept_negotiation() {
         .unwrap();
     assert_eq!(def_res.status(), StatusCode::OK);
     let def_body = def_res.into_body().collect().await.unwrap().to_bytes();
-    let def_part = extract_multipart_part(&def_body, "dicom-lance-boundary");
+    let def_part = extract_multipart_part(&def_body, "tomo-boundary");
     let mut decoder = DeflateDecoder::new(def_part.as_slice());
     let mut inflated = Vec::new();
     decoder.read_to_end(&mut inflated).unwrap();
@@ -1590,7 +1590,7 @@ async fn enhanced_multiframe_and_dicom_seg_end_to_end() {
     assert_eq!(wado_seg_res.status(), StatusCode::OK);
     let seg_part = extract_multipart_part(
         &wado_seg_res.into_body().collect().await.unwrap().to_bytes(),
-        "dicom-lance-boundary",
+        "tomo-boundary",
     );
     assert_eq!(seg_part.len(), CT_DIM * CT_DIM);
     // RUL nodule core (86, 51) == 255; distant normal right lung (96, 64) == 0
@@ -1746,7 +1746,7 @@ async fn deidentification_ingest_and_seg_overlay_reference_preservation() {
     assert_eq!(wado_seg.status(), StatusCode::OK);
     let seg_part = extract_multipart_part(
         &wado_seg.into_body().collect().await.unwrap().to_bytes(),
-        "dicom-lance-boundary",
+        "tomo-boundary",
     );
     assert_eq!(seg_part.len(), CT_DIM * CT_DIM);
     assert_eq!(seg_part[86 * CT_DIM + 51], 255);
@@ -1848,7 +1848,7 @@ async fn bearer_auth_cors_allowlist_and_directory_ingest_guard() {
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
         assert_eq!(
             unauth.headers().get(header::WWW_AUTHENTICATE).unwrap(),
-            "Bearer realm=\"dicom-lance\""
+            "Bearer realm=\"tomo\""
         );
     }
 
@@ -2080,7 +2080,7 @@ async fn delete_study_and_lance_compact_cleanup_lifecycle() {
     assert_eq!(range_res.status(), StatusCode::OK);
     let range_part = extract_multipart_part(
         &range_res.into_body().collect().await.unwrap().to_bytes(),
-        "dicom-lance-boundary",
+        "tomo-boundary",
     );
     assert_eq!(range_part.len(), 64);
 
@@ -2508,7 +2508,7 @@ async fn wado_rs_rendered_png_jpeg_window_viewport_and_multipart() {
         .to_string();
     assert!(multi_ct.starts_with("multipart/related; type=\"image/jpeg\""));
     let multi_bytes = multi_res.into_body().collect().await.unwrap().to_bytes();
-    let part = extract_multipart_part(&multi_bytes, "dicom-lance-boundary");
+    let part = extract_multipart_part(&multi_bytes, "tomo-boundary");
     assert!(part.starts_with(&[0xff, 0xd8]));
 
     // 5. Unsupported Accept triggers 406 Not Acceptable; invalid window/viewport/quality return 400
@@ -2695,7 +2695,7 @@ async fn streaming_multiframe_wado_rs_matches_individual_frames_byte_for_byte() 
         .collect();
     assert_eq!(
         body_raw.as_ref(),
-        encode_multipart_related("dicom-lance-boundary", &expected_raw_parts).as_slice()
+        encode_multipart_related("tomo-boundary", &expected_raw_parts).as_slice()
     );
 
     // 2. Duplicate / out-of-order frames (`3,1,3`) preserve requested order & bytes
@@ -2714,7 +2714,7 @@ async fn streaming_multiframe_wado_rs_matches_individual_frames_byte_for_byte() 
     assert_eq!(res_dup.status(), StatusCode::OK);
     let parts_dup = split_multipart_related(
         &res_dup.into_body().collect().await.unwrap().to_bytes(),
-        "dicom-lance-boundary",
+        "tomo-boundary",
     );
     assert_eq!(parts_dup.len(), 3);
     assert_eq!(parts_dup[0].as_ref(), raw_frames[2].as_slice());
@@ -2741,7 +2741,7 @@ async fn streaming_multiframe_wado_rs_matches_individual_frames_byte_for_byte() 
     assert_eq!(res_rle.status(), StatusCode::OK);
     let parts_rle = split_multipart_related(
         &res_rle.into_body().collect().await.unwrap().to_bytes(),
-        "dicom-lance-boundary",
+        "tomo-boundary",
     );
     assert_eq!(parts_rle.len(), total_frames);
     for (idx, part) in parts_rle.iter().enumerate() {
@@ -2771,7 +2771,7 @@ async fn streaming_multiframe_wado_rs_matches_individual_frames_byte_for_byte() 
     assert_eq!(res_deflate.status(), StatusCode::OK);
     let parts_deflate = split_multipart_related(
         &res_deflate.into_body().collect().await.unwrap().to_bytes(),
-        "dicom-lance-boundary",
+        "tomo-boundary",
     );
     assert_eq!(parts_deflate.len(), 5);
     for (idx, part) in parts_deflate.iter().enumerate() {
@@ -2928,7 +2928,7 @@ async fn dimse_c_echo_c_store_deid_and_strict_ae_end_to_end() {
     ));
 
     // C-ECHO verification
-    let echo_status = send_c_echo(scp_addr, "MODALITY_SCU", "DICOMLANCE")
+    let echo_status = send_c_echo(scp_addr, "MODALITY_SCU", "TOMO")
         .await
         .unwrap();
     assert_eq!(echo_status, 0);
@@ -3056,7 +3056,7 @@ async fn dimse_c_echo_c_store_deid_and_strict_ae_end_to_end() {
     raw_files.push(rle_bytes);
 
     let refs: Vec<&[u8]> = raw_files.iter().map(Vec::as_slice).collect();
-    let statuses = send_c_store_part10_batch(scp_addr, "CT_SCANNER", "DICOMLANCE", &refs)
+    let statuses = send_c_store_part10_batch(scp_addr, "CT_SCANNER", "TOMO", &refs)
         .await
         .unwrap();
     assert_eq!(statuses.len(), raw_files.len());
@@ -3094,7 +3094,7 @@ async fn dimse_c_echo_c_store_deid_and_strict_ae_end_to_end() {
     assert_eq!(wado_rle.status(), StatusCode::OK);
     let rle_body = wado_rle.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(
-        extract_multipart_part(&rle_body, "dicom-lance-boundary"),
+        extract_multipart_part(&rle_body, "tomo-boundary"),
         rle_pixels
     );
 
@@ -3155,7 +3155,7 @@ async fn qido_rs_full_hierarchy_filters_pagination_and_tags() {
     seed_phantoms_into_store(&store).await.unwrap();
 
     let cfg = ServerConfig {
-        dimse_ae_title: Some("DICOMLANCE".to_string()),
+        dimse_ae_title: Some("TOMO".to_string()),
         dimse_port: Some(11112),
         ..ServerConfig::default()
     };
@@ -3176,7 +3176,7 @@ async fn qido_rs_full_hierarchy_filters_pagination_and_tags() {
     let stats_json: serde_json::Value =
         serde_json::from_slice(&stats_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
     assert_eq!(stats_json["dimse_enabled"], true);
-    assert_eq!(stats_json["dimse_ae_title"], "DICOMLANCE");
+    assert_eq!(stats_json["dimse_ae_title"], "TOMO");
     assert_eq!(stats_json["dimse_port"], 11112);
 
     // 1. /dicomweb/studies with tag + keyword wildcards, ModalitiesInStudy, StudyDate range & limit/offset
@@ -3421,7 +3421,7 @@ async fn wado_rs_part10_retrieve_study_series_instance_round_trip() {
         .to_string();
     assert!(seg_ct.starts_with("multipart/related"), "got {seg_ct}");
     let seg_body = seg_res.into_body().collect().await.unwrap().to_bytes();
-    let seg_parts = split_multipart_related(&seg_body, "dicom-lance-boundary");
+    let seg_parts = split_multipart_related(&seg_body, "tomo-boundary");
     assert_eq!(seg_parts.len(), 1);
     let seg_obj = from_reader(std::io::Cursor::new(&seg_parts[0])).unwrap();
     let seg_px = seg_obj.decode_pixel_data().unwrap();
@@ -3448,7 +3448,7 @@ async fn wado_rs_part10_retrieve_study_series_instance_round_trip() {
     assert_eq!(ser_res.status(), StatusCode::OK);
     let ser_parts = split_multipart_related(
         &ser_res.into_body().collect().await.unwrap().to_bytes(),
-        "dicom-lance-boundary",
+        "tomo-boundary",
     );
     assert_eq!(ser_parts.len(), CT_SLICES);
     for p in &ser_parts[..3] {
@@ -3469,7 +3469,7 @@ async fn wado_rs_part10_retrieve_study_series_instance_round_trip() {
     assert_eq!(st_res.status(), StatusCode::OK);
     let st_parts = split_multipart_related(
         &st_res.into_body().collect().await.unwrap().to_bytes(),
-        "dicom-lance-boundary",
+        "tomo-boundary",
     );
     assert_eq!(st_parts.len(), CT_SLICES + 1);
 
@@ -3549,7 +3549,7 @@ async fn dimse_c_find_and_c_get_end_to_end() {
     let study_hits = send_c_find(
         scp_addr,
         "OHIF_SCU",
-        "DICOMLANCE",
+        "TOMO",
         STUDY_ROOT_QR_FIND_UID,
         &study_q,
     )
@@ -3570,7 +3570,7 @@ async fn dimse_c_find_and_c_get_end_to_end() {
             .unwrap()
             .to_str()
             .unwrap(),
-        "DICOMLANCE"
+        "TOMO"
     );
 
     // 2. C-FIND PATIENT level (Patient Root)
@@ -3583,7 +3583,7 @@ async fn dimse_c_find_and_c_get_end_to_end() {
     let pat_hits = send_c_find(
         scp_addr,
         "OHIF_SCU",
-        "DICOMLANCE",
+        "TOMO",
         PATIENT_ROOT_QR_FIND_UID,
         &pat_q,
     )
@@ -3606,7 +3606,7 @@ async fn dimse_c_find_and_c_get_end_to_end() {
     let seg_hits = send_c_find(
         scp_addr,
         "SCU",
-        "DICOMLANCE",
+        "TOMO",
         STUDY_ROOT_QR_FIND_UID,
         &seg_q,
     )
@@ -3633,7 +3633,7 @@ async fn dimse_c_find_and_c_get_end_to_end() {
         VR::CS,
         PrimitiveValue::from("SR"),
     ));
-    let sr_hits = send_c_find(scp_addr, "SCU", "DICOMLANCE", STUDY_ROOT_QR_FIND_UID, &sr_q)
+    let sr_hits = send_c_find(scp_addr, "SCU", "TOMO", STUDY_ROOT_QR_FIND_UID, &sr_q)
         .await
         .unwrap();
     assert_eq!(sr_hits.len(), 1);
@@ -3672,7 +3672,7 @@ async fn dimse_c_find_and_c_get_end_to_end() {
     let img_hits = send_c_find(
         scp_addr,
         "SCU",
-        "DICOMLANCE",
+        "TOMO",
         STUDY_ROOT_QR_FIND_UID,
         &img_q,
     )
@@ -3693,7 +3693,7 @@ async fn dimse_c_find_and_c_get_end_to_end() {
     assert!(send_c_find(
         scp_addr,
         "SCU",
-        "DICOMLANCE",
+        "TOMO",
         STUDY_ROOT_QR_FIND_UID,
         &bad_q
     )
@@ -3725,7 +3725,7 @@ async fn dimse_c_find_and_c_get_end_to_end() {
     let ct_res = send_c_get(
         scp_addr,
         "WORKSTATION",
-        "DICOMLANCE",
+        "TOMO",
         STUDY_ROOT_QR_GET_UID,
         &get_ct_img,
         &[uids::CT_IMAGE_STORAGE],
@@ -3767,7 +3767,7 @@ async fn dimse_c_find_and_c_get_end_to_end() {
     let mr_res = send_c_get(
         scp_addr,
         "WORKSTATION",
-        "DICOMLANCE",
+        "TOMO",
         STUDY_ROOT_QR_GET_UID,
         &get_mr_ser,
         &[uids::MR_IMAGE_STORAGE],
@@ -3793,7 +3793,7 @@ async fn dimse_c_find_and_c_get_end_to_end() {
     let seg_get = send_c_get(
         scp_addr,
         "WORKSTATION",
-        "DICOMLANCE",
+        "TOMO",
         STUDY_ROOT_QR_GET_UID,
         &get_seg_ser,
         &[SEGMENTATION_STORAGE_UID],
@@ -3825,7 +3825,7 @@ async fn dimse_c_find_and_c_get_end_to_end() {
     let partial = send_c_get(
         scp_addr,
         "WORKSTATION",
-        "DICOMLANCE",
+        "TOMO",
         STUDY_ROOT_QR_GET_UID,
         &get_ct_study,
         &[uids::CT_IMAGE_STORAGE],
@@ -4043,22 +4043,22 @@ async fn prometheus_metrics_http_wado_dimse_and_auth_end_to_end() {
     .unwrap();
 
     for expected_substr in [
-        "dicom_lance_auth_failures_total 1",
-        "dicom_lance_ingested_series_total 4",
-        "dicom_lance_ingested_frames_total 128",
-        "dicom_lance_studies_deleted_total 1",
-        "dicom_lance_compactions_total 1",
-        "dicom_lance_dimse_associations_total{outcome=\"accepted\"} 3",
-        "dicom_lance_dimse_associations_total{outcome=\"rejected\"} 1",
-        "dicom_lance_dimse_associations_active 0",
-        "dicom_lance_dimse_commands_total{command=\"c_echo\",outcome=\"success\"} 1",
-        "dicom_lance_dimse_commands_total{command=\"c_find\",outcome=\"success\"} 1",
-        "dicom_lance_dimse_commands_total{command=\"c_get\",outcome=\"success\"} 1",
-        "dicom_lance_dimse_c_get_instances_sent_total 1",
-        "dicom_lance_wado_streamed_bytes_total{kind=\"frames\"}",
-        "dicom_lance_wado_streamed_bytes_total{kind=\"part10\"}",
-        "dicom_lance_dataset_rows{dataset=\"series\"} 3",
-        "dicom_lance_http_requests_total{method=\"GET\",route=\"/metrics\",status=\"4xx\"} 1",
+        "tomo_auth_failures_total 1",
+        "tomo_ingested_series_total 4",
+        "tomo_ingested_frames_total 128",
+        "tomo_studies_deleted_total 1",
+        "tomo_compactions_total 1",
+        "tomo_dimse_associations_total{outcome=\"accepted\"} 3",
+        "tomo_dimse_associations_total{outcome=\"rejected\"} 1",
+        "tomo_dimse_associations_active 0",
+        "tomo_dimse_commands_total{command=\"c_echo\",outcome=\"success\"} 1",
+        "tomo_dimse_commands_total{command=\"c_find\",outcome=\"success\"} 1",
+        "tomo_dimse_commands_total{command=\"c_get\",outcome=\"success\"} 1",
+        "tomo_dimse_c_get_instances_sent_total 1",
+        "tomo_wado_streamed_bytes_total{kind=\"frames\"}",
+        "tomo_wado_streamed_bytes_total{kind=\"part10\"}",
+        "tomo_dataset_rows{dataset=\"series\"} 3",
+        "tomo_http_requests_total{method=\"GET\",route=\"/metrics\",status=\"4xx\"} 1",
     ] {
         assert!(
             prom.contains(expected_substr),
@@ -4400,7 +4400,7 @@ async fn reembed_in_place_preserves_blob_v2_and_supports_study_scoping() {
             .to_vec(),
     )
     .unwrap();
-    assert!(prom_body.contains("dicom_lance_reembeds_total 2"));
+    assert!(prom_body.contains("tomo_reembeds_total 2"));
 
     let missing_res = app
         .oneshot(
@@ -4782,9 +4782,9 @@ async fn test_v08_facets_visual_search_provenance_and_legacy_evolution() {
             .to_vec(),
     )
     .unwrap();
-    assert!(alt_prom.contains("dicom_lance_stale_series_embeddings 4"));
+    assert!(alt_prom.contains("tomo_stale_series_embeddings 4"));
     assert!(alt_prom.contains(&format!(
-        "dicom_lance_stale_frames_embeddings {}",
+        "tomo_stale_frames_embeddings {}",
         CT_SLICES + CT_SEG_FRAMES + MR_SLICES
     )));
 
@@ -5099,10 +5099,10 @@ async fn test_v08_async_jobs_progress_cancel_and_graceful_shutdown() {
             .to_vec(),
     )
     .unwrap();
-    assert!(prom_text.contains("dicom_lance_jobs_active 0"));
-    assert!(prom_text.contains("dicom_lance_jobs_total{kind=\"reembed\",status=\"succeeded\"} 1"));
-    assert!(prom_text.contains("dicom_lance_jobs_total{kind=\"compact\",status=\"succeeded\"} 1"));
-    assert!(prom_text.contains("dicom_lance_jobs_total{kind=\"reembed\",status=\"cancelled\"} 1"));
+    assert!(prom_text.contains("tomo_jobs_active 0"));
+    assert!(prom_text.contains("tomo_jobs_total{kind=\"reembed\",status=\"succeeded\"} 1"));
+    assert!(prom_text.contains("tomo_jobs_total{kind=\"compact\",status=\"succeeded\"} 1"));
+    assert!(prom_text.contains("tomo_jobs_total{kind=\"reembed\",status=\"cancelled\"} 1"));
 
     // 4. Graceful DIMSE SCP shutdown test
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5116,7 +5116,7 @@ async fn test_v08_async_jobs_progress_cancel_and_graceful_shutdown() {
         shutdown_rx,
     ));
 
-    let echo_status = send_c_echo(dimse_addr, "TESTSCU", "DICOMLANCE")
+    let echo_status = send_c_echo(dimse_addr, "TESTSCU", "TOMO")
         .await
         .unwrap();
     assert_eq!(echo_status, 0x0000);
@@ -5826,7 +5826,7 @@ async fn test_v09_scoped_rbac_and_durable_audit_sink() {
         .iter()
         .any(|e| e["event"] == "bulk_tags_updated" && e["actor_role"] == "annotate"));
     assert_eq!(
-        dicom_lance::audit::verify_audit_file(&audit_path).unwrap(),
+        tomo::audit::verify_audit_file(&audit_path).unwrap(),
         audit_json["total_entries"].as_u64().unwrap() as usize
     );
 
@@ -5860,7 +5860,7 @@ async fn test_v09_scoped_rbac_and_durable_audit_sink() {
             .to_vec(),
     )
     .unwrap();
-    assert!(metrics_body.contains("dicom_lance_auth_forbidden_total 4"));
+    assert!(metrics_body.contains("tomo_auth_forbidden_total 4"));
 }
 
 #[tokio::test]
@@ -5882,7 +5882,7 @@ async fn test_v09_dimse_cmove_durable_audit_and_study_zip_export() {
         strict_ae_title: true,
         ..DimseConfig::default()
     };
-    let dest_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+    let dest_handle = tokio::spawn(tomo::dimse::serve_dimse_scp_with_shutdown(
         dest_listener,
         dest_store.clone(),
         dest_cfg,
@@ -5891,7 +5891,7 @@ async fn test_v09_dimse_cmove_durable_audit_and_study_zip_export() {
     ));
 
     // Shared AuditSink between primary DIMSE SCP and Axum HTTP router
-    let audit = Arc::new(dicom_lance::audit::AuditSink::open(&audit_path).unwrap());
+    let audit = Arc::new(tomo::audit::AuditSink::open(&audit_path).unwrap());
     let primary_metrics = Arc::new(AppMetrics::new());
     let mut move_dests = std::collections::BTreeMap::new();
     move_dests.insert("DEST_AE".to_string(), dest_addr.to_string());
@@ -5905,7 +5905,7 @@ async fn test_v09_dimse_cmove_durable_audit_and_study_zip_export() {
         move_destinations: move_dests,
         ..DimseConfig::default()
     };
-    let primary_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_audit_and_shutdown(
+    let primary_handle = tokio::spawn(tomo::dimse::serve_dimse_scp_with_audit_and_shutdown(
         primary_listener,
         primary_store.clone(),
         primary_dimse_cfg,
@@ -5915,12 +5915,12 @@ async fn test_v09_dimse_cmove_durable_audit_and_study_zip_export() {
     ));
 
     // 1. Unknown MoveDestination AE returns 0xA801
-    let unknown_res = dicom_lance::dimse::send_c_move(
+    let unknown_res = tomo::dimse::send_c_move(
         primary_addr,
         "SCU_AE",
         "PRIMARY_AE",
         "UNKNOWN_AE",
-        dicom_lance::dimse::STUDY_ROOT_QR_MOVE_UID,
+        tomo::dimse::STUDY_ROOT_QR_MOVE_UID,
         &[
             (tags::QUERY_RETRIEVE_LEVEL, "STUDY"),
             (tags::STUDY_INSTANCE_UID, MR_STUDY_UID),
@@ -5930,16 +5930,16 @@ async fn test_v09_dimse_cmove_durable_audit_and_study_zip_export() {
     .unwrap();
     assert_eq!(
         unknown_res.status,
-        dicom_lance::dimse::DIMSE_STATUS_REFUSED_MOVE_DEST_UNKNOWN
+        tomo::dimse::DIMSE_STATUS_REFUSED_MOVE_DEST_UNKNOWN
     );
 
     // 2. Valid C-MOVE for Brain MR study forwards all MR slices to DEST_AE via C-STORE
-    let ok_res = dicom_lance::dimse::send_c_move(
+    let ok_res = tomo::dimse::send_c_move(
         primary_addr,
         "SCU_AE",
         "PRIMARY_AE",
         "DEST_AE",
-        dicom_lance::dimse::STUDY_ROOT_QR_MOVE_UID,
+        tomo::dimse::STUDY_ROOT_QR_MOVE_UID,
         &[
             (tags::QUERY_RETRIEVE_LEVEL, "STUDY"),
             (tags::STUDY_INSTANCE_UID, MR_STUDY_UID),
@@ -5968,12 +5968,12 @@ async fn test_v09_dimse_cmove_durable_audit_and_study_zip_export() {
         audit_log_path: Some(audit_path.clone()),
         ..ServerConfig::default()
     };
-    let app = dicom_lance::api::build_router_with_metrics_jobs_and_audit(
+    let app = tomo::api::build_router_with_metrics_jobs_and_audit(
         primary_store.clone(),
         None,
         cfg,
         Arc::clone(&primary_metrics),
-        Arc::new(dicom_lance::jobs::JobManager::new()),
+        Arc::new(tomo::jobs::JobManager::new()),
         Arc::clone(&audit),
     );
     let zip_res = app
@@ -5992,7 +5992,7 @@ async fn test_v09_dimse_cmove_durable_audit_and_study_zip_export() {
         "application/zip"
     );
     let zip_bytes = zip_res.into_body().collect().await.unwrap().to_bytes();
-    let entries = dicom_lance::part10::parse_zip_and_verify(&zip_bytes).unwrap();
+    let entries = tomo::part10::parse_zip_and_verify(&zip_bytes).unwrap();
     assert_eq!(entries.len(), 1 + MR_SLICES);
     assert_eq!(entries[0].0, "manifest.json");
     let manifest: serde_json::Value = serde_json::from_slice(&entries[0].1).unwrap();
@@ -6033,7 +6033,7 @@ async fn test_v09_dimse_cmove_durable_audit_and_study_zip_export() {
         .iter()
         .any(|e| e["event"] == "study_archive_export" && e["outcome"] == "ok"));
     assert_eq!(
-        dicom_lance::audit::verify_audit_file(&audit_path).unwrap(),
+        tomo::audit::verify_audit_file(&audit_path).unwrap(),
         audit_json["total_entries"].as_u64().unwrap() as usize
     );
 
@@ -6058,7 +6058,7 @@ async fn test_v09_dimse_cmove_durable_audit_and_study_zip_export() {
     )
     .unwrap();
     assert!(metrics_text.contains(&format!(
-        "dicom_lance_dimse_c_move_instances_sent_total {MR_SLICES}"
+        "tomo_dimse_c_move_instances_sent_total {MR_SLICES}"
     )));
 
     let _ = primary_tx.send(true);
@@ -6092,13 +6092,13 @@ async fn test_v010_incremental_series_reconcile_http_pacs_route_and_openapi() {
         let input = DicomLanceStore::read_resolved_instance(&helper_ds, h)
             .await
             .unwrap();
-        let part10 = dicom_lance::part10::encode_reconstructed_part10(
+        let part10 = tomo::part10::encode_reconstructed_part10(
             &input,
-            dicom_lance::part10::Part10TransferSyntax::ExplicitVrLittleEndian,
+            tomo::part10::Part10TransferSyntax::ExplicitVrLittleEndian,
         )
         .unwrap();
         let parsed =
-            dicom_lance::dicom_ingest::parse_dicom_instances(&[bytes::Bytes::from(part10)])
+            tomo::dicom_ingest::parse_dicom_instances(&[bytes::Bytes::from(part10)])
                 .unwrap();
         source_store.ingest(&parsed).await.unwrap();
         if idx == 1 {
@@ -6119,13 +6119,13 @@ async fn test_v010_incremental_series_reconcile_http_pacs_route_and_openapi() {
     let first_input = DicomLanceStore::read_resolved_instance(&helper_ds, &handles[0])
         .await
         .unwrap();
-    let first_part10 = dicom_lance::part10::encode_reconstructed_part10(
+    let first_part10 = tomo::part10::encode_reconstructed_part10(
         &first_input,
-        dicom_lance::part10::Part10TransferSyntax::ExplicitVrLittleEndian,
+        tomo::part10::Part10TransferSyntax::ExplicitVrLittleEndian,
     )
     .unwrap();
     let first_parsed =
-        dicom_lance::dicom_ingest::parse_dicom_instances(&[bytes::Bytes::from(first_part10)])
+        tomo::dicom_ingest::parse_dicom_instances(&[bytes::Bytes::from(first_part10)])
             .unwrap();
     source_store.ingest(&first_parsed).await.unwrap();
     let reconciled = source_store
@@ -6145,7 +6145,7 @@ async fn test_v010_incremental_series_reconcile_http_pacs_route_and_openapi() {
         strict_ae_title: true,
         ..DimseConfig::default()
     };
-    let dest_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+    let dest_handle = tokio::spawn(tomo::dimse::serve_dimse_scp_with_shutdown(
         dest_listener,
         dest_store.clone(),
         dest_cfg,
@@ -6167,13 +6167,13 @@ async fn test_v010_incremental_series_reconcile_http_pacs_route_and_openapi() {
         ..ServerConfig::default()
     };
     let metrics = Arc::new(AppMetrics::new());
-    let audit = Arc::new(dicom_lance::audit::AuditSink::open(&audit_path).unwrap());
-    let app = dicom_lance::api::build_router_with_metrics_jobs_and_audit(
+    let audit = Arc::new(tomo::audit::AuditSink::open(&audit_path).unwrap());
+    let app = tomo::api::build_router_with_metrics_jobs_and_audit(
         source_store.clone(),
         None,
         cfg,
         Arc::clone(&metrics),
-        Arc::new(dicom_lance::jobs::JobManager::new()),
+        Arc::new(tomo::jobs::JobManager::new()),
         Arc::clone(&audit),
     );
 
@@ -6305,8 +6305,8 @@ async fn test_v010_incremental_series_reconcile_http_pacs_route_and_openapi() {
             .to_vec(),
     )
     .unwrap();
-    assert!(metrics_text.contains(r#"dicom_lance_study_routes_total{outcome="success"} 1"#));
-    assert!(metrics_text.contains("dicom_lance_dimse_c_move_instances_sent_total 3"));
+    assert!(metrics_text.contains(r#"tomo_study_routes_total{outcome="success"} 1"#));
+    assert!(metrics_text.contains("tomo_dimse_c_move_instances_sent_total 3"));
 
     let _ = dest_tx.send(true);
     let _ = dest_handle.await;
@@ -6326,17 +6326,17 @@ async fn test_v010_retention_policy_dry_run_tag_protection_and_apply() {
         .unwrap();
 
     let metrics = Arc::new(AppMetrics::new());
-    let audit = Arc::new(dicom_lance::audit::AuditSink::open(&audit_path).unwrap());
+    let audit = Arc::new(tomo::audit::AuditSink::open(&audit_path).unwrap());
     let cfg = ServerConfig {
         audit_log_path: Some(audit_path.clone()),
         ..ServerConfig::default()
     };
-    let app = dicom_lance::api::build_router_with_metrics_jobs_and_audit(
+    let app = tomo::api::build_router_with_metrics_jobs_and_audit(
         store.clone(),
         None,
         cfg,
         Arc::clone(&metrics),
-        Arc::new(dicom_lance::jobs::JobManager::new()),
+        Arc::new(tomo::jobs::JobManager::new()),
         Arc::clone(&audit),
     );
 
@@ -6431,8 +6431,8 @@ async fn test_v010_retention_policy_dry_run_tag_protection_and_apply() {
             .to_vec(),
     )
     .unwrap();
-    assert!(metrics_text.contains(r#"dicom_lance_retention_runs_total{mode="dry_run"} 1"#));
-    assert!(metrics_text.contains(r#"dicom_lance_retention_runs_total{mode="apply"} 1"#));
+    assert!(metrics_text.contains(r#"tomo_retention_runs_total{mode="dry_run"} 1"#));
+    assert!(metrics_text.contains(r#"tomo_retention_runs_total{mode="apply"} 1"#));
 }
 
 #[tokio::test]
@@ -6443,7 +6443,7 @@ async fn test_v011_wado_study_instance_metadata_and_series_delete() {
     seed_phantoms_into_store(&store).await.unwrap();
 
     let metrics = Arc::new(AppMetrics::new());
-    let audit = Arc::new(dicom_lance::audit::AuditSink::open(&audit_path).unwrap());
+    let audit = Arc::new(tomo::audit::AuditSink::open(&audit_path).unwrap());
     let read_tok = "v011-read-token";
     let ann_tok = "v011-annotate-token";
     let admin_tok = "v011-admin-token";
@@ -6454,12 +6454,12 @@ async fn test_v011_wado_study_instance_metadata_and_series_delete() {
         audit_log_path: Some(audit_path.clone()),
         ..ServerConfig::default()
     };
-    let app = dicom_lance::api::build_router_with_metrics_jobs_and_audit(
+    let app = tomo::api::build_router_with_metrics_jobs_and_audit(
         store.clone(),
         None,
         cfg,
         Arc::clone(&metrics),
-        Arc::new(dicom_lance::jobs::JobManager::new()),
+        Arc::new(tomo::jobs::JobManager::new()),
         Arc::clone(&audit),
     );
 
@@ -6658,7 +6658,7 @@ async fn test_v011_wado_study_instance_metadata_and_series_delete() {
             .to_vec(),
     )
     .unwrap();
-    assert!(metrics_text.contains("dicom_lance_series_deleted_total 1"));
+    assert!(metrics_text.contains("tomo_series_deleted_total 1"));
 }
 
 #[tokio::test]
@@ -6669,7 +6669,7 @@ async fn test_v011_deid_zip_export_series_archive_and_wado_thumbnails() {
     seed_phantoms_into_store(&store).await.unwrap();
 
     let metrics = Arc::new(AppMetrics::new());
-    let audit = Arc::new(dicom_lance::audit::AuditSink::open(&audit_path).unwrap());
+    let audit = Arc::new(tomo::audit::AuditSink::open(&audit_path).unwrap());
     let read_tok = "v011-t2-read";
     let cfg = ServerConfig {
         read_tokens: vec![read_tok.to_string()],
@@ -6683,12 +6683,12 @@ async fn test_v011_deid_zip_export_series_archive_and_wado_thumbnails() {
         },
         ..ServerConfig::default()
     };
-    let app = dicom_lance::api::build_router_with_metrics_jobs_and_audit(
+    let app = tomo::api::build_router_with_metrics_jobs_and_audit(
         store.clone(),
         None,
         cfg,
         Arc::clone(&metrics),
-        Arc::new(dicom_lance::jobs::JobManager::new()),
+        Arc::new(tomo::jobs::JobManager::new()),
         Arc::clone(&audit),
     );
 
@@ -6718,7 +6718,7 @@ async fn test_v011_deid_zip_export_series_archive_and_wado_thumbnails() {
         "unexpected Content-Disposition: {disp}"
     );
     let zip_bytes = zip_res.into_body().collect().await.unwrap().to_bytes();
-    let entries = dicom_lance::part10::parse_zip_and_verify(&zip_bytes).unwrap();
+    let entries = tomo::part10::parse_zip_and_verify(&zip_bytes).unwrap();
     assert_eq!(entries[0].0, "manifest.json");
     let manifest_text = std::str::from_utf8(&entries[0].1).unwrap();
     assert!(
@@ -6828,7 +6828,7 @@ async fn test_v011_deid_zip_export_series_archive_and_wado_thumbnails() {
         .await
         .unwrap()
         .to_bytes();
-    let series_entries = dicom_lance::part10::parse_zip_and_verify(&series_zip_bytes).unwrap();
+    let series_entries = tomo::part10::parse_zip_and_verify(&series_zip_bytes).unwrap();
     assert_eq!(series_entries.len(), 2); // manifest.json + 1 multi-frame SEG .dcm
     let series_manifest: serde_json::Value = serde_json::from_slice(&series_entries[0].1).unwrap();
     assert_eq!(series_manifest["deidentified"], true);
@@ -6972,8 +6972,8 @@ const TEST_RSA_N_K1: &str = "\
 #[tokio::test]
 async fn test_v012_oidc_jwks_jwt_rbac_and_claims() {
     use axum::routing::get;
-    use dicom_lance::audit::AuditSink;
-    use dicom_lance::jobs::JobManager;
+    use tomo::audit::AuditSink;
+    use tomo::jobs::JobManager;
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 
     // Start ephemeral mock OIDC IdP exposing discovery + JWKS
@@ -7213,7 +7213,7 @@ async fn test_v012_oidc_jwks_jwt_rbac_and_claims() {
 
 #[tokio::test]
 async fn test_v013_embedded_datafusion_sql_query_and_formats() {
-    use dicom_lance::sql::{execute_lance_sql, format_batches, QueryFormat, QueryOptions};
+    use tomo::sql::{execute_lance_sql, format_batches, QueryFormat, QueryOptions};
 
     let dir = TempDir::new().unwrap();
     let store = Arc::new(DicomLanceStore::new(dir.path()));
@@ -7521,7 +7521,7 @@ async fn test_v013_wado_uri_dicom_anonymize_and_rendered_frames() {
 
 #[tokio::test]
 async fn test_v013_dimse_tls_c_echo_c_store_and_plaintext_rejection() {
-    use dicom_lance::audit::AuditSink;
+    use tomo::audit::AuditSink;
 
     fn run_openssl(dir: &std::path::Path, args: &[&str]) {
         let out = std::process::Command::new("openssl")
@@ -7960,8 +7960,8 @@ async fn test_v014_api_sql_query_truncation_csv_rbac_and_guards() {
 
 #[tokio::test]
 async fn test_v014_bidirectional_dimse_tls_and_wado_bulkdata() {
-    use dicom_lance::audit::AuditSink;
-    use dicom_lance::dimse::{send_c_move, DimseOutboundTlsConfig};
+    use tomo::audit::AuditSink;
+    use tomo::dimse::{send_c_move, DimseOutboundTlsConfig};
 
     fn run_openssl(dir: &std::path::Path, args: &[&str]) {
         let out = std::process::Command::new("openssl")
@@ -8205,7 +8205,7 @@ async fn test_v014_bidirectional_dimse_tls_and_wado_bulkdata() {
         "CALLER_SCU",
         "TOMO_SRC",
         "TLS_PEER",
-        dicom_lance::dimse::STUDY_ROOT_QR_MOVE_UID,
+        tomo::dimse::STUDY_ROOT_QR_MOVE_UID,
         &[
             (tags::QUERY_RETRIEVE_LEVEL, "SERIES"),
             (tags::SERIES_INSTANCE_UID, CT_SEG_SERIES_UID),
@@ -8316,7 +8316,7 @@ async fn test_v014_bidirectional_dimse_tls_and_wado_bulkdata() {
             .await
             .unwrap()
             .to_bytes(),
-        "dicom-lance-boundary",
+        "tomo-boundary",
     );
     assert_eq!(parts.len(), 1);
     assert_eq!(parts[0], raw_bytes.as_ref());
@@ -8406,9 +8406,9 @@ async fn test_webhooks_signed_dispatch_retry_rbac_metrics_and_openapi() {
     let tmp = TempDir::new().unwrap();
     let store = Arc::new(DicomLanceStore::new(tmp.path()));
     let metrics = Arc::new(AppMetrics::new());
-    let jobs = Arc::new(dicom_lance::jobs::JobManager::new());
-    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
-    let webhooks = Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
+    let jobs = Arc::new(tomo::jobs::JobManager::new());
+    let audit = Arc::new(tomo::audit::AuditSink::noop());
+    let webhooks = Arc::new(tomo::webhooks::WebhookDispatcher::new(
         Vec::new(),
         Arc::clone(&metrics),
     ));
@@ -8508,7 +8508,7 @@ async fn test_webhooks_signed_dispatch_retry_rbac_metrics_and_openapi() {
         assert!(!got[0].delivery_id.is_empty());
         let expected_sig = format!(
             "sha256={}",
-            dicom_lance::webhooks::hmac_sha256_hex(secret.as_bytes(), &got[0].body)
+            tomo::webhooks::hmac_sha256_hex(secret.as_bytes(), &got[0].body)
         );
         assert_eq!(got[0].signature, expected_sig);
     }
@@ -8637,7 +8637,7 @@ async fn test_webhooks_signed_dispatch_retry_rbac_metrics_and_openapi() {
             .to_vec(),
     )
     .unwrap();
-    assert!(prom_text.contains("dicom_lance_webhook_deliveries_total"));
+    assert!(prom_text.contains("tomo_webhook_deliveries_total"));
 
     let remove_res = app
         .clone()
@@ -8729,7 +8729,7 @@ async fn test_api_docs_self_contained_explorer_is_public_and_cdn_free() {
 
 #[tokio::test]
 async fn test_deid_profiles_longitudinal_safe_private_and_preview_api() {
-    use dicom_lance::deid::{shift_dicom_date, DeidProfile};
+    use tomo::deid::{shift_dicom_date, DeidProfile};
 
     let tmp = TempDir::new().unwrap();
     let store = Arc::new(DicomLanceStore::new(tmp.path()));
@@ -9102,8 +9102,8 @@ async fn test_nifti_volume_export_and_seg_import() {
     let metrics_text =
         String::from_utf8(metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec())
             .unwrap();
-    assert!(metrics_text.contains("dicom_lance_nifti_exports_total 1"));
-    assert!(metrics_text.contains("dicom_lance_nifti_seg_imports_total 1"));
+    assert!(metrics_text.contains("tomo_nifti_exports_total 1"));
+    assert!(metrics_text.contains("tomo_nifti_seg_imports_total 1"));
 
     let spec_res = app
         .oneshot(
@@ -9281,7 +9281,7 @@ async fn test_fhir_r4_imaging_study_and_diagnostic_report_bridge() {
     let metrics_text =
         String::from_utf8(metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec())
             .unwrap();
-    assert!(metrics_text.contains("dicom_lance_fhir_requests_total 6"));
+    assert!(metrics_text.contains("tomo_fhir_requests_total 6"));
 
     let spec_res = app
         .oneshot(
@@ -9505,8 +9505,8 @@ async fn test_ups_rs_worklist_lifecycle_auto_enqueue_and_rbac() {
     let metrics_text =
         String::from_utf8(metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec())
             .unwrap();
-    assert!(metrics_text.contains("dicom_lance_ups_workitems{state=\"SCHEDULED\"} 2"));
-    assert!(metrics_text.contains("dicom_lance_ups_transitions_total"));
+    assert!(metrics_text.contains("tomo_ups_workitems{state=\"SCHEDULED\"} 2"));
+    assert!(metrics_text.contains("tomo_ups_transitions_total"));
 }
 
 #[tokio::test]
@@ -9660,8 +9660,8 @@ async fn test_parquet_cohort_export_and_live_sse_events() {
         .text()
         .await
         .unwrap();
-    assert!(metrics_mid.contains("dicom_lance_sse_clients_active 1"));
-    assert!(metrics_mid.contains("dicom_lance_sse_events_sent_total 1"));
+    assert!(metrics_mid.contains("tomo_sse_clients_active 1"));
+    assert!(metrics_mid.contains("tomo_sse_events_sent_total 1"));
 
     drop(sse_resp);
     server_handle.abort();
@@ -9790,7 +9790,7 @@ async fn test_v017_ai_inference_runner_seg_sr_and_worklist_completion() {
         .await
         .unwrap();
     assert!(metrics_text.contains(
-        "dicom_lance_inference_runs_total{model=\"ct-nodule-detector-v1\",outcome=\"ok\"} 1"
+        "tomo_inference_runs_total{model=\"ct-nodule-detector-v1\",outcome=\"ok\"} 1"
     ));
 
     // 6. Verify Radiomics QC SR-only execution + OpenAPI registration
@@ -10073,7 +10073,7 @@ async fn test_v017_gsps_fhir_task_sync_and_wado_jpeg_transcode() {
     let jpg_body = jpg_res.bytes().await.unwrap();
     let body_text = String::from_utf8_lossy(&jpg_body);
     assert!(body_text.contains("image/jpeg; transfer-syntax=1.2.840.10008.1.2.4.50"));
-    let jpg_payload = extract_multipart_part(&jpg_body, "dicom-lance-boundary");
+    let jpg_payload = extract_multipart_part(&jpg_body, "tomo-boundary");
     assert!(jpg_payload.starts_with(&[0xFF, 0xD8]));
     assert!(jpg_payload.windows(2).any(|w| w == [0xFF, 0xD9]));
     assert_eq!(jpg_payload.len() % 2, 0);
@@ -10098,7 +10098,7 @@ async fn test_v017_gsps_fhir_task_sync_and_wado_jpeg_transcode() {
         .text()
         .await
         .unwrap();
-    assert!(metrics_text.contains("dicom_lance_gsps_created_total 1"));
+    assert!(metrics_text.contains("tomo_gsps_created_total 1"));
 
     let openapi: serde_json::Value = client
         .get(format!("http://{addr}/api/openapi.json"))
@@ -10268,7 +10268,7 @@ async fn test_v017_arrow_ipc_export_and_saved_sql_queries() {
 
     // Verify durable disk persistence file
     let persisted_path = dir.path().join("saved_sql_queries.json");
-    let reloaded = dicom_lance::sql::SavedSqlStore::new(Some(persisted_path)).unwrap();
+    let reloaded = tomo::sql::SavedSqlStore::new(Some(persisted_path)).unwrap();
     assert!(reloaded.list().iter().any(|q| q.id == saved_id));
 
     // Annotate role cannot delete (Admin required)
@@ -10494,11 +10494,11 @@ async fn m01_legacy_v017_series_upgrade_read_and_ingest() {
         .search_series_with_mode(None, None, Some("PAT-V018"), 10, SearchMode::default())
         .await
         .unwrap();
-    let include = dicom_lance::qido::IncludeFields::default();
-    let study_qido = dicom_lance::qido::format_study_qido_json(&studies[0], &include);
+    let include = tomo::qido::IncludeFields::default();
+    let study_qido = tomo::qido::format_study_qido_json(&studies[0], &include);
     assert_eq!(study_qido["00080030"]["Value"][0], "103015");
     assert_eq!(study_qido["00080080"]["Value"][0], "General Hospital");
-    let series_qido = dicom_lance::qido::format_series_qido_json(&new_after, &include);
+    let series_qido = tomo::qido::format_series_qido_json(&new_after, &include);
     assert_eq!(series_qido["00081010"]["Value"][0], "ED_CT3");
     assert_eq!(series_qido["00181210"]["Value"][0], "BONE");
     assert_eq!(series_qido["00180050"]["Value"][0], "0.625");
@@ -10509,7 +10509,7 @@ async fn m02_dimse_calling_ae_allowlist_rejects_unknown_and_accepts_allowed() {
     let tmp = TempDir::new().unwrap();
     let store = Arc::new(DicomLanceStore::new(tmp.path()));
     let metrics = Arc::new(AppMetrics::new());
-    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
+    let audit = Arc::new(tomo::audit::AuditSink::noop());
     let (_shut_tx, shut_rx) = tokio::sync::watch::channel(false);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -10550,8 +10550,8 @@ async fn m02_dimse_calling_ae_allowlist_rejects_unknown_and_accepts_allowed() {
     assert_eq!(ok_status, 0);
 
     let prom = metrics.render_prometheus(None);
-    assert!(prom.contains("dicom_lance_dimse_associations_total{outcome=\"rejected\"} 1"));
-    assert!(prom.contains("dicom_lance_dimse_associations_total{outcome=\"accepted\"} 1"));
+    assert!(prom.contains("tomo_dimse_associations_total{outcome=\"rejected\"} 1"));
+    assert!(prom.contains("tomo_dimse_associations_total{outcome=\"accepted\"} 1"));
 
     scp_task.abort();
 }
@@ -10740,9 +10740,9 @@ async fn m02_spool_20_slice_ct_single_lance_commit_resend_dedup_and_zero_phi_web
     let spool_dir = tmp.path().join("spool");
     let store = Arc::new(DicomLanceStore::new(&lance_dir));
     let metrics = Arc::new(AppMetrics::new());
-    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
-    let webhooks = Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
-        vec![dicom_lance::webhooks::WebhookTargetConfig {
+    let audit = Arc::new(tomo::audit::AuditSink::noop());
+    let webhooks = Arc::new(tomo::webhooks::WebhookDispatcher::new(
+        vec![tomo::webhooks::WebhookTargetConfig {
             id: "wh-spool".to_string(),
             url: format!("http://{hook_addr}/hook"),
             secret: Some("spool-hmac".to_string()),
@@ -10753,16 +10753,16 @@ async fn m02_spool_20_slice_ct_single_lance_commit_resend_dedup_and_zero_phi_web
         Arc::clone(&metrics),
     ));
 
-    let spooler = dicom_lance::spool::StudySpooler::open(
-        dicom_lance::spool::SpoolConfig {
+    let spooler = tomo::spool::StudySpooler::open(
+        tomo::spool::SpoolConfig {
             spool_dir: spool_dir.clone(),
-            ingest_mode: dicom_lance::spool::IngestMode::Both,
+            ingest_mode: tomo::spool::IngestMode::Both,
             grace_ms: 40,
             idle_debounce_ms: 5_000,
             max_study_wait_ms: 60_000,
             scan_interval_ms: 20,
             deid: None,
-            ..dicom_lance::spool::SpoolConfig::default()
+            ..tomo::spool::SpoolConfig::default()
         },
         Some(Arc::clone(&store)),
         Some(Arc::clone(&webhooks)),
@@ -10777,7 +10777,7 @@ async fn m02_spool_20_slice_ct_single_lance_commit_resend_dedup_and_zero_phi_web
         ae_title: "GATEWAY_SCP".to_string(),
         strict_ae_title: false,
         webhooks: Some(Arc::clone(&webhooks)),
-        ingest_mode: dicom_lance::spool::IngestMode::Both,
+        ingest_mode: tomo::spool::IngestMode::Both,
         spooler: Some(Arc::clone(&spooler)),
         ..DimseConfig::default()
     };
@@ -10862,13 +10862,13 @@ async fn m02_spool_20_slice_ct_single_lance_commit_resend_dedup_and_zero_phi_web
     }
 
     // Verify manifest.json and staged .dcm files on disk
-    let study_hash = dicom_lance::spool::sha256_hex(study_uid);
+    let study_hash = tomo::spool::sha256_hex(study_uid);
     let manifest_path = spool_dir
         .join("manifests")
         .join(&study_hash[..16])
         .join("manifest.json");
     assert!(manifest_path.exists());
-    let manifest: dicom_lance::spool::StudyManifest =
+    let manifest: tomo::spool::StudyManifest =
         serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
     assert_eq!(manifest.sop_count, 20);
     assert_eq!(manifest.series[0].staged_part10_paths.len(), 20);
@@ -10907,8 +10907,8 @@ async fn m02_spool_20_slice_ct_single_lance_commit_resend_dedup_and_zero_phi_web
     assert_eq!(body2["lance_frames_ingested"], 0);
 
     let prom = metrics.render_prometheus(Some(&stats2));
-    assert!(prom.contains("dicom_lance_study_complete_duration_seconds_count 2"));
-    assert!(prom.contains("dicom_lance_spool_studies_active 0"));
+    assert!(prom.contains("tomo_study_complete_duration_seconds_count 2"));
+    assert!(prom.contains("tomo_spool_studies_active 0"));
 
     scp_task.abort();
     spooler.shutdown().await.unwrap();
@@ -10922,18 +10922,18 @@ async fn m02_header_only_streaming_strips_ct_pixels_including_deflated_and_keeps
     let spool_dir = tmp.path().join("spool");
     let store = Arc::new(DicomLanceStore::new(&lance_dir));
     let metrics = Arc::new(AppMetrics::new());
-    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
+    let audit = Arc::new(tomo::audit::AuditSink::noop());
 
-    let spooler = dicom_lance::spool::StudySpooler::open(
-        dicom_lance::spool::SpoolConfig {
+    let spooler = tomo::spool::StudySpooler::open(
+        tomo::spool::SpoolConfig {
             spool_dir,
-            ingest_mode: dicom_lance::spool::IngestMode::HeaderOnly,
+            ingest_mode: tomo::spool::IngestMode::HeaderOnly,
             grace_ms: 30,
             idle_debounce_ms: 5_000,
             max_study_wait_ms: 60_000,
             scan_interval_ms: 20,
             deid: None,
-            ..dicom_lance::spool::SpoolConfig::default()
+            ..tomo::spool::SpoolConfig::default()
         },
         Some(Arc::clone(&store)),
         None,
@@ -10947,7 +10947,7 @@ async fn m02_header_only_streaming_strips_ct_pixels_including_deflated_and_keeps
     let cfg = DimseConfig {
         ae_title: "HDR_SCP".to_string(),
         strict_ae_title: false,
-        ingest_mode: dicom_lance::spool::IngestMode::HeaderOnly,
+        ingest_mode: tomo::spool::IngestMode::HeaderOnly,
         spooler: Some(Arc::clone(&spooler)),
         ..DimseConfig::default()
     };
@@ -11170,7 +11170,7 @@ async fn m03_secondary_capture_encode_ingest_and_wado_roundtrip() {
     assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
     let prom = metrics.render_prometheus(None);
-    assert!(prom.contains("dicom_lance_sc_created_total 1"));
+    assert!(prom.contains("tomo_sc_created_total 1"));
 }
 
 #[tokio::test]
@@ -11260,8 +11260,8 @@ async fn m03_route_study_outbound_stow_rs_loopback() {
     assert_eq!(remote_sc.series_description, "STOW Forwarded SC");
 
     let prom = src_metrics.render_prometheus(None);
-    assert!(prom.contains("dicom_lance_stow_pushes_total{outcome=\"success\"} 1"));
-    assert!(prom.contains("dicom_lance_study_routes_total{outcome=\"success\"} 1"));
+    assert!(prom.contains("tomo_stow_pushes_total{outcome=\"success\"} 1"));
+    assert!(prom.contains("tomo_study_routes_total{outcome=\"success\"} 1"));
 
     dst_task.abort();
 }
@@ -11294,7 +11294,7 @@ async fn m05_oidc_tenant_claim_enforcement_allows_matching_and_rejects_mismatch(
         tenant_claim: Some("tenant_slug".to_string()),
         expected_tenant: Some("east-clinic".to_string()),
     };
-    let verifier = dicom_lance::auth::OidcVerifier::with_static_jwks(cfg.clone(), jwks);
+    let verifier = tomo::auth::OidcVerifier::with_static_jwks(cfg.clone(), jwks);
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -11320,18 +11320,18 @@ async fn m05_oidc_tenant_claim_enforcement_allows_matching_and_rejects_mismatch(
 
     let ok_tok = mint(Some("east-clinic"));
     let (role, _) = verifier.verify_token(&ok_tok).await.unwrap();
-    assert_eq!(role, dicom_lance::auth::Role::Read);
+    assert_eq!(role, tomo::auth::Role::Read);
 
     let wrong_tok = mint(Some("west-clinic"));
     assert!(matches!(
         verifier.verify_token(&wrong_tok).await,
-        Err(dicom_lance::auth::OidcAuthError::TenantMismatch { .. })
+        Err(tomo::auth::OidcAuthError::TenantMismatch { .. })
     ));
 
     let missing_tok = mint(None);
     assert!(matches!(
         verifier.verify_token(&missing_tok).await,
-        Err(dicom_lance::auth::OidcAuthError::TenantMismatch { .. })
+        Err(tomo::auth::OidcAuthError::TenantMismatch { .. })
     ));
 
     // HTTP middleware integration check -> 403 Forbidden on TenantMismatch
@@ -11580,7 +11580,7 @@ async fn test_prior_study_prefetch_cfind_cmove_end_to_end() {
         "CHEST",
     );
 
-    let remote_parsed = dicom_lance::dicom_ingest::parse_dicom_instances(&[
+    let remote_parsed = tomo::dicom_ingest::parse_dicom_instances(&[
         Bytes::from(current_dcm.clone()),
         Bytes::from(prior_new_dcm),
         Bytes::from(prior_mid_dcm),
@@ -11591,7 +11591,7 @@ async fn test_prior_study_prefetch_cfind_cmove_end_to_end() {
     remote_store.ingest(&remote_parsed).await.unwrap();
 
     let local_parsed =
-        dicom_lance::dicom_ingest::parse_dicom_instances(&[Bytes::from(current_dcm)]).unwrap();
+        tomo::dicom_ingest::parse_dicom_instances(&[Bytes::from(current_dcm)]).unwrap();
     local_store.ingest(&local_parsed).await.unwrap();
 
     // Start local DIMSE SCP receiver (`LOCAL_AE`) to ingest C-STORE sub-ops from C-MOVE
@@ -11603,7 +11603,7 @@ async fn test_prior_study_prefetch_cfind_cmove_end_to_end() {
         strict_ae_title: true,
         ..DimseConfig::default()
     };
-    let local_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+    let local_handle = tokio::spawn(tomo::dimse::serve_dimse_scp_with_shutdown(
         local_listener,
         Arc::clone(&local_store),
         local_dimse_cfg,
@@ -11623,7 +11623,7 @@ async fn test_prior_study_prefetch_cfind_cmove_end_to_end() {
         move_destinations: remote_dests,
         ..DimseConfig::default()
     };
-    let remote_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+    let remote_handle = tokio::spawn(tomo::dimse::serve_dimse_scp_with_shutdown(
         remote_listener,
         Arc::clone(&remote_store),
         remote_dimse_cfg,
@@ -11765,7 +11765,7 @@ async fn test_prior_study_prefetch_cfind_cmove_end_to_end() {
             .to_vec(),
     )
     .unwrap();
-    assert!(metrics_text.contains("dicom_lance_prefetch_priors_moved_total 2"));
+    assert!(metrics_text.contains("tomo_prefetch_priors_moved_total 2"));
 
     // 4. Re-running reports both priors as already local with zero redundant C-MOVEs
     let rerun_res = app
@@ -11973,18 +11973,18 @@ async fn test_gateway_status_api_spool_peers_and_redaction() {
     let phantom_dir = tmp.path().join("phantoms");
     let store = Arc::new(DicomLanceStore::new(&lance_dir));
     let metrics = Arc::new(AppMetrics::new());
-    let jobs = Arc::new(dicom_lance::jobs::JobManager::new());
-    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
-    let webhooks = Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
+    let jobs = Arc::new(tomo::jobs::JobManager::new());
+    let audit = Arc::new(tomo::audit::AuditSink::noop());
+    let webhooks = Arc::new(tomo::webhooks::WebhookDispatcher::new(
         Vec::new(),
         Arc::clone(&metrics),
     ));
 
-    let spooler = dicom_lance::spool::StudySpooler::open(
-        dicom_lance::spool::SpoolConfig {
+    let spooler = tomo::spool::StudySpooler::open(
+        tomo::spool::SpoolConfig {
             spool_dir,
             staging_uri: None,
-            ingest_mode: dicom_lance::spool::IngestMode::Both,
+            ingest_mode: tomo::spool::IngestMode::Both,
             grace_ms: 60_000,
             idle_debounce_ms: 60_000,
             max_study_wait_ms: 120_000,
@@ -11999,7 +11999,7 @@ async fn test_gateway_status_api_spool_peers_and_redaction() {
     )
     .unwrap();
 
-    let phantom_files = dicom_lance::phantom::generate_phantom_dicom_files(&phantom_dir).unwrap();
+    let phantom_files = tomo::phantom::generate_phantom_dicom_files(&phantom_dir).unwrap();
     let ct_files: Vec<_> = phantom_files
         .into_iter()
         .filter(|p| {
@@ -12018,7 +12018,7 @@ async fn test_gateway_status_api_spool_peers_and_redaction() {
         dimse_tls_enabled: true,
         dimse_mtls_enabled: true,
         dimse_allowed_calling_aes: vec!["CT_SCANNER_01".to_string()],
-        ingest_mode: dicom_lance::spool::IngestMode::Both,
+        ingest_mode: tomo::spool::IngestMode::Both,
         ..ServerConfig::default()
     };
     cfg.dimse_move_destinations
@@ -12038,7 +12038,7 @@ async fn test_gateway_status_api_spool_peers_and_redaction() {
     cfg.prefetch.policy.max_priors = 3;
     cfg.prefetch.policy.lookback_days = 365;
 
-    let app = dicom_lance::api::build_router_with_gateway_services(
+    let app = tomo::api::build_router_with_gateway_services(
         Arc::clone(&store),
         None,
         cfg,
@@ -12053,16 +12053,16 @@ async fn test_gateway_status_api_spool_peers_and_redaction() {
     for (idx, path) in ct_files.iter().enumerate() {
         let bytes = std::fs::read(path).unwrap();
         spooler
-            .accept_sop(dicom_lance::spool::SopEnvelope {
+            .accept_sop(tomo::spool::SopEnvelope {
                 sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
-                sop_instance_uid: format!("{}.{}", dicom_lance::phantom::CT_SERIES_UID, idx + 1),
+                sop_instance_uid: format!("{}.{}", tomo::phantom::CT_SERIES_UID, idx + 1),
                 transfer_syntax_uid: "1.2.840.10008.1.2.1".to_string(),
-                study_instance_uid: Some(dicom_lance::phantom::CT_STUDY_UID.to_string()),
-                series_instance_uid: Some(dicom_lance::phantom::CT_SERIES_UID.to_string()),
+                study_instance_uid: Some(tomo::phantom::CT_STUDY_UID.to_string()),
+                series_instance_uid: Some(tomo::phantom::CT_SERIES_UID.to_string()),
                 calling_ae: Some("CT_SCANNER_01".to_string()),
                 called_ae: Some("TOMO_GW".to_string()),
                 association_id: Some(7),
-                payload: dicom_lance::spool::SpoolPayload::Part10Bytes(bytes::Bytes::from(bytes)),
+                payload: tomo::spool::SpoolPayload::Part10Bytes(bytes::Bytes::from(bytes)),
             })
             .await
             .unwrap();
@@ -12082,7 +12082,7 @@ async fn test_gateway_status_api_spool_peers_and_redaction() {
     let body_bytes = res.into_body().collect().await.unwrap().to_bytes();
     let body_str = String::from_utf8(body_bytes.to_vec()).unwrap();
     assert!(
-        !body_str.contains(dicom_lance::phantom::CT_STUDY_UID),
+        !body_str.contains(tomo::phantom::CT_STUDY_UID),
         "raw StudyInstanceUID must never leak in /api/gateway/status"
     );
     assert!(
@@ -12165,7 +12165,7 @@ async fn test_gateway_control_plane_peer_echo_stow_probe_and_spool_flush() {
         strict_ae_title: true,
         ..DimseConfig::default()
     };
-    let scp_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+    let scp_handle = tokio::spawn(tomo::dimse::serve_dimse_scp_with_shutdown(
         scp_listener,
         scp_store,
         scp_cfg,
@@ -12197,17 +12197,17 @@ async fn test_gateway_control_plane_peer_echo_stow_probe_and_spool_flush() {
     // 4. Primary store + spooler + RBAC tokens
     let store = Arc::new(DicomLanceStore::new(&lance_dir));
     let metrics = Arc::new(AppMetrics::new());
-    let jobs = Arc::new(dicom_lance::jobs::JobManager::new());
-    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
-    let webhooks = Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
+    let jobs = Arc::new(tomo::jobs::JobManager::new());
+    let audit = Arc::new(tomo::audit::AuditSink::noop());
+    let webhooks = Arc::new(tomo::webhooks::WebhookDispatcher::new(
         Vec::new(),
         Arc::clone(&metrics),
     ));
-    let spooler = dicom_lance::spool::StudySpooler::open(
-        dicom_lance::spool::SpoolConfig {
+    let spooler = tomo::spool::StudySpooler::open(
+        tomo::spool::SpoolConfig {
             spool_dir,
             staging_uri: None,
-            ingest_mode: dicom_lance::spool::IngestMode::Both,
+            ingest_mode: tomo::spool::IngestMode::Both,
             grace_ms: 60_000,
             idle_debounce_ms: 60_000,
             max_study_wait_ms: 120_000,
@@ -12222,7 +12222,7 @@ async fn test_gateway_control_plane_peer_echo_stow_probe_and_spool_flush() {
     )
     .unwrap();
 
-    let phantom_files = dicom_lance::phantom::generate_phantom_dicom_files(&phantom_dir).unwrap();
+    let phantom_files = tomo::phantom::generate_phantom_dicom_files(&phantom_dir).unwrap();
     let ct_file = phantom_files
         .into_iter()
         .find(|p| {
@@ -12233,16 +12233,16 @@ async fn test_gateway_control_plane_peer_echo_stow_probe_and_spool_flush() {
         .unwrap();
     let ct_bytes = std::fs::read(&ct_file).unwrap();
     spooler
-        .accept_sop(dicom_lance::spool::SopEnvelope {
+        .accept_sop(tomo::spool::SopEnvelope {
             sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
-            sop_instance_uid: format!("{}.1", dicom_lance::phantom::CT_SERIES_UID),
+            sop_instance_uid: format!("{}.1", tomo::phantom::CT_SERIES_UID),
             transfer_syntax_uid: "1.2.840.10008.1.2.1".to_string(),
-            study_instance_uid: Some(dicom_lance::phantom::CT_STUDY_UID.to_string()),
-            series_instance_uid: Some(dicom_lance::phantom::CT_SERIES_UID.to_string()),
+            study_instance_uid: Some(tomo::phantom::CT_STUDY_UID.to_string()),
+            series_instance_uid: Some(tomo::phantom::CT_SERIES_UID.to_string()),
             calling_ae: Some("CT_SCANNER_01".to_string()),
             called_ae: Some("TOMO_GW".to_string()),
             association_id: Some(9),
-            payload: dicom_lance::spool::SpoolPayload::Part10Bytes(bytes::Bytes::from(ct_bytes)),
+            payload: tomo::spool::SpoolPayload::Part10Bytes(bytes::Bytes::from(ct_bytes)),
         })
         .await
         .unwrap();
@@ -12253,7 +12253,7 @@ async fn test_gateway_control_plane_peer_echo_stow_probe_and_spool_flush() {
         admin_tokens: vec!["tok-admin".to_string()],
         dimse_ae_title: Some("TOMO_GW".to_string()),
         dimse_port: Some(11112),
-        ingest_mode: dicom_lance::spool::IngestMode::Both,
+        ingest_mode: tomo::spool::IngestMode::Both,
         ..ServerConfig::default()
     };
     cfg.dimse_move_destinations
@@ -12265,7 +12265,7 @@ async fn test_gateway_control_plane_peer_echo_stow_probe_and_spool_flush() {
     cfg.dimse_move_destinations
         .insert("DEAD_PACS".to_string(), dead_addr.to_string());
 
-    let app = dicom_lance::api::build_router_with_gateway_services(
+    let app = tomo::api::build_router_with_gateway_services(
         Arc::clone(&store),
         None,
         cfg,
@@ -12428,7 +12428,7 @@ async fn test_gateway_control_plane_peer_echo_stow_probe_and_spool_flush() {
         String::from_utf8(flush_res.into_body().collect().await.unwrap().to_bytes().to_vec())
             .unwrap();
     assert!(
-        !flush_body.contains(dicom_lance::phantom::CT_STUDY_UID),
+        !flush_body.contains(tomo::phantom::CT_STUDY_UID),
         "raw StudyInstanceUID must never leak in spool flush response"
     );
     let flush_json: serde_json::Value = serde_json::from_str(&flush_body).unwrap();
@@ -12466,8 +12466,8 @@ async fn test_gateway_control_plane_peer_echo_stow_probe_and_spool_flush() {
     let metrics_text =
         String::from_utf8(metrics_res.into_body().collect().await.unwrap().to_bytes().to_vec())
             .unwrap();
-    assert!(metrics_text.contains("dicom_lance_gateway_peer_tests_total"));
-    assert!(metrics_text.contains("dicom_lance_spool_manual_flushes_total 1"));
+    assert!(metrics_text.contains("tomo_gateway_peer_tests_total"));
+    assert!(metrics_text.contains("tomo_spool_manual_flushes_total 1"));
 
     let _ = scp_tx.send(true);
     let _ = stow_tx.send(());
@@ -12487,7 +12487,7 @@ async fn test_gateway_runtime_peer_registry_crud_persistence_and_routing() {
     let scp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let scp_addr = scp_listener.local_addr().unwrap();
     let (scp_tx, scp_rx) = tokio::sync::watch::channel(false);
-    let scp_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+    let scp_handle = tokio::spawn(tomo::dimse::serve_dimse_scp_with_shutdown(
         scp_listener,
         Arc::new(DicomLanceStore::new(&scp_lance_dir)),
         DimseConfig {
@@ -12518,7 +12518,7 @@ async fn test_gateway_runtime_peer_registry_crud_persistence_and_routing() {
     let mut static_peers = std::collections::BTreeMap::new();
     static_peers.insert("STATIC_PACS".to_string(), "10.0.0.99:104".to_string());
     let peer_registry = Arc::new(
-        dicom_lance::peers::GatewayPeerRegistry::new(
+        tomo::peers::GatewayPeerRegistry::new(
             static_peers.clone(),
             Some(peers_path.clone()),
         )
@@ -12538,14 +12538,14 @@ async fn test_gateway_runtime_peer_registry_crud_persistence_and_routing() {
 
     let store = Arc::new(DicomLanceStore::new(&lance_dir));
     let metrics = Arc::new(AppMetrics::new());
-    let app = dicom_lance::api::build_router_with_gateway_services(
+    let app = tomo::api::build_router_with_gateway_services(
         store,
         None,
         cfg,
         metrics,
-        Arc::new(dicom_lance::jobs::JobManager::new()),
-        Arc::new(dicom_lance::audit::AuditSink::noop()),
-        Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
+        Arc::new(tomo::jobs::JobManager::new()),
+        Arc::new(tomo::audit::AuditSink::noop()),
+        Arc::new(tomo::webhooks::WebhookDispatcher::new(
             Vec::new(),
             Arc::new(AppMetrics::new()),
         )),
@@ -12759,7 +12759,7 @@ async fn test_gateway_runtime_peer_registry_crud_persistence_and_routing() {
 
     // Fresh registry reloads persisted runtime peers from disk
     let reloaded =
-        dicom_lance::peers::GatewayPeerRegistry::new(static_peers.clone(), Some(peers_path.clone()))
+        tomo::peers::GatewayPeerRegistry::new(static_peers.clone(), Some(peers_path.clone()))
             .unwrap();
     assert!(reloaded.get("DYN_SCP").is_some());
     assert!(reloaded.get("DYN_STOW").is_some());
@@ -12778,7 +12778,7 @@ async fn test_gateway_runtime_peer_registry_crud_persistence_and_routing() {
         .unwrap();
     assert_eq!(del_res.status(), StatusCode::OK);
     let reloaded_after =
-        dicom_lance::peers::GatewayPeerRegistry::new(static_peers, Some(peers_path)).unwrap();
+        tomo::peers::GatewayPeerRegistry::new(static_peers, Some(peers_path)).unwrap();
     assert!(reloaded_after.get("DYN_SCP").is_none());
     assert!(reloaded_after.get("DYN_STOW").is_some());
 
@@ -12795,7 +12795,7 @@ async fn test_cli_doctor_and_echo_subcommands_end_to_end() {
     std::fs::create_dir_all(&empty_dir).unwrap();
 
     // 1. tomo doctor on an empty dir reports ok/empty and creates zero files
-    let doctor_report = dicom_lance::cli::build_doctor_report(&dicom_lance::cli::DoctorOptions {
+    let doctor_report = tomo::cli::build_doctor_report(&tomo::cli::DoctorOptions {
         dataset_uri: empty_dir.display().to_string(),
         audit_log_path: None,
         spool_dir: None,
@@ -12811,7 +12811,7 @@ async fn test_cli_doctor_and_echo_subcommands_end_to_end() {
     let scp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let scp_addr = scp_listener.local_addr().unwrap();
     let (scp_tx, scp_rx) = tokio::sync::watch::channel(false);
-    let scp_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+    let scp_handle = tokio::spawn(tomo::dimse::serve_dimse_scp_with_shutdown(
         scp_listener,
         Arc::new(DicomLanceStore::new(tmp.path().join("scp-lance"))),
         DimseConfig {
@@ -12823,7 +12823,7 @@ async fn test_cli_doctor_and_echo_subcommands_end_to_end() {
         scp_rx,
     ));
 
-    let ok_echo = dicom_lance::cli::run_echo_probe(&dicom_lance::cli::EchoOptions {
+    let ok_echo = tomo::cli::run_echo_probe(&tomo::cli::EchoOptions {
         target: scp_addr.to_string(),
         calling_ae: "TOMO_ECHO".to_string(),
         called_ae: "ECHO_SCP".to_string(),
@@ -12843,7 +12843,7 @@ async fn test_cli_doctor_and_echo_subcommands_end_to_end() {
     let dead_addr = dead_listener.local_addr().unwrap();
     drop(dead_listener);
 
-    let fail_echo = dicom_lance::cli::run_echo_probe(&dicom_lance::cli::EchoOptions {
+    let fail_echo = tomo::cli::run_echo_probe(&tomo::cli::EchoOptions {
         target: dead_addr.to_string(),
         calling_ae: "TOMO_ECHO".to_string(),
         called_ae: "ECHO_SCP".to_string(),
@@ -12883,7 +12883,7 @@ async fn test_cli_send_subcommand_dimse_and_stow_rs_end_to_end() {
     let scp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let scp_addr = scp_listener.local_addr().unwrap();
     let (scp_tx, scp_rx) = tokio::sync::watch::channel(false);
-    let scp_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+    let scp_handle = tokio::spawn(tomo::dimse::serve_dimse_scp_with_shutdown(
         scp_listener,
         Arc::clone(&dimse_store),
         DimseConfig {
@@ -12895,7 +12895,7 @@ async fn test_cli_send_subcommand_dimse_and_stow_rs_end_to_end() {
         scp_rx,
     ));
 
-    let dimse_report = dicom_lance::cli::run_send_push(&dicom_lance::cli::SendOptions {
+    let dimse_report = tomo::cli::run_send_push(&tomo::cli::SendOptions {
         target: scp_addr.to_string(),
         paths: vec![send_dir.clone()],
         calling_ae: "TOMO_SEND".to_string(),
@@ -12946,11 +12946,11 @@ async fn test_cli_send_subcommand_dimse_and_stow_rs_end_to_end() {
     let stow_url = format!("stow://{http_addr}/dicomweb/studies");
 
     // Without token -> 401 rejected
-    let unauth_report = dicom_lance::cli::run_send_push(&dicom_lance::cli::SendOptions {
+    let unauth_report = tomo::cli::run_send_push(&tomo::cli::SendOptions {
         target: stow_url.clone(),
         paths: vec![send_dir.clone()],
         calling_ae: "TOMO_SEND".to_string(),
-        called_ae: "DICOMLANCE".to_string(),
+        called_ae: "TOMO".to_string(),
         ca_cert_path: None,
         client_cert_path: None,
         client_key_path: None,
@@ -12965,11 +12965,11 @@ async fn test_cli_send_subcommand_dimse_and_stow_rs_end_to_end() {
     assert_eq!(unauth_report.files_sent, 0);
 
     // With valid Annotate token -> succeeds across 2 batches and never leaks token
-    let ok_stow_report = dicom_lance::cli::run_send_push(&dicom_lance::cli::SendOptions {
+    let ok_stow_report = tomo::cli::run_send_push(&tomo::cli::SendOptions {
         target: stow_url,
         paths: vec![send_dir],
         calling_ae: "TOMO_SEND".to_string(),
-        called_ae: "DICOMLANCE".to_string(),
+        called_ae: "TOMO".to_string(),
         ca_cert_path: None,
         client_cert_path: None,
         client_key_path: None,
@@ -13066,10 +13066,10 @@ fn test_cli_deid_offline_ps315_deterministic_and_phi_free() {
     let out_dir_c = tmp.path().join("deid-out-c");
 
     // 1. Run offline de-identification with explicit clinical salt
-    let report_a = dicom_lance::cli::run_deid_offline(&dicom_lance::cli::DeidCliOptions {
+    let report_a = tomo::cli::run_deid_offline(&tomo::cli::DeidCliOptions {
         paths: vec![raw_dir.clone()],
         output_dir: Some(out_dir_a.clone()),
-        profile: dicom_lance::deid::DeidProfile::RetainLongitudinalDates,
+        profile: tomo::deid::DeidProfile::RetainLongitudinalDates,
         policy_path: None,
         salt: Some("test-clinical-salt-v22".to_string()),
         uid_root: None,
@@ -13145,10 +13145,10 @@ fn test_cli_deid_offline_ps315_deterministic_and_phi_free() {
     }
 
     // 2. Same salt produces identical deterministic relative paths
-    let report_b = dicom_lance::cli::run_deid_offline(&dicom_lance::cli::DeidCliOptions {
+    let report_b = tomo::cli::run_deid_offline(&tomo::cli::DeidCliOptions {
         paths: vec![raw_dir.clone()],
         output_dir: Some(out_dir_b.clone()),
-        profile: dicom_lance::deid::DeidProfile::RetainLongitudinalDates,
+        profile: tomo::deid::DeidProfile::RetainLongitudinalDates,
         policy_path: None,
         salt: Some("test-clinical-salt-v22".to_string()),
         uid_root: None,
@@ -13163,10 +13163,10 @@ fn test_cli_deid_offline_ps315_deterministic_and_phi_free() {
     assert_eq!(rel_a, rel_b);
 
     // 3. Different salt produces different remapped UID paths
-    let report_c = dicom_lance::cli::run_deid_offline(&dicom_lance::cli::DeidCliOptions {
+    let report_c = tomo::cli::run_deid_offline(&tomo::cli::DeidCliOptions {
         paths: vec![raw_dir],
         output_dir: Some(out_dir_c.clone()),
-        profile: dicom_lance::deid::DeidProfile::RetainLongitudinalDates,
+        profile: tomo::deid::DeidProfile::RetainLongitudinalDates,
         policy_path: None,
         salt: Some("different-clinical-salt-v22".to_string()),
         uid_root: None,
@@ -13190,7 +13190,7 @@ async fn test_cli_find_subcommand_study_series_and_redact_phi_end_to_end() {
     let scp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let scp_addr = scp_listener.local_addr().unwrap();
     let (scp_tx, scp_rx) = tokio::sync::watch::channel(false);
-    let scp_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+    let scp_handle = tokio::spawn(tomo::dimse::serve_dimse_scp_with_shutdown(
         scp_listener,
         store,
         DimseConfig {
@@ -13202,7 +13202,7 @@ async fn test_cli_find_subcommand_study_series_and_redact_phi_end_to_end() {
         scp_rx,
     ));
 
-    let base_opts = |level: dicom_lance::cli::FindLevel| dicom_lance::cli::FindOptions {
+    let base_opts = |level: tomo::cli::FindLevel| tomo::cli::FindOptions {
         target: scp_addr.to_string(),
         calling_ae: "TOMO_FIND".to_string(),
         called_ae: "FIND_SCP".to_string(),
@@ -13228,9 +13228,9 @@ async fn test_cli_find_subcommand_study_series_and_redact_phi_end_to_end() {
     };
 
     // 1. STUDY query filtered by CT
-    let mut ct_opts = base_opts(dicom_lance::cli::FindLevel::Study);
+    let mut ct_opts = base_opts(tomo::cli::FindLevel::Study);
     ct_opts.modality = Some("CT".to_string());
-    let ct_report = dicom_lance::cli::run_find_query(&ct_opts).await;
+    let ct_report = tomo::cli::run_find_query(&ct_opts).await;
     assert!(ct_report.ok, "expected CT C-FIND success: {ct_report:?}");
     assert_eq!(ct_report.total_matches, 1);
     assert_eq!(ct_report.returned_matches, 1);
@@ -13243,10 +13243,10 @@ async fn test_cli_find_subcommand_study_series_and_redact_phi_end_to_end() {
     assert!(ct_report.matches[0].patient_id.is_some());
 
     // 2. STUDY query across all studies with --redact-phi and --limit 1
-    let mut all_opts = base_opts(dicom_lance::cli::FindLevel::Study);
+    let mut all_opts = base_opts(tomo::cli::FindLevel::Study);
     all_opts.redact_phi = true;
     all_opts.limit = Some(1);
-    let all_report = dicom_lance::cli::run_find_query(&all_opts).await;
+    let all_report = tomo::cli::run_find_query(&all_opts).await;
     assert!(all_report.ok, "expected redacted C-FIND success: {all_report:?}");
     assert_eq!(all_report.total_matches, 2);
     assert_eq!(all_report.returned_matches, 1);
@@ -13257,9 +13257,9 @@ async fn test_cli_find_subcommand_study_series_and_redact_phi_end_to_end() {
     assert!(all_report.matches[0].accession_number.is_none());
 
     // 3. SERIES query scoped to the CT study
-    let mut series_opts = base_opts(dicom_lance::cli::FindLevel::Series);
+    let mut series_opts = base_opts(tomo::cli::FindLevel::Series);
     series_opts.study_uid = Some(ct_study_uid);
-    let series_report = dicom_lance::cli::run_find_query(&series_opts).await;
+    let series_report = tomo::cli::run_find_query(&series_opts).await;
     assert!(series_report.ok, "expected SERIES C-FIND success: {series_report:?}");
     assert!(series_report.total_matches >= 1);
     for m in &series_report.matches {
@@ -13269,7 +13269,7 @@ async fn test_cli_find_subcommand_study_series_and_redact_phi_end_to_end() {
 
     // 4. PATIENT root query
     let patient_report =
-        dicom_lance::cli::run_find_query(&base_opts(dicom_lance::cli::FindLevel::Patient)).await;
+        tomo::cli::run_find_query(&base_opts(tomo::cli::FindLevel::Patient)).await;
     assert!(patient_report.ok, "expected PATIENT C-FIND success: {patient_report:?}");
     assert_eq!(patient_report.total_matches, 2);
 
@@ -13286,7 +13286,7 @@ async fn test_cli_get_subcommand_series_and_instance_end_to_end() {
     let scp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let scp_addr = scp_listener.local_addr().unwrap();
     let (scp_tx, scp_rx) = tokio::sync::watch::channel(false);
-    let scp_handle = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_shutdown(
+    let scp_handle = tokio::spawn(tomo::dimse::serve_dimse_scp_with_shutdown(
         scp_listener,
         store,
         DimseConfig {
@@ -13300,7 +13300,7 @@ async fn test_cli_get_subcommand_series_and_instance_end_to_end() {
 
     // 1. IMAGE-level C-GET (auto-inferred from study + series + sop UID)
     let out_img = tmp.path().join("out-img");
-    let img_report = dicom_lance::cli::run_get_retrieve(&dicom_lance::cli::GetOptions {
+    let img_report = tomo::cli::run_get_retrieve(&tomo::cli::GetOptions {
         target: scp_addr.to_string(),
         output_dir: out_img.clone(),
         calling_ae: "TOMO_GET".to_string(),
@@ -13342,7 +13342,7 @@ async fn test_cli_get_subcommand_series_and_instance_end_to_end() {
 
     // 2. SERIES-level C-GET (Brain MR phantom = 48 frames)
     let out_series = tmp.path().join("out-series");
-    let series_report = dicom_lance::cli::run_get_retrieve(&dicom_lance::cli::GetOptions {
+    let series_report = tomo::cli::run_get_retrieve(&tomo::cli::GetOptions {
         target: scp_addr.to_string(),
         output_dir: out_series,
         calling_ae: "TOMO_GET".to_string(),
@@ -13386,7 +13386,7 @@ async fn test_cli_dump_and_ingest_subcommands_end_to_end() {
 
     // 1. tomo dump (unredacted + redacted)
     let first_slice = incoming.join("slice-0.dcm");
-    let raw_dump = dicom_lance::cli::run_dump_file(&dicom_lance::cli::DumpOptions {
+    let raw_dump = tomo::cli::run_dump_file(&tomo::cli::DumpOptions {
         path: first_slice.clone(),
         filter_tags: Vec::new(),
         redact_phi: false,
@@ -13397,7 +13397,7 @@ async fn test_cli_dump_and_ingest_subcommands_end_to_end() {
     assert!(!raw_dump.meta.as_ref().unwrap().transfer_syntax_uid.is_empty());
     assert!(raw_dump.elements.iter().any(|e| e.keyword == "Modality"));
 
-    let redacted_dump = dicom_lance::cli::run_dump_file(&dicom_lance::cli::DumpOptions {
+    let redacted_dump = tomo::cli::run_dump_file(&tomo::cli::DumpOptions {
         path: first_slice,
         filter_tags: Vec::new(),
         redact_phi: true,
@@ -13418,14 +13418,14 @@ async fn test_cli_dump_and_ingest_subcommands_end_to_end() {
 
     // 2. tomo ingest (offline multi-batch with PS3.15 de-identification)
     let lake_dir = tmp.path().join("lakehouse");
-    let ingest_report = dicom_lance::cli::run_ingest_offline(&dicom_lance::cli::IngestCliOptions {
+    let ingest_report = tomo::cli::run_ingest_offline(&tomo::cli::IngestCliOptions {
         paths: vec![incoming],
         dataset_uri: lake_dir.display().to_string(),
         warehouse_uri: None,
         tenant_slug: None,
         register_lance_namespace: false,
         deidentify: true,
-        deid_profile: dicom_lance::deid::DeidProfile::RetainLongitudinalDates,
+        deid_profile: tomo::deid::DeidProfile::RetainLongitudinalDates,
         deid_policy_path: None,
         deid_salt: Some("ingest-secret-v23".to_string()),
         deid_uid_root: None,
@@ -13448,7 +13448,7 @@ async fn test_cli_dump_and_ingest_subcommands_end_to_end() {
     assert!(!serialized.contains("ingest-secret-v23"));
 
     // 3. Cross-check with tomo doctor and verify de-identified rows inside Lance v2.2
-    let doctor = dicom_lance::cli::build_doctor_report(&dicom_lance::cli::DoctorOptions {
+    let doctor = tomo::cli::build_doctor_report(&tomo::cli::DoctorOptions {
         dataset_uri: lake_dir.display().to_string(),
         audit_log_path: None,
         spool_dir: None,
@@ -13486,11 +13486,11 @@ async fn test_cli_export_subcommand_parquet_arrow_and_nifti_end_to_end() {
 
     // 1. Series Parquet export (CT filter -> 1 series)
     let parquet_path = tmp.path().join("exports/series.parquet");
-    let pq_report = dicom_lance::cli::run_export_offline(&dicom_lance::cli::ExportCliOptions {
+    let pq_report = tomo::cli::run_export_offline(&tomo::cli::ExportCliOptions {
         dataset_uri: lake_dir.display().to_string(),
         warehouse_uri: None,
         tenant_slug: None,
-        kind: dicom_lance::cli::ExportKind::Series,
+        kind: tomo::cli::ExportKind::Series,
         format: Some("parquet".to_string()),
         output_path: parquet_path.clone(),
         version: None,
@@ -13513,11 +13513,11 @@ async fn test_cli_export_subcommand_parquet_arrow_and_nifti_end_to_end() {
 
     // 2. Frames Arrow IPC export (limit 10)
     let arrow_path = tmp.path().join("exports/frames.arrow");
-    let ar_report = dicom_lance::cli::run_export_offline(&dicom_lance::cli::ExportCliOptions {
+    let ar_report = tomo::cli::run_export_offline(&tomo::cli::ExportCliOptions {
         dataset_uri: lake_dir.display().to_string(),
         warehouse_uri: None,
         tenant_slug: None,
-        kind: dicom_lance::cli::ExportKind::Frames,
+        kind: tomo::cli::ExportKind::Frames,
         format: Some("arrow".to_string()),
         output_path: arrow_path.clone(),
         version: None,
@@ -13538,11 +13538,11 @@ async fn test_cli_export_subcommand_parquet_arrow_and_nifti_end_to_end() {
 
     // 3. 3D NIfTI-1 (.nii.gz) volume export (Brain MR phantom = 48 slices)
     let nii_path = tmp.path().join("exports/brain.nii.gz");
-    let nii_report = dicom_lance::cli::run_export_offline(&dicom_lance::cli::ExportCliOptions {
+    let nii_report = tomo::cli::run_export_offline(&tomo::cli::ExportCliOptions {
         dataset_uri: lake_dir.display().to_string(),
         warehouse_uri: None,
         tenant_slug: None,
-        kind: dicom_lance::cli::ExportKind::Nifti,
+        kind: tomo::cli::ExportKind::Nifti,
         format: Some("nii.gz".to_string()),
         output_path: nii_path.clone(),
         version: None,
@@ -13561,7 +13561,7 @@ async fn test_cli_export_subcommand_parquet_arrow_and_nifti_end_to_end() {
     assert_eq!(nii_report.rows_exported, 48);
     let nii_bytes = std::fs::read(&nii_path).unwrap();
     assert_eq!(&nii_bytes[..2], &[0x1f, 0x8b]);
-    let decoded = dicom_lance::nifti::decode_nifti_volume(&nii_bytes).unwrap();
+    let decoded = tomo::nifti::decode_nifti_volume(&nii_bytes).unwrap();
     assert_eq!(decoded.dims[2], 48);
 }
 
@@ -13579,9 +13579,9 @@ async fn staging_mode_route_by_study_uid_sha256_routes_to_stow() {
 
     let store = Arc::new(DicomLanceStore::new(&lake_dir));
     let metrics = Arc::new(AppMetrics::new());
-    let jobs = Arc::new(dicom_lance::jobs::JobManager::new());
-    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
-    let webhooks = Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
+    let jobs = Arc::new(tomo::jobs::JobManager::new());
+    let audit = Arc::new(tomo::audit::AuditSink::noop());
+    let webhooks = Arc::new(tomo::webhooks::WebhookDispatcher::new(
         Vec::new(),
         Arc::clone(&metrics),
     ));
@@ -13604,11 +13604,11 @@ async fn staging_mode_route_by_study_uid_sha256_routes_to_stow() {
         let _ = axum::serve(stow_listener, stow_app).await;
     });
 
-    let spooler = dicom_lance::spool::StudySpooler::open(
-        dicom_lance::spool::SpoolConfig {
+    let spooler = tomo::spool::StudySpooler::open(
+        tomo::spool::SpoolConfig {
             spool_dir,
             staging_uri: Some("storage://example-bucket/staging".to_string()),
-            ingest_mode: dicom_lance::spool::IngestMode::Staging,
+            ingest_mode: tomo::spool::IngestMode::Staging,
             grace_ms: 60_000,
             idle_debounce_ms: 60_000,
             max_study_wait_ms: 120_000,
@@ -13623,7 +13623,7 @@ async fn staging_mode_route_by_study_uid_sha256_routes_to_stow() {
     )
     .unwrap();
 
-    let phantom_files = dicom_lance::phantom::generate_phantom_dicom_files(&phantom_dir).unwrap();
+    let phantom_files = tomo::phantom::generate_phantom_dicom_files(&phantom_dir).unwrap();
     let ct_file = phantom_files
         .into_iter()
         .find(|p| p.to_string_lossy().contains("ct") && p.extension().is_some_and(|e| e == "dcm"))
@@ -13651,10 +13651,10 @@ async fn staging_mode_route_by_study_uid_sha256_routes_to_stow() {
         .unwrap()
         .trim()
         .to_string();
-    let study_hash = dicom_lance::spool::sha256_hex(&study_uid);
+    let study_hash = tomo::spool::sha256_hex(&study_uid);
 
     spooler
-        .accept_sop(dicom_lance::spool::SopEnvelope {
+        .accept_sop(tomo::spool::SopEnvelope {
             sop_class_uid: sop_class,
             sop_instance_uid: sop_uid,
             transfer_syntax_uid: "1.2.840.10008.1.2.1".to_string(),
@@ -13663,7 +13663,7 @@ async fn staging_mode_route_by_study_uid_sha256_routes_to_stow() {
             calling_ae: Some("CT_ED".to_string()),
             called_ae: Some("TOMO_GW".to_string()),
             association_id: Some(1),
-            payload: dicom_lance::spool::SpoolPayload::Part10Bytes(raw_ct),
+            payload: tomo::spool::SpoolPayload::Part10Bytes(raw_ct),
         })
         .await
         .unwrap();
@@ -13676,10 +13676,10 @@ async fn staging_mode_route_by_study_uid_sha256_routes_to_stow() {
 
     // Mount Axum router with empty Lance store and staging spooler.
     let cfg = ServerConfig {
-        ingest_mode: dicom_lance::spool::IngestMode::Staging,
+        ingest_mode: tomo::spool::IngestMode::Staging,
         ..ServerConfig::default()
     };
-    let app = dicom_lance::api::build_router_with_gateway_services(
+    let app = tomo::api::build_router_with_gateway_services(
         store,
         None,
         cfg,
@@ -13731,15 +13731,15 @@ async fn hot_reload_calling_ae_allowlist_updates_live_dimse_scp() {
 
     let store = Arc::new(DicomLanceStore::new(&lake_dir));
     let metrics = Arc::new(AppMetrics::new());
-    let jobs = Arc::new(dicom_lance::jobs::JobManager::new());
-    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
-    let webhooks = Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
+    let jobs = Arc::new(tomo::jobs::JobManager::new());
+    let audit = Arc::new(tomo::audit::AuditSink::noop());
+    let webhooks = Arc::new(tomo::webhooks::WebhookDispatcher::new(
         Vec::new(),
         Arc::clone(&metrics),
     ));
 
     let calling_aes = Arc::new(
-        dicom_lance::peers::CallingAeRegistry::new(BTreeSet::new(), Some(persist_path)).unwrap(),
+        tomo::peers::CallingAeRegistry::new(BTreeSet::new(), Some(persist_path)).unwrap(),
     );
     calling_aes
         .replace_runtime(&["ALLOWED_CT".to_string()])
@@ -13758,7 +13758,7 @@ async fn hot_reload_calling_ae_allowlist_updates_live_dimse_scp() {
         calling_ae_registry: Some(Arc::clone(&calling_aes)),
         ..DimseConfig::default()
     };
-    let scp_task = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_audit_and_shutdown(
+    let scp_task = tokio::spawn(tomo::dimse::serve_dimse_scp_with_audit_and_shutdown(
         listener,
         Arc::clone(&store),
         dimse_cfg,
@@ -13768,25 +13768,25 @@ async fn hot_reload_calling_ae_allowlist_updates_live_dimse_scp() {
     ));
 
     // Primary and secondary Called AEs accept ALLOWED_CT; unknown Called AE is rejected.
-    let ok_primary = dicom_lance::dimse::send_c_echo(dimse_addr, "ALLOWED_CT", "TOMO_GW")
+    let ok_primary = tomo::dimse::send_c_echo(dimse_addr, "ALLOWED_CT", "TOMO_GW")
         .await
         .unwrap();
-    assert_eq!(ok_primary, dicom_lance::dimse::DIMSE_STATUS_SUCCESS);
+    assert_eq!(ok_primary, tomo::dimse::DIMSE_STATUS_SUCCESS);
 
-    let ok_secondary = dicom_lance::dimse::send_c_echo(dimse_addr, "ALLOWED_CT", "TOMO_ALT")
+    let ok_secondary = tomo::dimse::send_c_echo(dimse_addr, "ALLOWED_CT", "TOMO_ALT")
         .await
         .unwrap();
-    assert_eq!(ok_secondary, dicom_lance::dimse::DIMSE_STATUS_SUCCESS);
+    assert_eq!(ok_secondary, tomo::dimse::DIMSE_STATUS_SUCCESS);
 
     assert!(
-        dicom_lance::dimse::send_c_echo(dimse_addr, "ALLOWED_CT", "WRONG_AE")
+        tomo::dimse::send_c_echo(dimse_addr, "ALLOWED_CT", "WRONG_AE")
             .await
             .is_err()
     );
 
     // NEW_CT is initially rejected by the allowlist.
     assert!(
-        dicom_lance::dimse::send_c_echo(dimse_addr, "NEW_CT", "TOMO_GW")
+        tomo::dimse::send_c_echo(dimse_addr, "NEW_CT", "TOMO_GW")
             .await
             .is_err()
     );
@@ -13798,7 +13798,7 @@ async fn hot_reload_calling_ae_allowlist_updates_live_dimse_scp() {
         calling_ae_registry: Some(Arc::clone(&calling_aes)),
         ..ServerConfig::default()
     };
-    let app = dicom_lance::api::build_router_with_gateway_services(
+    let app = tomo::api::build_router_with_gateway_services(
         store, None, cfg, metrics, jobs, audit, webhooks, None,
     );
 
@@ -13825,10 +13825,10 @@ async fn hot_reload_calling_ae_allowlist_updates_live_dimse_scp() {
     );
 
     // Live DIMSE SCP immediately accepts NEW_CT without restart.
-    let ok_new = dicom_lance::dimse::send_c_echo(dimse_addr, "NEW_CT", "TOMO_GW")
+    let ok_new = tomo::dimse::send_c_echo(dimse_addr, "NEW_CT", "TOMO_GW")
         .await
         .unwrap();
-    assert_eq!(ok_new, dicom_lance::dimse::DIMSE_STATUS_SUCCESS);
+    assert_eq!(ok_new, tomo::dimse::DIMSE_STATUS_SUCCESS);
 
     // Gateway status reports the updated allowlist.
     let status_req = Request::builder()
@@ -13864,9 +13864,9 @@ async fn outbound_queue_dead_letters_and_recovers_on_manual_retry() {
 
     let store = Arc::new(DicomLanceStore::new(&lake_dir));
     let metrics = Arc::new(AppMetrics::new());
-    let jobs = Arc::new(dicom_lance::jobs::JobManager::new());
-    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
-    let webhooks = Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
+    let jobs = Arc::new(tomo::jobs::JobManager::new());
+    let audit = Arc::new(tomo::audit::AuditSink::noop());
+    let webhooks = Arc::new(tomo::webhooks::WebhookDispatcher::new(
         Vec::new(),
         Arc::clone(&metrics),
     ));
@@ -13899,11 +13899,11 @@ async fn outbound_queue_dead_letters_and_recovers_on_manual_retry() {
         let _ = axum::serve(stow_listener, stow_app).await;
     });
 
-    let spooler = dicom_lance::spool::StudySpooler::open(
-        dicom_lance::spool::SpoolConfig {
+    let spooler = tomo::spool::StudySpooler::open(
+        tomo::spool::SpoolConfig {
             spool_dir,
             staging_uri: Some("storage://example-bucket/staging".to_string()),
-            ingest_mode: dicom_lance::spool::IngestMode::Staging,
+            ingest_mode: tomo::spool::IngestMode::Staging,
             grace_ms: 60_000,
             idle_debounce_ms: 60_000,
             max_study_wait_ms: 120_000,
@@ -13918,7 +13918,7 @@ async fn outbound_queue_dead_letters_and_recovers_on_manual_retry() {
     )
     .unwrap();
 
-    let phantom_files = dicom_lance::phantom::generate_phantom_dicom_files(&phantom_dir).unwrap();
+    let phantom_files = tomo::phantom::generate_phantom_dicom_files(&phantom_dir).unwrap();
     let ct_file = phantom_files
         .into_iter()
         .find(|p| p.to_string_lossy().contains("ct") && p.extension().is_some_and(|e| e == "dcm"))
@@ -13946,10 +13946,10 @@ async fn outbound_queue_dead_letters_and_recovers_on_manual_retry() {
         .unwrap()
         .trim()
         .to_string();
-    let study_hash = dicom_lance::spool::sha256_hex(&study_uid);
+    let study_hash = tomo::spool::sha256_hex(&study_uid);
 
     spooler
-        .accept_sop(dicom_lance::spool::SopEnvelope {
+        .accept_sop(tomo::spool::SopEnvelope {
             sop_class_uid: sop_class,
             sop_instance_uid: sop_uid,
             transfer_syntax_uid: "1.2.840.10008.1.2.1".to_string(),
@@ -13958,15 +13958,15 @@ async fn outbound_queue_dead_letters_and_recovers_on_manual_retry() {
             calling_ae: Some("CT_01".to_string()),
             called_ae: Some("TOMO_GW".to_string()),
             association_id: Some(1),
-            payload: dicom_lance::spool::SpoolPayload::Part10Bytes(raw_ct),
+            payload: tomo::spool::SpoolPayload::Part10Bytes(raw_ct),
         })
         .await
         .unwrap();
     assert_eq!(spooler.flush_all().await.unwrap().len(), 1);
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let queue = dicom_lance::outbound_queue::OutboundQueue::open(
-        dicom_lance::outbound_queue::OutboundQueueConfig {
+    let queue = tomo::outbound_queue::OutboundQueue::open(
+        tomo::outbound_queue::OutboundQueueConfig {
             queue_dir,
             max_attempts: 2,
             base_backoff_ms: 10,
@@ -13982,12 +13982,12 @@ async fn outbound_queue_dead_letters_and_recovers_on_manual_retry() {
     .unwrap();
 
     let cfg = ServerConfig {
-        ingest_mode: dicom_lance::spool::IngestMode::Staging,
+        ingest_mode: tomo::spool::IngestMode::Staging,
         dimse_ae_title: Some("TOMO_GW".to_string()),
         outbound_queue: Some(Arc::clone(&queue)),
         ..ServerConfig::default()
     };
-    let app = dicom_lance::api::build_router_with_gateway_services(
+    let app = tomo::api::build_router_with_gateway_services(
         store,
         None,
         cfg,
@@ -14129,8 +14129,8 @@ async fn outbound_queue_dead_letters_and_recovers_on_manual_retry() {
             .to_vec(),
     )
     .unwrap();
-    assert!(metrics_text.contains("dicom_lance_outbound_retry_queue_depth 0"));
-    assert!(metrics_text.contains("dicom_lance_outbound_deliveries_total{outcome=\"delivered\"} 1"));
+    assert!(metrics_text.contains("tomo_outbound_retry_queue_depth 0"));
+    assert!(metrics_text.contains("tomo_outbound_deliveries_total{outcome=\"delivered\"} 1"));
 
     let _ = shutdown_tx.send(true);
     stow_task.abort();
@@ -14155,9 +14155,9 @@ async fn peer_egress_policy_coerces_tags_and_transcodes_on_route_and_outbound() 
 
     let store = Arc::new(DicomLanceStore::new(&lake_dir));
     let metrics = Arc::new(AppMetrics::new());
-    let jobs = Arc::new(dicom_lance::jobs::JobManager::new());
-    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
-    let webhooks = Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
+    let jobs = Arc::new(tomo::jobs::JobManager::new());
+    let audit = Arc::new(tomo::audit::AuditSink::noop());
+    let webhooks = Arc::new(tomo::webhooks::WebhookDispatcher::new(
         Vec::new(),
         Arc::clone(&metrics),
     ));
@@ -14192,11 +14192,11 @@ async fn peer_egress_policy_coerces_tags_and_transcodes_on_route_and_outbound() 
         let _ = axum::serve(stow_listener, stow_app).await;
     });
 
-    let spooler = dicom_lance::spool::StudySpooler::open(
-        dicom_lance::spool::SpoolConfig {
+    let spooler = tomo::spool::StudySpooler::open(
+        tomo::spool::SpoolConfig {
             spool_dir,
             staging_uri: Some("storage://example-bucket/staging".to_string()),
-            ingest_mode: dicom_lance::spool::IngestMode::Staging,
+            ingest_mode: tomo::spool::IngestMode::Staging,
             grace_ms: 60_000,
             idle_debounce_ms: 60_000,
             max_study_wait_ms: 120_000,
@@ -14212,7 +14212,7 @@ async fn peer_egress_policy_coerces_tags_and_transcodes_on_route_and_outbound() 
     .unwrap();
 
     // Load a phantom CT and inject StationName + a private tag, keeping Explicit VR LE.
-    let phantom_files = dicom_lance::phantom::generate_phantom_dicom_files(&phantom_dir).unwrap();
+    let phantom_files = tomo::phantom::generate_phantom_dicom_files(&phantom_dir).unwrap();
     let ct_file = phantom_files
         .into_iter()
         .find(|p| p.to_string_lossy().contains("ct") && p.extension().is_some_and(|e| e == "dcm"))
@@ -14260,16 +14260,16 @@ async fn peer_egress_policy_coerces_tags_and_transcodes_on_route_and_outbound() 
                 .transfer_syntax("1.2.840.10008.1.2.1")
                 .media_storage_sop_class_uid(&sop_class)
                 .media_storage_sop_instance_uid(&sop_uid)
-                .implementation_class_uid(dicom_lance::dimse::IMPL_CLASS_UID)
-                .implementation_version_name(dicom_lance::dimse::IMPL_VERSION_NAME),
+                .implementation_class_uid(tomo::dimse::IMPL_CLASS_UID)
+                .implementation_version_name(tomo::dimse::IMPL_VERSION_NAME),
         )
         .unwrap();
     let mut raw_ct = Vec::new();
     file_obj.write_all(&mut raw_ct).unwrap();
-    let study_hash = dicom_lance::spool::sha256_hex(&study_uid);
+    let study_hash = tomo::spool::sha256_hex(&study_uid);
 
     spooler
-        .accept_sop(dicom_lance::spool::SopEnvelope {
+        .accept_sop(tomo::spool::SopEnvelope {
             sop_class_uid: sop_class,
             sop_instance_uid: sop_uid,
             transfer_syntax_uid: "1.2.840.10008.1.2.1".to_string(),
@@ -14278,18 +14278,18 @@ async fn peer_egress_policy_coerces_tags_and_transcodes_on_route_and_outbound() 
             calling_ae: Some("CT_01".to_string()),
             called_ae: Some("TOMO_GW".to_string()),
             association_id: Some(1),
-            payload: dicom_lance::spool::SpoolPayload::Part10Bytes(bytes::Bytes::from(raw_ct)),
+            payload: tomo::spool::SpoolPayload::Part10Bytes(bytes::Bytes::from(raw_ct)),
         })
         .await
         .unwrap();
     assert_eq!(spooler.flush_all().await.unwrap().len(), 1);
 
     let cfg = ServerConfig {
-        ingest_mode: dicom_lance::spool::IngestMode::Staging,
+        ingest_mode: tomo::spool::IngestMode::Staging,
         dimse_ae_title: Some("TOMO_GW".to_string()),
         ..ServerConfig::default()
     };
-    let app = dicom_lance::api::build_router_with_gateway_services(
+    let app = tomo::api::build_router_with_gateway_services(
         store,
         None,
         cfg,
@@ -14444,9 +14444,9 @@ async fn gateway_mwl_query_validates_peer_and_rejects_stow_targets() {
 
     let store = Arc::new(DicomLanceStore::new(&lake_dir));
     let metrics = Arc::new(AppMetrics::new());
-    let jobs = Arc::new(dicom_lance::jobs::JobManager::new());
-    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
-    let webhooks = Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
+    let jobs = Arc::new(tomo::jobs::JobManager::new());
+    let audit = Arc::new(tomo::audit::AuditSink::noop());
+    let webhooks = Arc::new(tomo::webhooks::WebhookDispatcher::new(
         Vec::new(),
         Arc::clone(&metrics),
     ));
@@ -14455,7 +14455,7 @@ async fn gateway_mwl_query_validates_peer_and_rejects_stow_targets() {
         dimse_ae_title: Some("TOMO_GW".to_string()),
         ..ServerConfig::default()
     };
-    let app = dicom_lance::api::build_router_with_gateway_services(
+    let app = tomo::api::build_router_with_gateway_services(
         store, None, cfg, metrics, jobs, audit, webhooks, None,
     );
 

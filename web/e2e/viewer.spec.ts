@@ -23,7 +23,7 @@ function buildSyntheticSegMaskMultipart(rows = 64, cols = 64): Buffer {
       maskBytes[y * cols + x] = dx * dx + dy * dy < 144 ? 255 : 0;
     }
   }
-  const boundary = 'dicom-lance-boundary';
+  const boundary = 'tomo-boundary';
   const head = Buffer.from(
     `--${boundary}\r\nContent-Type: application/octet-stream; transfer-syntax=1.2.840.10008.1.2.1\r\nContent-Length: ${maskBytes.length}\r\n\r\n`,
   );
@@ -41,7 +41,7 @@ function buildSyntheticFrameMultipart(rows = 64, cols = 64): Buffer {
       pixelBytes.writeUInt16LE(val, (y * cols + x) * 2);
     }
   }
-  const boundary = 'dicom-lance-boundary';
+  const boundary = 'tomo-boundary';
   const head = Buffer.from(
     `--${boundary}\r\nContent-Type: application/octet-stream; transfer-syntax=1.2.840.10008.1.2.1\r\nContent-Length: ${pixelBytes.length}\r\n\r\n`,
   );
@@ -279,7 +279,7 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
       return route.fulfill({
         status: 200,
         contentType:
-          'multipart/related; type="application/octet-stream"; boundary="dicom-lance-boundary"',
+          'multipart/related; type="application/octet-stream"; boundary="tomo-boundary"',
         body: isSeg
           ? buildSyntheticSegMaskMultipart(64, 64)
           : buildSyntheticFrameMultipart(64, 64),
@@ -490,7 +490,7 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
         status: 200,
         headers: {
           'Content-Type': 'application/x-ndjson; charset=utf-8',
-          'Content-Disposition': 'attachment; filename="dicom-lance-frames-v1.ndjson"',
+          'Content-Disposition': 'attachment; filename="tomo-frames-v1.ndjson"',
           'X-Lance-Dataset-Version': '1',
         },
         body: '{"study_instance_uid":"1.2.826.0.1.3680043.10.5432.1001"}\n',
@@ -795,7 +795,7 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
     await exportDialog.getByRole('button', { name: 'Download Cohort' }).click();
     await expect(exportDialog).toBeHidden();
     await expect(
-      page.getByText('Exported frames cohort (dicom-lance-frames-v1.ndjson, Lance v1).'),
+      page.getByText('Exported frames cohort (tomo-frames-v1.ndjson, Lance v1).'),
     ).toBeVisible();
 
     // Visual Search (Image-to-Archive) modal + WCAG 2.2 AA check + click-to-jump
@@ -1028,8 +1028,8 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
       const url = new URL(route.request().url());
       const isDeid = url.searchParams.get('deidentify') === 'true';
       const filename = isDeid
-        ? 'dicom-lance-study-test-deid.zip'
-        : 'dicom-lance-study-test.zip';
+        ? 'tomo-study-test-deid.zip'
+        : 'tomo-study-test.zip';
       return route.fulfill({
         status: 200,
         contentType: 'application/zip',
@@ -1215,13 +1215,13 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
 
     await page.getByRole('button', { name: /Download ZIP for Rivera\^Elena/i }).click();
     await expect(
-      page.getByText(/Downloaded study ZIP archive \(dicom-lance-study-test\.zip\)\./),
+      page.getByText(/Downloaded study ZIP archive \(tomo-study-test\.zip\)\./),
     ).toBeVisible();
 
     await page.getByRole('button', { name: /De-ID ZIP for Rivera\^Elena/i }).click();
     await expect(
       page.getByText(
-        /Downloaded de-identified study ZIP archive \(dicom-lance-study-test-deid\.zip\)\./,
+        /Downloaded de-identified study ZIP archive \(tomo-study-test-deid\.zip\)\./,
       ),
     ).toBeVisible();
 
@@ -2478,7 +2478,7 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
         body: JSON.stringify({
           current_study_uid: '1.2.826.0.1.3680043.10.5432.1001',
           source_ae: String(body.source_ae ?? 'PACS_ARCHIVE'),
-          move_destination_ae: String(body.move_destination_ae ?? 'DICOMLANCE'),
+          move_destination_ae: String(body.move_destination_ae ?? 'TOMO'),
           dry_run: dryRun,
           candidates_found: 2,
           selected_prior_uids: ['1.2.826.0.1.3680043.10.5432.0900'],
@@ -2760,7 +2760,7 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
           data_dir: '/tmp/mock',
           embedder: 'local-multimodal-768',
           dimse_enabled: true,
-          dimse_ae_title: 'DICOMLANCE',
+          dimse_ae_title: 'TOMO',
           dimse_port: 11112,
           dimse_tls_enabled: true,
           dimse_outbound_tls_enabled: true,

@@ -16,7 +16,7 @@ import lance
 import numpy as np
 import pyarrow as pa
 
-from dicom_lance_embed.loader import decode_frame_pixels, iter_lance_frames
+from tomo_embed.loader import decode_frame_pixels, iter_lance_frames
 
 SQLITE_FRAME_COLS = (
     "study_instance_uid, series_instance_uid, sop_instance_uid, instance_number, "
@@ -293,7 +293,7 @@ def run_benchmark(
 
     tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
     if keep_dir is None:
-        tmp_ctx = tempfile.TemporaryDirectory(prefix="dicom-lance-py-bench-")
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="tomo-py-bench-")
         root = Path(tmp_ctx.name)
     else:
         root = keep_dir

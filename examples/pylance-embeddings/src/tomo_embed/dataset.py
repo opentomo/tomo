@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 import numpy as np
 
-from dicom_lance_embed.loader import (
+from tomo_embed.loader import (
     FRAME_METADATA_COLUMNS,
     decode_frame_pixels,
     open_lance_dataset,
@@ -108,7 +108,7 @@ class _FrameIndexEntry:
 
 
 class LanceCohortDataset:
-    """Zero-copy, patient-stratified ML Dataset over dicom-lance Lance v2.2 tables.
+    """Zero-copy, patient-stratified ML Dataset over tomo Lance v2.2 tables.
 
     Compatible both standalone (indexing & batched `take_blobs` streaming) and with
     `torch.utils.data.DataLoader(dataset, ...)` when PyTorch is installed.

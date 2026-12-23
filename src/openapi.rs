@@ -28,7 +28,7 @@ fn add_path(paths: &mut Map<String, Value>, path: &str, spec: Value) {
     paths.insert(path.to_string(), spec);
 }
 
-/// Builds an OpenAPI 3.1.0 specification describing all active `dicom-lance` HTTP and DICOMweb routes.
+/// Builds an OpenAPI 3.1.0 specification describing all active `tomo` HTTP and DICOMweb routes.
 pub fn build_openapi_spec() -> Value {
     let version = env!("CARGO_PKG_VERSION");
     let mut paths = Map::new();
@@ -1079,7 +1079,7 @@ pub fn build_openapi_spec() -> Value {
     json!({
         "openapi": "3.1.0",
         "info": {
-            "title": "Tomo (dicom-lance) API",
+            "title": "Tomo API",
             "version": version,
             "description": "Tomo — Open Medical Imaging Lakehouse: DICOM Part-10 ingestion, Lance v2.2 Blob V2 multimodal storage, Hybrid BM25 + 768-d Vector Search, DICOMweb (STOW-RS/QIDO-RS/WADO-RS), DIMSE routing, PS3.15 de-identified exports, RBAC, and tamper-evident audit logging.",
             "license": {
@@ -1268,7 +1268,7 @@ pub fn render_openapi_docs_html() -> &'static str {
 <body>
   <header>
     <div>
-      <h1 id="api-title">Tomo (dicom-lance) OpenAPI 3.1 Explorer</h1>
+      <h1 id="api-title">Tomo OpenAPI 3.1 Explorer</h1>
       <p id="api-desc">Self-contained interactive API docs &middot; Zero external CDNs &middot; Zero browser storage</p>
     </div>
     <div style="display:flex;gap:0.5rem;flex-wrap:wrap">

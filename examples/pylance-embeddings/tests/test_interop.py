@@ -19,7 +19,7 @@ import lance
 import numpy as np
 import pytest
 
-from dicom_lance_embed import (
+from tomo_embed import (
     EMBEDDING_DIM,
     BioMedClipEmbedder,
     OpenAICompatibleEmbedder,
@@ -38,26 +38,26 @@ CT_SERIES_UID = "1.2.826.0.1.3680043.10.5432.1001.1"
 CT_DIM = 192
 
 
-def _find_dicom_lance_binary() -> Path:
-    env_bin = os.environ.get("DICOM_LANCE_BIN")
+def _find_tomo_binary() -> Path:
+    env_bin = os.environ.get("TOMO_BIN")
     if env_bin:
         candidate = Path(env_bin)
         if candidate.is_file():
             return candidate
 
     repo_root = Path(__file__).resolve().parents[3]
-    exe = "dicom-lance.exe" if os.name == "nt" else "dicom-lance"
+    exe = "tomo.exe" if os.name == "nt" else "tomo"
     for profile in ("debug", "release"):
         candidate = repo_root / "target" / profile / exe
         if candidate.is_file():
             return candidate
 
-    which_bin = shutil.which("dicom-lance")
+    which_bin = shutil.which("tomo")
     if which_bin:
         return Path(which_bin)
 
     raise FileNotFoundError(
-        "dicom-lance binary not found in target/debug or target/release; "
+        "tomo binary not found in target/debug or target/release; "
         "run `cargo build --locked` from the repository root first"
     )
 
@@ -72,7 +72,7 @@ def _wait_health(base_url: str, proc: subprocess.Popen[bytes], timeout: float = 
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            raise RuntimeError(f"dicom-lance exited early with code {proc.returncode}")
+            raise RuntimeError(f"tomo exited early with code {proc.returncode}")
         try:
             with urllib.request.urlopen(f"{base_url}/healthz", timeout=1.0) as resp:
                 if resp.status == 200:
@@ -87,7 +87,7 @@ def _get_json(url: str) -> dict:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _extract_first_multipart_part(body: bytes, boundary: str = "dicom-lance-boundary") -> bytes:
+def _extract_first_multipart_part(body: bytes, boundary: str = "tomo-boundary") -> bytes:
     delim = f"--{boundary}".encode("ascii")
     start = body.find(delim)
     assert start != -1, "opening multipart boundary missing"
@@ -223,7 +223,7 @@ def test_openai_compatible_and_biomedclip_guards() -> None:
 
 
 def test_rust_seed_python_blob_read_embed_write_and_live_reload(tmp_path: Path) -> None:
-    bin_path = _find_dicom_lance_binary()
+    bin_path = _find_tomo_binary()
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
     proc = subprocess.Popen(
@@ -387,7 +387,7 @@ def test_time_travel_and_cohort_manifest_interop(tmp_path: Path) -> None:
         open_lance_dataset(tmp_path / "unused", version=0)
 
     # 2. Live Rust -> Python cohort export + Lance time-travel checkout parity
-    bin_path = _find_dicom_lance_binary()
+    bin_path = _find_tomo_binary()
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
     proc = subprocess.Popen(
@@ -446,7 +446,7 @@ def test_time_travel_and_cohort_manifest_interop(tmp_path: Path) -> None:
 def test_onnx_export_cli_parser_and_optional_dep_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import builtins
 
-    from dicom_lance_embed.onnx_export import (
+    from tomo_embed.onnx_export import (
         DEFAULT_BIOMEDCLIP_MODEL,
         build_export_parser,
         export_biomedclip_to_onnx,
