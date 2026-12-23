@@ -34,7 +34,7 @@ jobs:
             arch_id: arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - uses: docker/setup-buildx-action@v4
 
@@ -69,7 +69,7 @@ jobs:
           touch "/tmp/digests/${digest#sha256:}"
 
       - name: Upload digest artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: digests-${{ matrix.arch_id }}
           path: /tmp/digests/*
@@ -80,7 +80,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download per-architecture digests
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: digests-*
           merge-multiple: true
@@ -136,7 +136,7 @@ jobs:
   publish-helm:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Helm v3
         uses: azure/setup-helm@v5
@@ -181,7 +181,7 @@ jobs:
             cross: true
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install system dependencies (Linux)
         if: matrix.os == 'linux'
@@ -245,7 +245,7 @@ jobs:
           ls -lh "$ARCHIVE"
 
       - name: Upload CLI binary archive artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cli-binary-${{ matrix.target }}
           path: tomo-*.tar.gz
@@ -256,7 +256,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download CLI binary archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: cli-binary-*
           merge-multiple: true
@@ -285,7 +285,7 @@ jobs:
           )
 
       - name: Upload CLI release assets artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tomo-cli-release-assets
           path: release-assets/*
