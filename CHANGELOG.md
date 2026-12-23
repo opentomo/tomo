@@ -4,6 +4,16 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.24.1] - 2026-12-22
+
+### Fixed
+- **Gateway Review Hardening (`#37`)**:
+  - Bounded `StudySpooler`'s in-memory `hash_to_study_uid` cache by `max_history_entries` (evicting alongside `assembled_history` and capping manifest-resolved inserts) while preserving `manifest.json` fallback lookup.
+  - Added `OutboundQueue::find_idempotent()` fast-path in `POST /api/gateway/outbound`, post-write TOCTOU orphan cleanup in `enqueue()`, and an `in_flight` guard in `process_due_once()` to prevent duplicate concurrent deliveries.
+  - Aligned `GET /api/gateway/peers/{ae}/policy` RBAC to `Role::Read` to match the OpenAPI spec while keeping policy mutations and peer management routes at `Role::Admin`.
+  - Made `PeerEgressPolicyRegistry::upsert()` and `remove()` atomic (persist-before-swap) and synchronized `PhotometricInterpretation` (plus `PlanarConfiguration = 0` for multi-sample interleaved frames) during egress pixel-data transcoding.
+  - Fell back to `--spool-dir` when `store.local_root_dir()` is unavailable so `gateway_peers.json`, `calling_aes.json`, and `peer_policies.json` persist across restarts in object-storage staging deployments.
+
 ## [0.24.0] - 2026-12-22
 
 ### Added
