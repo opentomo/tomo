@@ -31,6 +31,6 @@ class Tomo < Formula
   end
 
   test do
-    assert_match "tomo (dicom-lance)", shell_output("#{bin}/tomo --version")
+    assert_match "tomo ", shell_output("#{bin}/tomo --version")
   end
 end

@@ -963,7 +963,7 @@ export async function downloadCohortExport(
     const body = await res.text();
     throw new Error(`Cohort export failed (${res.status}): ${body}`);
   }
-  const fallbackName = `dicom-lance-${opts.scope}.${opts.format}`;
+  const fallbackName = `tomo-${opts.scope}.${opts.format}`;
   const filename = parseContentDispositionFilename(
     res.headers.get('Content-Disposition'),
     fallbackName,
@@ -1171,7 +1171,7 @@ export async function downloadStudyZip(
   const contentDisp = res.headers.get('content-disposition');
   const filename = parseContentDispositionFilename(
     contentDisp,
-    `dicom-lance-study-${studyUid}${suffix}.zip`,
+    `tomo-study-${studyUid}${suffix}.zip`,
   );
   const blob = await res.blob();
   return { blob, filename };
@@ -1194,7 +1194,7 @@ export async function downloadSeriesZip(
   const contentDisp = res.headers.get('content-disposition');
   const filename = parseContentDispositionFilename(
     contentDisp,
-    `dicom-lance-series-${seriesUid}${suffix}.zip`,
+    `tomo-series-${seriesUid}${suffix}.zip`,
   );
   const blob = await res.blob();
   return { blob, filename };
@@ -1381,7 +1381,7 @@ export async function stowDicomParts(parts: Uint8Array[]): Promise<IngestReport>
   if (parts.length === 0) {
     throw new Error('STOW-RS requires at least one DICOM object');
   }
-  const boundary = `dicom-lance-stow-${Date.now()}`;
+  const boundary = `tomo-stow-${Date.now()}`;
   const body =
     parts.length === 1
       ? wrapDicomInMultipartRelated(parts[0], boundary)

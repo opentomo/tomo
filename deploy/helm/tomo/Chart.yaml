@@ -1,0 +1,15 @@
+apiVersion: v2
+name: tomo
+description: Tomo — Open Medical Imaging Lakehouse (CPU-only DICOMweb, DIMSE, Lance v2.2 Blob V2 & Cornerstone3D viewer)
+type: application
+version: 0.24.1
+appVersion: "0.24.1"
+home: https://opentomo.github.io/tomo/
+keywords:
+  - dicom
+  - dicomweb
+  - lance
+  - medical-imaging
+  - pacs
+maintainers:
+  - name: OpenTomo maintainers

@@ -8,16 +8,16 @@ Run the bundled release Rust benchmark (with optional `--compare-flat-files` loc
 
 ```bash
 # 10,240 frames (128x128) + flat-file PACS comparison + 32-frame WADO-RS streaming
-cargo run --release --offline --locked --bin dicom-lance-bench -- \
+cargo run --release --offline --locked --bin tomo-bench -- \
   --studies 40 --slices 256 --dim 128 --compare-flat-files --multiframe-batch 32
 
 # Diagnostic 512x512 scale (4,096 frames = 2.0 GiB raw pixels)
-cargo run --release --offline --locked --bin dicom-lance-bench -- \
+cargo run --release --offline --locked --bin tomo-bench -- \
   --studies 16 --slices 256 --dim 512 --chunk-studies 8 --iters 60 --compare-flat-files --multiframe-batch 32
 
 # Python ML DataLoader head-to-head: pylance Blob V2 vs SQLite + flat .raw files (512x512, 1.0 GiB)
 cd examples/pylance-embeddings
-uv run --offline --locked python -m dicom_lance_embed.bench --frames 2048 --dim 512 --batch-size 32 --batches 64
+uv run --offline --locked python -m tomo_embed.bench --frames 2048 --dim 512 --batch-size 32 --batches 64
 ```
 
 Optional Rust CLI flags:

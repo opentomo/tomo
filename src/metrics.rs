@@ -645,25 +645,25 @@ impl AppMetrics {
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_uptime_seconds Seconds since the dicom-lance process metrics registry initialized."
+            "# HELP tomo_uptime_seconds Seconds since the Tomo process metrics registry initialized."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_uptime_seconds gauge");
+        let _ = writeln!(out, "# TYPE tomo_uptime_seconds gauge");
         let _ = writeln!(
             out,
-            "dicom_lance_uptime_seconds {:.3}",
+            "tomo_uptime_seconds {:.3}",
             self.started_at.elapsed().as_secs_f64()
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_http_requests_total Total HTTP requests handled grouped by method, route template, and status class."
+            "# HELP tomo_http_requests_total Total HTTP requests handled grouped by method, route template, and status class."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_http_requests_total counter");
+        let _ = writeln!(out, "# TYPE tomo_http_requests_total counter");
         if let Ok(map) = self.http_requests.read() {
             for ((method, route, status), count) in map.iter() {
                 let _ = writeln!(
                     out,
-                    "dicom_lance_http_requests_total{{method=\"{}\",route=\"{}\",status=\"{}\"}} {count}",
+                    "tomo_http_requests_total{{method=\"{}\",route=\"{}\",status=\"{}\"}} {count}",
                     escape_prom_label_value(method),
                     escape_prom_label_value(route),
                     escape_prom_label_value(status),
@@ -674,514 +674,514 @@ impl AppMetrics {
         let (buckets, total_count, total_sum) = self.http_duration.snapshot();
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_http_request_duration_seconds HTTP request latency histogram in seconds."
+            "# HELP tomo_http_request_duration_seconds HTTP request latency histogram in seconds."
         );
         let _ = writeln!(
             out,
-            "# TYPE dicom_lance_http_request_duration_seconds histogram"
+            "# TYPE tomo_http_request_duration_seconds histogram"
         );
         for (idx, bound) in LATENCY_BUCKETS_SECS.iter().enumerate() {
             let _ = writeln!(
                 out,
-                "dicom_lance_http_request_duration_seconds_bucket{{le=\"{bound}\"}} {}",
+                "tomo_http_request_duration_seconds_bucket{{le=\"{bound}\"}} {}",
                 buckets[idx]
             );
         }
         let _ = writeln!(
             out,
-            "dicom_lance_http_request_duration_seconds_bucket{{le=\"+Inf\"}} {total_count}"
+            "tomo_http_request_duration_seconds_bucket{{le=\"+Inf\"}} {total_count}"
         );
         let _ = writeln!(
             out,
-            "dicom_lance_http_request_duration_seconds_sum {total_sum:.6}"
+            "tomo_http_request_duration_seconds_sum {total_sum:.6}"
         );
         let _ = writeln!(
             out,
-            "dicom_lance_http_request_duration_seconds_count {total_count}"
+            "tomo_http_request_duration_seconds_count {total_count}"
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_auth_failures_total Total rejected HTTP Bearer authentication attempts."
+            "# HELP tomo_auth_failures_total Total rejected HTTP Bearer authentication attempts."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_auth_failures_total counter");
+        let _ = writeln!(out, "# TYPE tomo_auth_failures_total counter");
         let _ = writeln!(
             out,
-            "dicom_lance_auth_failures_total {}",
+            "tomo_auth_failures_total {}",
             self.auth_failures_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_auth_forbidden_total Total HTTP requests rejected by scoped RBAC (403 Forbidden)."
+            "# HELP tomo_auth_forbidden_total Total HTTP requests rejected by scoped RBAC (403 Forbidden)."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_auth_forbidden_total counter");
+        let _ = writeln!(out, "# TYPE tomo_auth_forbidden_total counter");
         let _ = writeln!(
             out,
-            "dicom_lance_auth_forbidden_total {}",
+            "tomo_auth_forbidden_total {}",
             self.auth_forbidden_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_ingested_series_total Total DICOM series committed to Lance."
+            "# HELP tomo_ingested_series_total Total DICOM series committed to Lance."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_ingested_series_total counter");
+        let _ = writeln!(out, "# TYPE tomo_ingested_series_total counter");
         let _ = writeln!(
             out,
-            "dicom_lance_ingested_series_total {}",
+            "tomo_ingested_series_total {}",
             self.ingested_series_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_ingested_frames_total Total DICOM frames committed to Lance Blob V2."
+            "# HELP tomo_ingested_frames_total Total DICOM frames committed to Lance Blob V2."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_ingested_frames_total counter");
+        let _ = writeln!(out, "# TYPE tomo_ingested_frames_total counter");
         let _ = writeln!(
             out,
-            "dicom_lance_ingested_frames_total {}",
+            "tomo_ingested_frames_total {}",
             self.ingested_frames_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_wado_streamed_bytes_total Total payload bytes streamed across WADO-RS endpoints."
+            "# HELP tomo_wado_streamed_bytes_total Total payload bytes streamed across WADO-RS endpoints."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_wado_streamed_bytes_total counter");
+        let _ = writeln!(out, "# TYPE tomo_wado_streamed_bytes_total counter");
         let _ = writeln!(
             out,
-            "dicom_lance_wado_streamed_bytes_total{{kind=\"frames\"}} {}",
+            "tomo_wado_streamed_bytes_total{{kind=\"frames\"}} {}",
             self.wado_frames_bytes_total.load(Ordering::Relaxed)
         );
         let _ = writeln!(
             out,
-            "dicom_lance_wado_streamed_bytes_total{{kind=\"part10\"}} {}",
+            "tomo_wado_streamed_bytes_total{{kind=\"part10\"}} {}",
             self.wado_part10_bytes_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_studies_deleted_total Total studies soft-deleted via API."
+            "# HELP tomo_studies_deleted_total Total studies soft-deleted via API."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_studies_deleted_total counter");
+        let _ = writeln!(out, "# TYPE tomo_studies_deleted_total counter");
         let _ = writeln!(
             out,
-            "dicom_lance_studies_deleted_total {}",
+            "tomo_studies_deleted_total {}",
             self.studies_deleted_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_series_deleted_total Total individual series soft-deleted via API."
+            "# HELP tomo_series_deleted_total Total individual series soft-deleted via API."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_series_deleted_total counter");
+        let _ = writeln!(out, "# TYPE tomo_series_deleted_total counter");
         let _ = writeln!(
             out,
-            "dicom_lance_series_deleted_total {}",
+            "tomo_series_deleted_total {}",
             self.series_deleted_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_compactions_total Total Lance compact_files lifecycle maintenance runs."
+            "# HELP tomo_compactions_total Total Lance compact_files lifecycle maintenance runs."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_compactions_total counter");
+        let _ = writeln!(out, "# TYPE tomo_compactions_total counter");
         let _ = writeln!(
             out,
-            "dicom_lance_compactions_total {}",
+            "tomo_compactions_total {}",
             self.compactions_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_reembeds_total Total in-place Lance embedding recomputation runs."
+            "# HELP tomo_reembeds_total Total in-place Lance embedding recomputation runs."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_reembeds_total counter");
+        let _ = writeln!(out, "# TYPE tomo_reembeds_total counter");
         let _ = writeln!(
             out,
-            "dicom_lance_reembeds_total {}",
+            "tomo_reembeds_total {}",
             self.reembeds_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_jobs_active Currently running or queued async maintenance jobs."
+            "# HELP tomo_jobs_active Currently running or queued async maintenance jobs."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_jobs_active gauge");
+        let _ = writeln!(out, "# TYPE tomo_jobs_active gauge");
         let _ = writeln!(
             out,
-            "dicom_lance_jobs_active {}",
+            "tomo_jobs_active {}",
             self.jobs_active.load(Ordering::Relaxed).max(0)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_jobs_total Total async maintenance jobs completed by kind and outcome."
+            "# HELP tomo_jobs_total Total async maintenance jobs completed by kind and outcome."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_jobs_total counter");
+        let _ = writeln!(out, "# TYPE tomo_jobs_total counter");
         if let Ok(map) = self.jobs_completed.read() {
             for ((kind, status), count) in map.iter() {
                 let _ = writeln!(
                     out,
-                    "dicom_lance_jobs_total{{kind=\"{kind}\",status=\"{status}\"}} {count}"
+                    "tomo_jobs_total{{kind=\"{kind}\",status=\"{status}\"}} {count}"
                 );
             }
         }
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_dimse_associations_total Total DIMSE TCP associations handled by outcome."
+            "# HELP tomo_dimse_associations_total Total DIMSE TCP associations handled by outcome."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_dimse_associations_total counter");
+        let _ = writeln!(out, "# TYPE tomo_dimse_associations_total counter");
         let _ = writeln!(
             out,
-            "dicom_lance_dimse_associations_total{{outcome=\"accepted\"}} {}",
+            "tomo_dimse_associations_total{{outcome=\"accepted\"}} {}",
             self.dimse_assoc_accepted_total.load(Ordering::Relaxed)
         );
         let _ = writeln!(
             out,
-            "dicom_lance_dimse_associations_total{{outcome=\"rejected\"}} {}",
+            "tomo_dimse_associations_total{{outcome=\"rejected\"}} {}",
             self.dimse_assoc_rejected_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_dimse_associations_active Currently open DIMSE SCP associations."
+            "# HELP tomo_dimse_associations_active Currently open DIMSE SCP associations."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_dimse_associations_active gauge");
+        let _ = writeln!(out, "# TYPE tomo_dimse_associations_active gauge");
         let _ = writeln!(
             out,
-            "dicom_lance_dimse_associations_active {}",
+            "tomo_dimse_associations_active {}",
             self.dimse_assoc_active.load(Ordering::Relaxed).max(0)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_dimse_commands_total Total DIMSE-C commands processed by command and outcome."
+            "# HELP tomo_dimse_commands_total Total DIMSE-C commands processed by command and outcome."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_dimse_commands_total counter");
+        let _ = writeln!(out, "# TYPE tomo_dimse_commands_total counter");
         if let Ok(map) = self.dimse_commands.read() {
             for ((command, outcome), count) in map.iter() {
                 let _ = writeln!(
                     out,
-                    "dicom_lance_dimse_commands_total{{command=\"{command}\",outcome=\"{outcome}\"}} {count}"
+                    "tomo_dimse_commands_total{{command=\"{command}\",outcome=\"{outcome}\"}} {count}"
                 );
             }
         }
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_dimse_c_get_instances_sent_total Total DICOM instances streamed to SCUs via C-GET sub-operations."
+            "# HELP tomo_dimse_c_get_instances_sent_total Total DICOM instances streamed to SCUs via C-GET sub-operations."
         );
         let _ = writeln!(
             out,
-            "# TYPE dicom_lance_dimse_c_get_instances_sent_total counter"
+            "# TYPE tomo_dimse_c_get_instances_sent_total counter"
         );
         let _ = writeln!(
             out,
-            "dicom_lance_dimse_c_get_instances_sent_total {}",
+            "tomo_dimse_c_get_instances_sent_total {}",
             self.dimse_c_get_instances_sent_total
                 .load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_dimse_c_move_instances_sent_total Total DICOM instances forwarded to MoveDestination AEs via C-MOVE."
+            "# HELP tomo_dimse_c_move_instances_sent_total Total DICOM instances forwarded to MoveDestination AEs via C-MOVE."
         );
         let _ = writeln!(
             out,
-            "# TYPE dicom_lance_dimse_c_move_instances_sent_total counter"
+            "# TYPE tomo_dimse_c_move_instances_sent_total counter"
         );
         let _ = writeln!(
             out,
-            "dicom_lance_dimse_c_move_instances_sent_total {}",
+            "tomo_dimse_c_move_instances_sent_total {}",
             self.dimse_c_move_instances_sent_total
                 .load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_webhook_deliveries_total Total webhook deliveries by event and outcome."
+            "# HELP tomo_webhook_deliveries_total Total webhook deliveries by event and outcome."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_webhook_deliveries_total counter");
+        let _ = writeln!(out, "# TYPE tomo_webhook_deliveries_total counter");
         if let Ok(map) = self.webhook_deliveries.read() {
             for ((event, outcome), count) in map.iter() {
                 let ev_escaped = escape_prom_label_value(event);
                 let _ = writeln!(
                     out,
-                    "dicom_lance_webhook_deliveries_total{{event=\"{ev_escaped}\",outcome=\"{outcome}\"}} {count}"
+                    "tomo_webhook_deliveries_total{{event=\"{ev_escaped}\",outcome=\"{outcome}\"}} {count}"
                 );
             }
         }
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_study_routes_total Total HTTP-triggered study PACS routing requests by outcome."
+            "# HELP tomo_study_routes_total Total HTTP-triggered study PACS routing requests by outcome."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_study_routes_total counter");
+        let _ = writeln!(out, "# TYPE tomo_study_routes_total counter");
         if let Ok(map) = self.study_routes.read() {
             for (outcome, count) in map.iter() {
                 let _ = writeln!(
                     out,
-                    "dicom_lance_study_routes_total{{outcome=\"{outcome}\"}} {count}"
+                    "tomo_study_routes_total{{outcome=\"{outcome}\"}} {count}"
                 );
             }
         }
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_retention_runs_total Total study retention policy evaluations and runs by mode."
+            "# HELP tomo_retention_runs_total Total study retention policy evaluations and runs by mode."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_retention_runs_total counter");
+        let _ = writeln!(out, "# TYPE tomo_retention_runs_total counter");
         if let Ok(map) = self.retention_runs.read() {
             for (mode, count) in map.iter() {
                 let _ = writeln!(
                     out,
-                    "dicom_lance_retention_runs_total{{mode=\"{mode}\"}} {count}"
+                    "tomo_retention_runs_total{{mode=\"{mode}\"}} {count}"
                 );
             }
         }
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_nifti_exports_total Total NIfTI-1 3D volume exports served."
+            "# HELP tomo_nifti_exports_total Total NIfTI-1 3D volume exports served."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_nifti_exports_total counter");
+        let _ = writeln!(out, "# TYPE tomo_nifti_exports_total counter");
         let _ = writeln!(
             out,
-            "dicom_lance_nifti_exports_total {}",
+            "tomo_nifti_exports_total {}",
             self.nifti_exports_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_nifti_seg_imports_total Total NIfTI-1 segmentation masks converted to DICOM SEG."
+            "# HELP tomo_nifti_seg_imports_total Total NIfTI-1 segmentation masks converted to DICOM SEG."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_nifti_seg_imports_total counter");
+        let _ = writeln!(out, "# TYPE tomo_nifti_seg_imports_total counter");
         let _ = writeln!(
             out,
-            "dicom_lance_nifti_seg_imports_total {}",
+            "tomo_nifti_seg_imports_total {}",
             self.nifti_seg_imports_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_fhir_requests_total Total HL7 FHIR R4 API requests handled."
+            "# HELP tomo_fhir_requests_total Total HL7 FHIR R4 API requests handled."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_fhir_requests_total counter");
+        let _ = writeln!(out, "# TYPE tomo_fhir_requests_total counter");
         let _ = writeln!(
             out,
-            "dicom_lance_fhir_requests_total {}",
+            "tomo_fhir_requests_total {}",
             self.fhir_requests_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_ups_workitems Current DICOMweb UPS-RS workitems by ProcedureStepState."
+            "# HELP tomo_ups_workitems Current DICOMweb UPS-RS workitems by ProcedureStepState."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_ups_workitems gauge");
+        let _ = writeln!(out, "# TYPE tomo_ups_workitems gauge");
         let ups_states = ["SCHEDULED", "IN PROGRESS", "COMPLETED", "CANCELED"];
         for (idx, state_lbl) in ups_states.iter().enumerate() {
             let _ = writeln!(
                 out,
-                "dicom_lance_ups_workitems{{state=\"{state_lbl}\"}} {}",
+                "tomo_ups_workitems{{state=\"{state_lbl}\"}} {}",
                 self.ups_counts[idx].load(Ordering::Relaxed)
             );
         }
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_ups_transitions_total Total UPS-RS workitem lifecycle transitions."
+            "# HELP tomo_ups_transitions_total Total UPS-RS workitem lifecycle transitions."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_ups_transitions_total counter");
+        let _ = writeln!(out, "# TYPE tomo_ups_transitions_total counter");
         if let Ok(map) = self.ups_transitions_total.read() {
             for ((from, to), count) in map.iter() {
                 let _ = writeln!(
                     out,
-                    "dicom_lance_ups_transitions_total{{from=\"{from}\",to=\"{to}\"}} {count}"
+                    "tomo_ups_transitions_total{{from=\"{from}\",to=\"{to}\"}} {count}"
                 );
             }
         }
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_sse_clients_active Currently connected SSE /api/events stream subscribers."
+            "# HELP tomo_sse_clients_active Currently connected SSE /api/events stream subscribers."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_sse_clients_active gauge");
+        let _ = writeln!(out, "# TYPE tomo_sse_clients_active gauge");
         let _ = writeln!(
             out,
-            "dicom_lance_sse_clients_active {}",
+            "tomo_sse_clients_active {}",
             self.sse_clients_active.load(Ordering::Relaxed).max(0)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_sse_events_sent_total Total live server-sent events published to EventHub."
+            "# HELP tomo_sse_events_sent_total Total live server-sent events published to EventHub."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_sse_events_sent_total counter");
+        let _ = writeln!(out, "# TYPE tomo_sse_events_sent_total counter");
         let _ = writeln!(
             out,
-            "dicom_lance_sse_events_sent_total {}",
+            "tomo_sse_events_sent_total {}",
             self.sse_events_sent_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_inference_runs_total Total AI inference runs by model ID and outcome."
+            "# HELP tomo_inference_runs_total Total AI inference runs by model ID and outcome."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_inference_runs_total counter");
+        let _ = writeln!(out, "# TYPE tomo_inference_runs_total counter");
         if let Ok(map) = self.inference_runs_total.read() {
             for ((model, outcome), count) in map.iter() {
                 let model_escaped = escape_prom_label_value(model);
                 let _ = writeln!(
                     out,
-                    "dicom_lance_inference_runs_total{{model=\"{model_escaped}\",outcome=\"{outcome}\"}} {count}"
+                    "tomo_inference_runs_total{{model=\"{model_escaped}\",outcome=\"{outcome}\"}} {count}"
                 );
             }
         }
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_gsps_created_total Total DICOM Grayscale Softcopy Presentation States (GSPS) created."
+            "# HELP tomo_gsps_created_total Total DICOM Grayscale Softcopy Presentation States (GSPS) created."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_gsps_created_total counter");
+        let _ = writeln!(out, "# TYPE tomo_gsps_created_total counter");
         let _ = writeln!(
             out,
-            "dicom_lance_gsps_created_total {}",
+            "tomo_gsps_created_total {}",
             self.gsps_created_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_sc_created_total Total DICOM Secondary Capture (SC) objects created."
+            "# HELP tomo_sc_created_total Total DICOM Secondary Capture (SC) objects created."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_sc_created_total counter");
+        let _ = writeln!(out, "# TYPE tomo_sc_created_total counter");
         let _ = writeln!(
             out,
-            "dicom_lance_sc_created_total {}",
+            "tomo_sc_created_total {}",
             self.sc_created_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_stow_pushes_total Total outbound STOW-RS push requests by outcome."
+            "# HELP tomo_stow_pushes_total Total outbound STOW-RS push requests by outcome."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_stow_pushes_total counter");
+        let _ = writeln!(out, "# TYPE tomo_stow_pushes_total counter");
         if let Ok(map) = self.stow_pushes_total.read() {
             for (outcome, count) in map.iter() {
                 let _ = writeln!(
                     out,
-                    "dicom_lance_stow_pushes_total{{outcome=\"{outcome}\"}} {count}"
+                    "tomo_stow_pushes_total{{outcome=\"{outcome}\"}} {count}"
                 );
             }
         }
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_gateway_peer_tests_total Total gateway peer connectivity probes by protocol and outcome."
+            "# HELP tomo_gateway_peer_tests_total Total gateway peer connectivity probes by protocol and outcome."
         );
         let _ = writeln!(
             out,
-            "# TYPE dicom_lance_gateway_peer_tests_total counter"
+            "# TYPE tomo_gateway_peer_tests_total counter"
         );
         if let Ok(map) = self.gateway_peer_tests_total.read() {
             for ((protocol, outcome), count) in map.iter() {
                 let proto_escaped = escape_prom_label_value(protocol);
                 let _ = writeln!(
                     out,
-                    "dicom_lance_gateway_peer_tests_total{{protocol=\"{proto_escaped}\",outcome=\"{outcome}\"}} {count}"
+                    "tomo_gateway_peer_tests_total{{protocol=\"{proto_escaped}\",outcome=\"{outcome}\"}} {count}"
                 );
             }
         }
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_spool_manual_flushes_total Total manual admin WAL study spooler flushes."
+            "# HELP tomo_spool_manual_flushes_total Total manual admin WAL study spooler flushes."
         );
         let _ = writeln!(
             out,
-            "# TYPE dicom_lance_spool_manual_flushes_total counter"
+            "# TYPE tomo_spool_manual_flushes_total counter"
         );
         let _ = writeln!(
             out,
-            "dicom_lance_spool_manual_flushes_total {}",
+            "tomo_spool_manual_flushes_total {}",
             self.spool_manual_flushes_total.load(Ordering::Relaxed)
         );
 
         let (sc_buckets, sc_count, sc_sum) = self.study_complete_duration.snapshot();
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_study_complete_duration_seconds End-to-end study spool assembly and commit latency histogram in seconds."
+            "# HELP tomo_study_complete_duration_seconds End-to-end study spool assembly and commit latency histogram in seconds."
         );
         let _ = writeln!(
             out,
-            "# TYPE dicom_lance_study_complete_duration_seconds histogram"
+            "# TYPE tomo_study_complete_duration_seconds histogram"
         );
         for (idx, bound) in LATENCY_BUCKETS_SECS.iter().enumerate() {
             let _ = writeln!(
                 out,
-                "dicom_lance_study_complete_duration_seconds_bucket{{le=\"{bound}\"}} {}",
+                "tomo_study_complete_duration_seconds_bucket{{le=\"{bound}\"}} {}",
                 sc_buckets[idx]
             );
         }
         let _ = writeln!(
             out,
-            "dicom_lance_study_complete_duration_seconds_bucket{{le=\"+Inf\"}} {sc_count}"
+            "tomo_study_complete_duration_seconds_bucket{{le=\"+Inf\"}} {sc_count}"
         );
         let _ = writeln!(
             out,
-            "dicom_lance_study_complete_duration_seconds_sum {sc_sum:.6}"
+            "tomo_study_complete_duration_seconds_sum {sc_sum:.6}"
         );
         let _ = writeln!(
             out,
-            "dicom_lance_study_complete_duration_seconds_count {sc_count}"
+            "tomo_study_complete_duration_seconds_count {sc_count}"
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_spool_studies_active Pending studies currently accumulating in the WAL spooler."
+            "# HELP tomo_spool_studies_active Pending studies currently accumulating in the WAL spooler."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_spool_studies_active gauge");
+        let _ = writeln!(out, "# TYPE tomo_spool_studies_active gauge");
         let _ = writeln!(
             out,
-            "dicom_lance_spool_studies_active {}",
+            "tomo_spool_studies_active {}",
             self.spool_studies_active.load(Ordering::Relaxed).max(0)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_prefetch_runs_total Total prior-study prefetch evaluations/executions by outcome."
+            "# HELP tomo_prefetch_runs_total Total prior-study prefetch evaluations/executions by outcome."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_prefetch_runs_total counter");
+        let _ = writeln!(out, "# TYPE tomo_prefetch_runs_total counter");
         if let Ok(map) = self.prefetch_runs_total.read() {
             for (outcome, count) in map.iter() {
                 let _ = writeln!(
                     out,
-                    "dicom_lance_prefetch_runs_total{{outcome=\"{outcome}\"}} {count}"
+                    "tomo_prefetch_runs_total{{outcome=\"{outcome}\"}} {count}"
                 );
             }
         }
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_prefetch_priors_moved_total Total prior studies successfully transferred via prefetch C-MOVE."
+            "# HELP tomo_prefetch_priors_moved_total Total prior studies successfully transferred via prefetch C-MOVE."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_prefetch_priors_moved_total counter");
+        let _ = writeln!(out, "# TYPE tomo_prefetch_priors_moved_total counter");
         let _ = writeln!(
             out,
-            "dicom_lance_prefetch_priors_moved_total {}",
+            "tomo_prefetch_priors_moved_total {}",
             self.prefetch_priors_moved_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_outbound_retry_queue_depth Pending and retrying jobs currently in the durable outbound writeback queue."
+            "# HELP tomo_outbound_retry_queue_depth Pending and retrying jobs currently in the durable outbound writeback queue."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_outbound_retry_queue_depth gauge");
+        let _ = writeln!(out, "# TYPE tomo_outbound_retry_queue_depth gauge");
         let _ = writeln!(
             out,
-            "dicom_lance_outbound_retry_queue_depth {}",
+            "tomo_outbound_retry_queue_depth {}",
             self.outbound_retry_queue_depth
                 .load(Ordering::Relaxed)
                 .max(0)
@@ -1189,28 +1189,28 @@ impl AppMetrics {
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_outbound_deliveries_total Total outbound writeback queue delivery attempts by outcome."
+            "# HELP tomo_outbound_deliveries_total Total outbound writeback queue delivery attempts by outcome."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_outbound_deliveries_total counter");
+        let _ = writeln!(out, "# TYPE tomo_outbound_deliveries_total counter");
         if let Ok(map) = self.outbound_deliveries_total.read() {
             for (outcome, count) in map.iter() {
                 let _ = writeln!(
                     out,
-                    "dicom_lance_outbound_deliveries_total{{outcome=\"{outcome}\"}} {count}"
+                    "tomo_outbound_deliveries_total{{outcome=\"{outcome}\"}} {count}"
                 );
             }
         }
 
         let _ = writeln!(
             out,
-            "# HELP dicom_lance_mwl_queries_total Total Modality Worklist (MWL) C-FIND SCU queries by outcome."
+            "# HELP tomo_mwl_queries_total Total Modality Worklist (MWL) C-FIND SCU queries by outcome."
         );
-        let _ = writeln!(out, "# TYPE dicom_lance_mwl_queries_total counter");
+        let _ = writeln!(out, "# TYPE tomo_mwl_queries_total counter");
         if let Ok(map) = self.mwl_queries_total.read() {
             for (outcome, count) in map.iter() {
                 let _ = writeln!(
                     out,
-                    "dicom_lance_mwl_queries_total{{outcome=\"{outcome}\"}} {count}"
+                    "tomo_mwl_queries_total{{outcome=\"{outcome}\"}} {count}"
                 );
             }
         }
@@ -1218,87 +1218,87 @@ impl AppMetrics {
         if let Some(st) = stats {
             let _ = writeln!(
                 out,
-                "# HELP dicom_lance_dataset_rows Live row counts in Lance v2.2 datasets."
+                "# HELP tomo_dataset_rows Live row counts in Lance v2.2 datasets."
             );
-            let _ = writeln!(out, "# TYPE dicom_lance_dataset_rows gauge");
+            let _ = writeln!(out, "# TYPE tomo_dataset_rows gauge");
             let _ = writeln!(
                 out,
-                "dicom_lance_dataset_rows{{dataset=\"series\"}} {}",
+                "tomo_dataset_rows{{dataset=\"series\"}} {}",
                 st.series_dataset.row_count
             );
             let _ = writeln!(
                 out,
-                "dicom_lance_dataset_rows{{dataset=\"frames\"}} {}",
+                "tomo_dataset_rows{{dataset=\"frames\"}} {}",
                 st.frames_dataset.row_count
             );
 
             let _ = writeln!(
                 out,
-                "# HELP dicom_lance_dataset_fragments Fragment counts in Lance v2.2 datasets."
+                "# HELP tomo_dataset_fragments Fragment counts in Lance v2.2 datasets."
             );
-            let _ = writeln!(out, "# TYPE dicom_lance_dataset_fragments gauge");
+            let _ = writeln!(out, "# TYPE tomo_dataset_fragments gauge");
             let _ = writeln!(
                 out,
-                "dicom_lance_dataset_fragments{{dataset=\"series\"}} {}",
+                "tomo_dataset_fragments{{dataset=\"series\"}} {}",
                 st.series_dataset.fragment_count
             );
             let _ = writeln!(
                 out,
-                "dicom_lance_dataset_fragments{{dataset=\"frames\"}} {}",
+                "tomo_dataset_fragments{{dataset=\"frames\"}} {}",
                 st.frames_dataset.fragment_count
             );
 
             let _ = writeln!(
                 out,
-                "# HELP dicom_lance_dataset_version Latest committed manifest version per Lance dataset."
+                "# HELP tomo_dataset_version Latest committed manifest version per Lance dataset."
             );
-            let _ = writeln!(out, "# TYPE dicom_lance_dataset_version gauge");
+            let _ = writeln!(out, "# TYPE tomo_dataset_version gauge");
             let _ = writeln!(
                 out,
-                "dicom_lance_dataset_version{{dataset=\"series\"}} {}",
+                "tomo_dataset_version{{dataset=\"series\"}} {}",
                 st.series_dataset.version
             );
             let _ = writeln!(
                 out,
-                "dicom_lance_dataset_version{{dataset=\"frames\"}} {}",
+                "tomo_dataset_version{{dataset=\"frames\"}} {}",
                 st.frames_dataset.version
             );
 
             let _ = writeln!(
                 out,
-                "# HELP dicom_lance_dataset_cache_hits_total Cached Arc<Dataset> handle hits."
+                "# HELP tomo_dataset_cache_hits_total Cached Arc<Dataset> handle hits."
             );
-            let _ = writeln!(out, "# TYPE dicom_lance_dataset_cache_hits_total counter");
+            let _ = writeln!(out, "# TYPE tomo_dataset_cache_hits_total counter");
             let _ = writeln!(
                 out,
-                "dicom_lance_dataset_cache_hits_total{{dataset=\"series\"}} {}",
+                "tomo_dataset_cache_hits_total{{dataset=\"series\"}} {}",
                 st.cache_hits_series
             );
             let _ = writeln!(
                 out,
-                "dicom_lance_dataset_cache_hits_total{{dataset=\"frames\"}} {}",
+                "tomo_dataset_cache_hits_total{{dataset=\"frames\"}} {}",
                 st.cache_hits_frames
             );
 
             let _ = writeln!(
                 out,
-                "# HELP dicom_lance_stale_series_embeddings Series rows whose stored embedding_model differs from the active embedder."
+                "# HELP tomo_stale_series_embeddings Series rows whose stored embedding_model differs from the active embedder."
             );
-            let _ = writeln!(out, "# TYPE dicom_lance_stale_series_embeddings gauge");
+            let _ = writeln!(out, "# TYPE tomo_stale_series_embeddings gauge");
             let _ = writeln!(
                 out,
-                "dicom_lance_stale_series_embeddings {}",
+                "tomo_stale_series_embeddings {}",
                 st.embedding_provenance.stale_series_count
             );
 
             let _ = writeln!(
                 out,
-                "# HELP dicom_lance_stale_frames_embeddings Frame rows whose stored embedding_model differs from the active embedder."
+                "# HELP tomo_stale_frames_embeddings Frame rows whose stored embedding_model differs from the active embedder."
             );
-            let _ = writeln!(out, "# TYPE dicom_lance_stale_frames_embeddings gauge");
+            let _ = writeln!(out, "# TYPE tomo_stale_frames_embeddings gauge");
             let _ = writeln!(
                 out,
-                "dicom_lance_stale_frames_embeddings {}",
+                "tomo_stale_frames_embeddings {}",
                 st.embedding_provenance.stale_frames_count
             );
         }

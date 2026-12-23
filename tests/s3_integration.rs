@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
-use dicom_lance::api::{build_router_with_config, seed_phantoms_into_store, ServerConfig};
-use dicom_lance::phantom::{CT_SERIES_UID, CT_STUDY_UID};
-use dicom_lance::sql::{execute_lance_sql, format_batches, QueryFormat, QueryOptions};
-use dicom_lance::store::DicomLanceStore;
+use tomo::api::{build_router_with_config, seed_phantoms_into_store, ServerConfig};
+use tomo::phantom::{CT_SERIES_UID, CT_STUDY_UID};
+use tomo::sql::{execute_lance_sql, format_batches, QueryFormat, QueryOptions};
+use tomo::store::DicomLanceStore;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 

@@ -15,13 +15,13 @@ docker compose up -d
 ```
 
 - **Viewer & DICOMweb**: `http://127.0.0.1:8090`
-- **DIMSE SCP**: `127.0.0.1:11112` (`AE Title: DICOMLANCE`)
+- **DIMSE SCP**: `127.0.0.1:11112` (`AE Title: TOMO`)
 - **Health Check**: `/healthz` checked via built-in bash `/dev/tcp` inside the minimal Debian runtime image.
 
 Verify DIMSE connectivity using DCMTK (`echoscu` / `storescu`) and inspect live Lance v2.2 telemetry:
 
 ```bash
-echoscu -aec DICOMLANCE 127.0.0.1 11112
+echoscu -aec TOMO 127.0.0.1 11112
 curl -sf http://127.0.0.1:8090/api/stats | jq
 ```
 
@@ -40,17 +40,17 @@ Before exposing HTTP beyond `localhost` or ingesting external studies:
 
 ## 2. Kubernetes Deployment
 
-Apply the CPU-only manifests in [deploy/k8s/dicom-lance.yaml](../deploy/k8s/dicom-lance.yaml) after replacing the placeholder values in `Secret/dicom-lance-secrets` and `CORS_ORIGINS`:
+Apply the CPU-only manifests in [deploy/k8s/tomo.yaml](../deploy/k8s/tomo.yaml) after replacing the placeholder values in `Secret/tomo-secrets` and `CORS_ORIGINS`:
 
 ```bash
-kubectl apply -f deploy/k8s/dicom-lance.yaml
-kubectl rollout status deployment/dicom-lance
+kubectl apply -f deploy/k8s/tomo.yaml
+kubectl rollout status deployment/tomo
 ```
 
-Or install using the **Helm v3 Chart** (`deploy/helm/dicom-lance/` — or published OCI chart `oci://ghcr.io/opentomo/charts/tomo`), which supports optional `Ingress`, DIMSE `NetworkPolicy` CIDR isolation, Prometheus `ServiceMonitor`, OIDC/JWKS SSO, and scoped RBAC tokens:
+Or install using the **Helm v3 Chart** (`deploy/helm/tomo/` — or published OCI chart `oci://ghcr.io/opentomo/charts/tomo`), which supports optional `Ingress`, DIMSE `NetworkPolicy` CIDR isolation, Prometheus `ServiceMonitor`, OIDC/JWKS SSO, and scoped RBAC tokens:
 
 ```bash
-helm upgrade --install tomo ./deploy/helm/dicom-lance \
+helm upgrade --install tomo ./deploy/helm/tomo \
   --set corsOrigins="https://viewer.example.org" \
   --set networkPolicy.enabled=true \
   --set ingress.enabled=true
@@ -59,7 +59,7 @@ helm upgrade --install tomo ./deploy/helm/dicom-lance \
 # helm upgrade --install tomo oci://ghcr.io/opentomo/charts/tomo --version 0.24.1
 
 # Hardened OIDC-only + tenant isolation + zero-PHI stdout audit + OTLP + warehouse + embedder example:
-helm upgrade --install tomo ./deploy/helm/dicom-lance \
+helm upgrade --install tomo ./deploy/helm/tomo \
   --set rbac.disableStaticTokens=true \
   --set oidc.enabled=true \
   --set oidc.issuer="https://idp.example.org" \
@@ -77,11 +77,11 @@ helm upgrade --install tomo ./deploy/helm/dicom-lance \
 
 ### Key Manifest Design Decisions
 
-- **Single-Writer Storage (`replicas: 1` + `strategy: Recreate`)**: The default manifest mounts a `ReadWriteOnce` `PersistentVolumeClaim` (`dicom-lance-data`, `50Gi`) at `/data`. Keeping `replicas: 1` with `Recreate` ensures a replacement pod does not race with an active writer during rollouts.
+- **Single-Writer Storage (`replicas: 1` + `strategy: Recreate`)**: The default manifest mounts a `ReadWriteOnce` `PersistentVolumeClaim` (`tomo-data`, `50Gi`) at `/data`. Keeping `replicas: 1` with `Recreate` ensures a replacement pod does not race with an active writer during rollouts.
 - **Non-Root Security Context**: Runs as `uid=10001` / `gid=10001` (`dicom`), drops all Linux capabilities, disables privilege escalation, and applies `seccompProfile: RuntimeDefault`.
 - **No GPU Required**: Requests `500m` CPU / `512Mi` RAM and caps at `2` CPU / `4Gi` RAM; all server-side rendering, 768-d multimodal embeddings, QIDO/WADO-RS, and Lance v2.2 I/O run on CPU.
 - **TLS & Network Segmentation**:
-  - Expose `Service/dicom-lance` HTTP (`port: 80 -> 8090`) through a TLS-terminating Ingress / Gateway controller.
+  - Expose `Service/tomo` HTTP (`port: 80 -> 8090`) through a TLS-terminating Ingress / Gateway controller.
   - Because plain-TCP DICOM DIMSE (`11112/TCP`) uses unencrypted Upper Layer framing without Bearer auth, enable native **DIMSE TLS / mTLS** (`dimse.tls.enabled=true`, `dimse.tls.existingSecret=...` mounting `tls.crt`, `tls.key`, and optional `ca.crt` for mutual TLS), restrict ingress on port `11112` using a Kubernetes `NetworkPolicy` or trusted internal PACS VLAN/VPN, or omit `DIMSE_PORT` if ingesting exclusively via authenticated HTTPS `STOW-RS`.
 
 ---
@@ -108,7 +108,7 @@ curl -sf http://127.0.0.1:8091/api/stats | jq
 - **Default**: Pure-Rust `local-multimodal-768` runs inline on CPU at ingest time with zero external dependencies.
 - **In-Process CPU ONNX Runtime (`--features onnx`)**: Compile with `cargo build --release --features onnx`, provide `libonnxruntime.so` / `.dylib` via `ORT_DYLIB_PATH` (or `--onnx-dylib`), and configure `ONNX_VISION_MODEL` (plus optional `ONNX_TEXT_MODEL` + `ONNX_TOKENIZER`, `ONNX_IMAGE_SIZE=224`, `ONNX_NORM=clip|imagenet|zero-one`, `ONNX_THREADS=4`).
 - **External CPU Embedder**: Point `EMBEDDER_URL` at any OpenAI-compatible `/v1/embeddings` server (such as CPU Ollama or `llama.cpp`, e.g., `http://host.docker.internal:11434/v1/embeddings` with `EMBEDDER_MODEL=nomic-embed-text`).
-- **Offline Python Jobs (`pylance` + `dicom-lance-embed`)**: After mutating Lance columns externally on CPU (`RadiomicsEmbedder`, `BioMedCLIP --device cpu`, or batch scripts), trigger the running server to reload its cached `Arc<Dataset>` handles without restarting:
+- **Offline Python Jobs (`pylance` + `tomo-embed`)**: After mutating Lance columns externally on CPU (`RadiomicsEmbedder`, `BioMedCLIP --device cpu`, or batch scripts), trigger the running server to reload its cached `Arc<Dataset>` handles without restarting:
 
 ```bash
 curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
@@ -122,20 +122,20 @@ curl -sf -X POST -H "Authorization: Bearer $API_TOKEN" \
 Tomo exposes an OpenMetrics / Prometheus text endpoint at **`GET /metrics`** (`text/plain; version=0.0.4; charset=utf-8`):
 
 - **Metrics Covered**:
-  - HTTP request counts & latency histogram (`dicom_lance_http_requests_total` with UID-free normalized route labels, `dicom_lance_http_request_duration_seconds_*`)
-  - **Security & Lifecycle Counters**: `dicom_lance_auth_failures_total`, `dicom_lance_auth_forbidden_total`, `dicom_lance_ingested_series_total`, `dicom_lance_ingested_frames_total`, `dicom_lance_wado_streamed_bytes_total`, `dicom_lance_studies_deleted_total`, `dicom_lance_series_deleted_total`, `dicom_lance_compactions_total`, `dicom_lance_reembeds_total`, `dicom_lance_jobs_total`, `dicom_lance_study_routes_total`, `dicom_lance_stow_pushes_total`, `dicom_lance_retention_runs_total`, `dicom_lance_webhook_deliveries_total`, `dicom_lance_inference_runs_total`, `dicom_lance_gsps_created_total`, `dicom_lance_sc_created_total`
-  - **DIMSE SCP, Spooler & Prefetch Counters**: `dicom_lance_dimse_associations_total`, `dicom_lance_dimse_associations_active`, `dicom_lance_dimse_commands_total`, `dicom_lance_dimse_c_get_instances_sent_total`, `dicom_lance_dimse_c_move_instances_sent_total` (`DIMSE_MOVE_DESTINATIONS` / `--dimse-move-dest AE=host:port`), `dicom_lance_prefetch_runs_total`, `dicom_lance_prefetch_priors_moved_total`, `dicom_lance_spool_studies_active`, `dicom_lance_study_complete_duration_seconds_*`, `dicom_lance_jobs_active`
+  - HTTP request counts & latency histogram (`tomo_http_requests_total` with UID-free normalized route labels, `tomo_http_request_duration_seconds_*`)
+  - **Security & Lifecycle Counters**: `tomo_auth_failures_total`, `tomo_auth_forbidden_total`, `tomo_ingested_series_total`, `tomo_ingested_frames_total`, `tomo_wado_streamed_bytes_total`, `tomo_studies_deleted_total`, `tomo_series_deleted_total`, `tomo_compactions_total`, `tomo_reembeds_total`, `tomo_jobs_total`, `tomo_study_routes_total`, `tomo_stow_pushes_total`, `tomo_retention_runs_total`, `tomo_webhook_deliveries_total`, `tomo_inference_runs_total`, `tomo_gsps_created_total`, `tomo_sc_created_total`
+  - **DIMSE SCP, Spooler & Prefetch Counters**: `tomo_dimse_associations_total`, `tomo_dimse_associations_active`, `tomo_dimse_commands_total`, `tomo_dimse_c_get_instances_sent_total`, `tomo_dimse_c_move_instances_sent_total` (`DIMSE_MOVE_DESTINATIONS` / `--dimse-move-dest AE=host:port`), `tomo_prefetch_runs_total`, `tomo_prefetch_priors_moved_total`, `tomo_spool_studies_active`, `tomo_study_complete_duration_seconds_*`, `tomo_jobs_active`
   - **Optional OTLP Tracing (`--features otlp`)**: Build with `--features otlp` and configure `--otlp-endpoint` (`OTEL_EXPORTER_OTLP_ENDPOINT`) to export OpenTelemetry spans alongside Prometheus `/metrics`.
-  - **Live Lance v2.2 Gauges**: `dicom_lance_dataset_rows`, `dicom_lance_dataset_fragments`, `dicom_lance_dataset_version`, `dicom_lance_dataset_cache_hits_total`, `dicom_lance_stale_series_embeddings`, `dicom_lance_stale_frames_embeddings`
+  - **Live Lance v2.2 Gauges**: `tomo_dataset_rows`, `tomo_dataset_fragments`, `tomo_dataset_version`, `tomo_dataset_cache_hits_total`, `tomo_stale_series_embeddings`, `tomo_stale_frames_embeddings`
 - **WADO-RS Metadata, BulkDataURI, Thumbnails, Series Deletion, De-Identified Study/Series ZIP Export, HTTP-to-PACS Routing, Study Retention & OpenAPI 3.1**: `GET /dicomweb/studies/{study}/metadata` and `GET /dicomweb/studies/{study}/series/{series}/instances/{sop}/metadata` (`read` role) stream PS3.18 `application/dicom+json` headers with zero `pixel_frame_blob` I/O and emit PS3.18 `BulkDataURI` links for `"7FE00010"` pixel data (`GET .../instances/{sop}/bulkdata/7FE00010`, supporting `multipart/related` and `application/octet-stream` for drop-in OHIF v3 interop — see [examples/ohif-v3/README.md](../examples/ohif-v3/README.md)); `GET /dicomweb/studies/{study}/thumbnail`, `GET /dicomweb/studies/{study}/series/{series}/thumbnail`, and `GET /dicomweb/studies/{study}/series/{series}/instances/{sop}/thumbnail` (`read` role) render PNG/JPEG previews (default `viewport=128,128`); `DELETE /api/studies/{study}/series/{series}` (`admin` role) deletes a single series and its frames while preserving sibling series in the same study (`series_deleted` audit event); `GET /api/studies/{study}/archive.zip` and `GET /api/studies/{study}/series/{series}/archive.zip` (`read` role, optional `?deidentify=true` PS3.15 Basic Profile de-identification) stream verified PKZIP archives containing `manifest.json` and DICOM Part-10 `.dcm` files (`study_archive_export` / `series_archive_export` audit events); `POST /api/studies/{study}/route` (`annotate` role) forwards a study or series via DIMSE `C-STORE` (plain TCP or `tls://`) to any AE configured in `DIMSE_MOVE_DESTINATIONS` (`study_routed` audit event); `POST /api/maintenance/retention` (`admin` role) previews (`dry_run: true` default) or applies age/date-based study expiration with `exclude_tags` cohort protection and optional compaction (`retention_policy_run` audit event); `GET /api/openapi.json` (`read` role) serves the OpenAPI `3.1.0` contract.
 - **Legacy WADO-URI (`GET /wado`)**: `GET /wado?requestType=WADO&studyUID=...&seriesUID=...&objectUID=...` (`read` role) serves DICOM Part-10 objects (`contentType=application/dicom`, optional `transferSyntax`, optional `anonymize=yes` PS3.15 de-identification) and server-side rendered `image/jpeg` (default) / `image/png` frames (`frameNumber`, `windowCenter`/`windowWidth`, `rows`/`columns`, `imageQuality`).
 - **Authentication, Scoped RBAC & OIDC/JWKS SSO**: Configure static Bearer tokens via `API_TOKEN` (legacy `admin`), or role-scoped `API_TOKEN_READ`, `API_TOKEN_ANNOTATE`, and `API_TOKEN_ADMIN` (`--api-token-read`, `--api-token-annotate`, `--api-token-admin`), and/or enable asymmetric JWT verification via `OIDC_ISSUER` (`--oidc-issuer`), optional `OIDC_AUDIENCE` (`--oidc-audience`), optional `OIDC_JWKS_URL`, `OIDC_ROLE_CLAIM` (dotted or URL-namespaced claim path such as `realm_access.roles`, default `roles`), `OIDC_DEFAULT_ROLE`, and `OIDC_JWKS_TTL_SECS`. Static tokens and OIDC JWTs work simultaneously: `read` permits searches, QIDO/WADO-RS reads, OpenAPI schema inspection, cohort exports, and `/metrics`; `annotate` adds cohort tagging, bulk tagging, study PACS routing, measurement SR creation, and STOW-RS; `admin` adds study/series deletion, ingest, compaction/re-embedding/retention, cache invalidation, and `GET /api/audit`.
 - **Structured & Durable Audit Logs**: Security and lifecycle events (`auth_failure`, `auth_forbidden`, `directory_ingest_blocked`, `ingest`, `study_deleted`, `series_deleted`, `study_archive_export`, `series_archive_export`, `study_routed`, `study_prefetched`, `retention_policy_run`, `lance_compaction`, `lance_reembed`, `async_maintenance_job`, `series_tags_updated`, `bulk_tags_updated`, `webhook_registered`, `webhook_deleted`, `webhook_tested`, `dimse_association`, `dimse_command`) emit to the `tracing` target `"audit"` without logging PHI or raw tokens (`RUST_LOG=info,audit=info`). When `AUDIT_LOG_PATH` (`--audit-log`) is configured, events also append to a SHA-256 hash-chained NDJSON file queryable and verifiable via Admin `GET /api/audit`.
-- **Signed Event Webhooks (`WEBHOOK_URL`, `WEBHOOK_SECRET`, `WEBHOOK_EVENTS`)**: Configure at startup (`--webhook-url`, `--webhook-secret`, `--webhook-events`) or dynamically via Admin `GET/POST /api/webhooks`, `DELETE /api/webhooks/{id}`, and `POST /api/webhooks/{id}/test` (or the Workstation **Webhooks** modal). Dispatches asynchronous HTTP `POST` events (`study.ingested`, `study.assembled`, `prefetch.completed`, `sr.created`, `seg.imported`, `gsps.created`, `sc.created`, `inference.completed`, `workitem.created`, `workitem.updated`, `study.deleted`, `series.deleted`, `retention.completed`, `webhook.test`) with exponential backoff retries, optional `X-Tomo-Signature-256: sha256=<hex>` HMAC-SHA256 signatures, and `dicom_lance_webhook_deliveries_total` telemetry.
-- **Live Server-Sent Events (`GET /api/events`)**: Streams real-time event notifications (`connected`, `study.ingested`, `study.assembled`, `prefetch.completed`, `sr.created`, `seg.imported`, `gsps.created`, `sc.created`, `inference.completed`, `workitem.created`, `workitem.updated`, `study.deleted`, `series.deleted`, `tags.updated`, `retention.completed`) with `dicom_lance_sse_clients_active` and `dicom_lance_sse_events_sent_total` Prometheus metrics.
+- **Signed Event Webhooks (`WEBHOOK_URL`, `WEBHOOK_SECRET`, `WEBHOOK_EVENTS`)**: Configure at startup (`--webhook-url`, `--webhook-secret`, `--webhook-events`) or dynamically via Admin `GET/POST /api/webhooks`, `DELETE /api/webhooks/{id}`, and `POST /api/webhooks/{id}/test` (or the Workstation **Webhooks** modal). Dispatches asynchronous HTTP `POST` events (`study.ingested`, `study.assembled`, `prefetch.completed`, `sr.created`, `seg.imported`, `gsps.created`, `sc.created`, `inference.completed`, `workitem.created`, `workitem.updated`, `study.deleted`, `series.deleted`, `retention.completed`, `webhook.test`) with exponential backoff retries, optional `X-Tomo-Signature-256: sha256=<hex>` HMAC-SHA256 signatures, and `tomo_webhook_deliveries_total` telemetry.
+- **Live Server-Sent Events (`GET /api/events`)**: Streams real-time event notifications (`connected`, `study.ingested`, `study.assembled`, `prefetch.completed`, `sr.created`, `seg.imported`, `gsps.created`, `sc.created`, `inference.completed`, `workitem.created`, `workitem.updated`, `study.deleted`, `series.deleted`, `tags.updated`, `retention.completed`) with `tomo_sse_clients_active` and `tomo_sse_events_sent_total` Prometheus metrics.
 - **Prior-Study Prefetch (`C-FIND`/`C-MOVE`) (`PREFETCH_*`, `POST /api/studies/{study}/prefetch`)**: Pull relevant prior studies automatically on ingest (`--prefetch-auto` / `PREFETCH_AUTO`, `--prefetch-source-ae` / `PREFETCH_SOURCE_AE` matching an AE in `DIMSE_MOVE_DESTINATIONS`, `--prefetch-move-dest-ae` / `PREFETCH_MOVE_DEST_AE`, `--prefetch-max-priors` / `PREFETCH_MAX_PRIORS`, `--prefetch-lookback-days` / `PREFETCH_LOOKBACK_DAYS`, `--prefetch-no-match-modality` / `PREFETCH_MATCH_MODALITY`, `--prefetch-no-match-body-part` / `PREFETCH_MATCH_BODY_PART`) or on demand via `POST /api/studies/{study}/prefetch` (`annotate` role, supports `dry_run: true` preview) and the Workstation **Fetch Priors** modal. Also configurable in Helm via `prefetch.*` and `dimse.spool.*` (`values.yaml`).
 - **Gateway & Spool Observability (`GET /api/gateway/status`)**: Read-role (`read`) endpoint returning zero-PHI live DIMSE/mTLS listener posture, allowed calling AEs, WAL study spooler inflight bytes/utilization/studies and recent assemblies (`study_uid_sha256` only), configured DIMSE / STOW-RS peers (with URL credentials redacted), and live association/route/prefetch counters. Surfaced in the Workstation **Gateway** modal with automatic SSE refresh on `study.assembled` and `prefetch.completed`.
-- **Gateway Control Plane (`POST /api/gateway/peers/{ae}/test`, `POST /api/gateway/spool/flush`)**: Admin-role (`admin`) endpoints for running live DIMSE `C-ECHO` (TCP/TLS/mTLS) or STOW-RS `OPTIONS` connectivity probes against configured peers (with sanitized endpoints/errors and `dicom_lance_gateway_peer_tests_total`), and force-flushing all or a single inflight WAL study spooler batch by zero-PHI 64-hex `study_uid_hash` (`dicom_lance_spool_manual_flushes_total`), exposed directly inside the Workstation **Gateway** modal (**Test**, **Flush All**, and per-study **Flush**).
+- **Gateway Control Plane (`POST /api/gateway/peers/{ae}/test`, `POST /api/gateway/spool/flush`)**: Admin-role (`admin`) endpoints for running live DIMSE `C-ECHO` (TCP/TLS/mTLS) or STOW-RS `OPTIONS` connectivity probes against configured peers (with sanitized endpoints/errors and `tomo_gateway_peer_tests_total`), and force-flushing all or a single inflight WAL study spooler batch by zero-PHI 64-hex `study_uid_hash` (`tomo_spool_manual_flushes_total`), exposed directly inside the Workstation **Gateway** modal (**Test**, **Flush All**, and per-study **Flush**).
 - **Durable Runtime Gateway Peer Registry (`POST /api/gateway/peers`, `DELETE /api/gateway/peers/{ae}`)**: Admin-role (`admin`) CRUD endpoints backed by `<data_dir>/gateway_peers.json` (static CLI/env peers remain immutable and return `409 Conflict`). Runtime peers are immediately shared across HTTP routing, prefetch, probes, and DIMSE SCP `C-MOVE`, emit `"gateway.peers_updated"` SSE events, strip URL credentials from all API responses and audit entries, and are manageable inline in the Workstation **Gateway** modal (**Add Peer** / **Remove**).
 - **DICOMweb UPS-RS Worklist & HL7 FHIR R4 `Task` Sync (`--ups-auto-enqueue`, `--ups-auto-label`, `--ups-worklist-path`)**: Configure automated `SCHEDULED` AI/clinical workitem creation on study ingest (`UPS_AUTO_ENQUEUE`, `UPS_AUTO_LABEL`, `UPS_WORKLIST_PATH`, or Helm `ups.*`), managed bidirectionally via `/dicomweb/workitems*`, `/api/workitems*`, and HL7 FHIR R4 `GET/POST /fhir/Task` & `GET/PUT /fhir/Task/{id}`.
 - **Interactive AI Inference Runner (`--inference-url`, `--inference-token`)**: Built-in CPU lesion/tissue segmentation models are always enabled via `GET /api/inference/models` and `POST /api/studies/{study}/series/{series}/inference`; optionally configure a remote HTTP NIfTI inference worker with `INFERENCE_URL` (`--inference-url`), `INFERENCE_TOKEN` (`--inference-token`), or Helm `inference.url` / `inference.token`.
@@ -173,7 +173,7 @@ tar -xzf tomo-v0.24.1-aarch64-unknown-linux-gnu.tar.gz -C /usr/local/bin tomo
 docker build -t tomo:0.24.1 .
 ```
 
-The container image provides both `/usr/local/bin/dicom-lance` and `/usr/local/bin/tomo` (symlinked aliases), so either CLI name works seamlessly.
+The container image provides `/usr/local/bin/tomo`.
 
 ### Offline Diagnostics, De-Identification, Ingest, Export & DICOM Transfer CLI (`tomo doctor`, `tomo dump`, `tomo ingest`, `tomo export`, `tomo deid`, `tomo echo`, `tomo find`, `tomo get`, `tomo send`)
 
@@ -198,19 +198,19 @@ DEID_SALT="<secret>" tomo deid ./study-dir --output ./study-deid --profile retai
 tomo deid ./study-dir --dry-run --allow-default-salt --json
 
 # Standalone DICOM C-ECHO verification probe (supports plain TCP, tls://host:port[?sni=...], and mTLS)
-tomo echo 127.0.0.1:11112 --calling-ae TOMO_ECHO --called-ae DICOMLANCE --json
+tomo echo 127.0.0.1:11112 --calling-ae TOMO_ECHO --called-ae TOMO --json
 tomo echo tls://pacs.example.org:2762 --called-ae PACS_ARCHIVE --ca-cert ca.crt --client-cert client.crt --client-key client.key --json
 
 # Pure-Rust DICOM C-FIND query (PATIENT, STUDY, SERIES, IMAGE over TCP/TLS/mTLS with optional --redact-phi)
-tomo find 127.0.0.1:11112 --called-ae DICOMLANCE --level study --modality CT --redact-phi --json
+tomo find 127.0.0.1:11112 --called-ae TOMO --level study --modality CT --redact-phi --json
 tomo find tls://pacs.example.org:2762 --called-ae PACS_ARCHIVE --level series --study-uid 1.2.3 --ca-cert ca.crt --json
 
 # Pure-Rust DICOM C-GET retrieve (STUDY, SERIES, IMAGE over TCP/TLS/mTLS into PHI-free UID tree)
-tomo get 127.0.0.1:11112 --called-ae DICOMLANCE --study-uid 1.2.3 --output ./retrieved --json
+tomo get 127.0.0.1:11112 --called-ae TOMO --study-uid 1.2.3 --output ./retrieved --json
 tomo get tls://pacs.example.org:2762 --called-ae PACS_ARCHIVE --study-uid 1.2.3 --series-uid 1.2.3.1 --ca-cert ca.crt --output ./retrieved --json
 
 # Push DICOM Part-10 files or recursive directories over DIMSE C-STORE (TCP/TLS/mTLS) or DICOMweb STOW-RS
-tomo send 127.0.0.1:11112 ./study-dir --calling-ae TOMO_SEND --called-ae DICOMLANCE --batch-size 64 --json
+tomo send 127.0.0.1:11112 ./study-dir --calling-ae TOMO_SEND --called-ae TOMO --batch-size 64 --json
 tomo send tls://pacs.example.org:2762 ./study-dir --called-ae PACS_ARCHIVE --ca-cert ca.crt --client-cert client.crt --client-key client.key --json
 TOMO_BEARER_TOKEN="<token>" tomo send stows://pacs.example.org/dicomweb/studies ./study-dir --batch-size 32 --json
 ```

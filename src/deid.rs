@@ -8,7 +8,7 @@ use dicom_object::{DefaultDicomObject, InMemDicomObject};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const DEFAULT_DEID_SALT: &str = "dicom-lance-default-salt";
+const DEFAULT_DEID_SALT: &str = "tomo-default-salt";
 const DEFAULT_UID_ROOT: &str = "2.25";
 const MIN_SHIFT_YEAR: i32 = 1900;
 const MAX_SHIFT_YEAR: i32 = 2100;
@@ -58,12 +58,12 @@ impl DeidProfile {
 
     pub fn method_label(self) -> &'static str {
         match self {
-            Self::Basic => "DICOM PS3.15 Basic Profile (dicom-lance)",
+            Self::Basic => "DICOM PS3.15 Basic Profile (Tomo)",
             Self::RetainLongitudinalDates => {
-                "DICOM PS3.15 Retain Longitudinal Temporal Offsets (dicom-lance)"
+                "DICOM PS3.15 Retain Longitudinal Temporal Offsets (Tomo)"
             }
-            Self::RetainSafePrivate => "DICOM PS3.15 Retain Safe Private Option (dicom-lance)",
-            Self::ResearchCustom => "DICOM PS3.15 Research Custom Policy (dicom-lance)",
+            Self::RetainSafePrivate => "DICOM PS3.15 Retain Safe Private Option (Tomo)",
+            Self::ResearchCustom => "DICOM PS3.15 Research Custom Policy (Tomo)",
         }
     }
 

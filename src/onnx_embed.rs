@@ -598,7 +598,7 @@ mod runtime {
             match ort::init_from(candidate) {
                 Ok(builder) => {
                     let env = builder
-                        .with_name("dicom-lance")
+                        .with_name("tomo")
                         .build()
                         .map_err(|e| EmbedError::Onnx(format!("failed to build ORT env: {e}")))?;
                     *guard = Some(env.clone());

@@ -724,10 +724,10 @@ describe('DICOM Lance API helpers', () => {
 
     expect(
       parseContentDispositionFilename(
-        'attachment; filename="dicom-lance-frames-v2.ndjson"',
+        'attachment; filename="tomo-frames-v2.ndjson"',
         'fallback.ndjson',
       ),
-    ).toBe('dicom-lance-frames-v2.ndjson');
+    ).toBe('tomo-frames-v2.ndjson');
     expect(
       parseContentDispositionFilename('attachment; filename=../../evil/path.csv', 'fallback.csv'),
     ).toBe('path.csv');
@@ -752,7 +752,7 @@ describe('DICOM Lance API helpers', () => {
           status: 200,
           headers: {
             'Content-Type': 'application/x-ndjson; charset=utf-8',
-            'Content-Disposition': 'attachment; filename="dicom-lance-frames-v3.ndjson"',
+            'Content-Disposition': 'attachment; filename="tomo-frames-v3.ndjson"',
             'X-Lance-Dataset-Version': '3',
           },
         }),
@@ -770,7 +770,7 @@ describe('DICOM Lance API helpers', () => {
       format: 'ndjson',
       version: 3,
     });
-    expect(dl.filename).toBe('dicom-lance-frames-v3.ndjson');
+    expect(dl.filename).toBe('tomo-frames-v3.ndjson');
     expect(dl.datasetVersion).toBe('3');
     expect(dl.contentType).toBe('application/x-ndjson; charset=utf-8');
     expect(dl.blob.size).toBe('{"study_instance_uid":"1.2.3"}\n'.length);
@@ -1070,7 +1070,7 @@ describe('DICOM Lance API helpers', () => {
           status: 200,
           headers: {
             'Content-Type': 'application/zip',
-            'Content-Disposition': 'attachment; filename="dicom-lance-study-1.2.3.zip"',
+            'Content-Disposition': 'attachment; filename="tomo-study-1.2.3.zip"',
           },
         }),
       );
@@ -1081,7 +1081,7 @@ describe('DICOM Lance API helpers', () => {
     expect(fetchMock.mock.calls[0][0]).toBe('/api/audit?limit=50');
 
     const zip = await downloadStudyZip('1.2.3');
-    expect(zip.filename).toBe('dicom-lance-study-1.2.3.zip');
+    expect(zip.filename).toBe('tomo-study-1.2.3.zip');
     expect(zip.blob.size).toBe(4);
     expect(fetchMock.mock.calls[1][0]).toBe('/api/studies/1.2.3/archive.zip');
   });
@@ -1227,7 +1227,7 @@ describe('DICOM Lance API helpers', () => {
           status: 200,
           headers: {
             'Content-Type': 'application/zip',
-            'Content-Disposition': 'attachment; filename="dicom-lance-study-2.25.999-deid.zip"',
+            'Content-Disposition': 'attachment; filename="tomo-study-2.25.999-deid.zip"',
           },
         }),
       )
@@ -1236,18 +1236,18 @@ describe('DICOM Lance API helpers', () => {
           status: 200,
           headers: {
             'Content-Type': 'application/zip',
-            'Content-Disposition': 'attachment; filename="dicom-lance-series-2.25.888-deid.zip"',
+            'Content-Disposition': 'attachment; filename="tomo-series-2.25.888-deid.zip"',
           },
         }),
       );
     vi.stubGlobal('fetch', fetchMock);
 
     const studyDeid = await downloadStudyZip('1.2.3', { deidentify: true });
-    expect(studyDeid.filename).toBe('dicom-lance-study-2.25.999-deid.zip');
+    expect(studyDeid.filename).toBe('tomo-study-2.25.999-deid.zip');
     expect(fetchMock.mock.calls[0][0]).toBe('/api/studies/1.2.3/archive.zip?deidentify=true');
 
     const seriesDeid = await downloadSeriesZip('1.2.3', '1.2.3.1', { deidentify: true });
-    expect(seriesDeid.filename).toBe('dicom-lance-series-2.25.888-deid.zip');
+    expect(seriesDeid.filename).toBe('tomo-series-2.25.888-deid.zip');
     expect(fetchMock.mock.calls[1][0]).toBe(
       '/api/studies/1.2.3/series/1.2.3.1/archive.zip?deidentify=true',
     );
@@ -1999,7 +1999,7 @@ describe('DICOM Lance API helpers', () => {
           JSON.stringify({
             current_study_uid: '1.2.3/4',
             source_ae: 'PACS_ARCHIVE',
-            move_destination_ae: 'DICOMLANCE',
+            move_destination_ae: 'TOMO',
             dry_run: true,
             candidates_found: 2,
             selected_prior_uids: ['1.2.3.0'],

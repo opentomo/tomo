@@ -18,7 +18,7 @@ impl IncludeFields {
 
 #[derive(Debug, Clone, Default)]
 pub struct QidoQuery {
-    // Legacy dicom-lance search extensions
+    // Tomo search extensions
     pub q: Option<String>,
     pub mode: Option<SearchMode>,
 

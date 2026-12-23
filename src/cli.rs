@@ -66,7 +66,7 @@ fn default_dataset_uri() -> String {
 
 fn print_query_usage() {
     println!(
-        "Tomo (dicom-lance) v{} — Embedded Apache DataFusion SQL CLI\n\n\
+        "Tomo v{} — Embedded Apache DataFusion SQL CLI\n\n\
          USAGE:\n  tomo query [OPTIONS] <SQL>\n\n\
          TABLES:\n  \
            dicom_series               Study/series metadata, SR text, cohort_tags, 768-d series_embedding\n  \
@@ -192,13 +192,13 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     for flag in &raw_args {
         match flag.as_str() {
             "-V" | "--version" => {
-                println!("tomo (dicom-lance) {}", env!("CARGO_PKG_VERSION"));
+                println!("tomo {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
             "-h" | "--help" => {
                 println!(
-                    "Tomo (dicom-lance) v{} — Open Medical Imaging Lakehouse\n\n\
-                     USAGE:\n  tomo [OPTIONS]          (or dicom-lance [OPTIONS])\n  tomo query [OPTIONS] <SQL>\n  tomo doctor [OPTIONS]\n  tomo echo [OPTIONS] <TARGET>\n  tomo send [OPTIONS] <TARGET> <PATH>...\n  tomo deid [OPTIONS] <PATH>...\n  tomo find [OPTIONS] <TARGET>\n  tomo get [OPTIONS] <TARGET>\n  tomo dump [OPTIONS] <FILE>\n  tomo ingest [OPTIONS] <PATH>...\n  tomo export [OPTIONS]\n\n\
+                    "Tomo v{} — Open Medical Imaging Lakehouse\n\n\
+                     USAGE:\n  tomo [OPTIONS]         \n  tomo query [OPTIONS] <SQL>\n  tomo doctor [OPTIONS]\n  tomo echo [OPTIONS] <TARGET>\n  tomo send [OPTIONS] <TARGET> <PATH>...\n  tomo deid [OPTIONS] <PATH>...\n  tomo find [OPTIONS] <TARGET>\n  tomo get [OPTIONS] <TARGET>\n  tomo dump [OPTIONS] <FILE>\n  tomo ingest [OPTIONS] <PATH>...\n  tomo export [OPTIONS]\n\n\
                      OPTIONS:\n  \
                        --host <ADDR>              HTTP bind address (default: 127.0.0.1)\n  \
                        --port <PORT>              HTTP/DICOMweb port (default: 8090)\n  \
@@ -209,7 +209,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --register-lance-namespace Opt-in DirectoryNamespace __manifest table registration\n  \
                        --seed-on-start            Seed built-in CT/SR/SEG + MR phantoms on boot\n  \
                        --dimse-port <PORT>        Enable DIMSE SCP TCP listener (e.g. 11112)\n  \
-                       --dimse-ae-title <AE[,AE]> Local DIMSE AE Title, or comma-separated Called AEs (default: DICOMLANCE)\n  \
+                       --dimse-ae-title <AE[,AE]> Local DIMSE AE Title, or comma-separated Called AEs (default: TOMO)\n  \
                        --dimse-allowed-calling-ae <AE[,AE]> Allowlisted Calling AE Titles (repeatable)\n  \
                        --ingest-mode <MODE>       DIMSE ingest mode: lance, header_only, staging, or both\n  \
                        --spool-dir <PATH>         WAL study spool & staging directory\n  \
@@ -438,7 +438,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "DICOMLANCE".to_string());
+        .unwrap_or_else(|| "TOMO".to_string());
     let mut dimse_strict_ae = parse_bool_env("DIMSE_STRICT_AE").unwrap_or(false);
     let mut dimse_allowed_calling_raw: Vec<String> = std::env::var("DIMSE_ALLOWED_CALLING_AES")
         .ok()
@@ -1594,7 +1594,7 @@ fn init_tracing(otlp_endpoint: Option<&str>) -> Result<Option<OtelTracingGuard>,
         let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
             .with_batch_exporter(exporter)
             .build();
-        let tracer = provider.tracer("dicom-lance");
+        let tracer = provider.tracer("tomo");
         opentelemetry::global::set_tracer_provider(provider.clone());
         let otel_layer = tracing_opentelemetry::layer().with_tracer(tracer);
         let _ = tracing_subscriber::registry()
@@ -1873,7 +1873,7 @@ mod tests {
         let study_opts = FindOptions {
             target: "127.0.0.1:11112".to_string(),
             calling_ae: "TOMO_FIND".to_string(),
-            called_ae: "DICOMLANCE".to_string(),
+            called_ae: "TOMO".to_string(),
             level: FindLevel::Study,
             patient_id: Some("MRN-1".to_string()),
             patient_name: None,
@@ -1995,7 +1995,7 @@ mod tests {
                 target: "127.0.0.1:11112".to_string(),
                 output_dir: PathBuf::from("/tmp/out"),
                 calling_ae: "TOMO_GET".to_string(),
-                called_ae: "DICOMLANCE".to_string(),
+                called_ae: "TOMO".to_string(),
                 level,
                 study_uid: study.to_string(),
                 series_uid: series.map(str::to_string),
@@ -2269,7 +2269,7 @@ pub struct DoctorReport {
 
 fn print_doctor_usage() {
     println!(
-        "Tomo (dicom-lance) v{} — Read-Only Offline Lakehouse Diagnostics\n\n\
+        "Tomo v{} — Read-Only Offline Lakehouse Diagnostics\n\n\
          USAGE:\n  tomo doctor [OPTIONS]\n\n\
          OPTIONS:\n  \
            --dataset-uri <URI>        Local path or s3:// / gs:// / az:// Lance URI (default: ./data)\n  \
@@ -2745,13 +2745,13 @@ pub struct EchoReport {
 
 fn print_echo_usage() {
     println!(
-        "Tomo (dicom-lance) v{} — Pure-Rust DICOM C-ECHO Verification Utility\n\n\
+        "Tomo v{} — Pure-Rust DICOM C-ECHO Verification Utility\n\n\
          USAGE:\n  tomo echo [OPTIONS] <TARGET>\n\n\
          ARGS:\n  \
            <TARGET>                   host:port or tls://host:port[?sni=hostname]\n\n\
          OPTIONS:\n  \
            --calling-ae <AE>          Local calling AE title (default: TOMO_ECHO)\n  \
-           --called-ae <AE>           Remote called AE title (default: DICOMLANCE)\n  \
+           --called-ae <AE>           Remote called AE title (default: TOMO)\n  \
            --ca-cert <PATH>           PEM CA bundle for DIMSE TLS / mTLS\n  \
            --client-cert <PATH>       PEM client certificate for mTLS\n  \
            --client-key <PATH>        PEM client private key for mTLS\n  \
@@ -2901,7 +2901,7 @@ async fn run_echo_subcommand(args: &[String]) -> Result<(), Box<dyn std::error::
     let mut opts = EchoOptions {
         target: String::new(),
         calling_ae: "TOMO_ECHO".to_string(),
-        called_ae: "DICOMLANCE".to_string(),
+        called_ae: "TOMO".to_string(),
         ca_cert_path: None,
         client_cert_path: None,
         client_key_path: None,
@@ -3122,14 +3122,14 @@ fn sanitize_secret_text(text: String, secret: Option<&str>) -> String {
 
 fn print_send_usage() {
     println!(
-        "Tomo (dicom-lance) v{} — Pure-Rust DICOM C-STORE & STOW-RS Push Utility\n\n\
+        "Tomo v{} — Pure-Rust DICOM C-STORE & STOW-RS Push Utility\n\n\
          USAGE:\n  tomo send [OPTIONS] <TARGET> <PATH>...\n\n\
          ARGS:\n  \
            <TARGET>                   host:port, tls://host:port[?sni=host], stow://, stows://, http://, or https://\n  \
            <PATH>...                  One or more DICOM Part-10 files or directories (walked recursively)\n\n\
          OPTIONS:\n  \
            --calling-ae <AE>          Local calling AE title for DIMSE C-STORE (default: TOMO_SEND)\n  \
-           --called-ae <AE>           Remote called AE title for DIMSE C-STORE (default: DICOMLANCE)\n  \
+           --called-ae <AE>           Remote called AE title for DIMSE C-STORE (default: TOMO)\n  \
            --ca-cert <PATH>           PEM CA bundle for DIMSE TLS / mTLS\n  \
            --client-cert <PATH>       PEM client certificate for DIMSE mTLS\n  \
            --client-key <PATH>        PEM client private key for DIMSE mTLS\n  \
@@ -3573,7 +3573,7 @@ async fn run_send_subcommand(args: &[String]) -> Result<(), Box<dyn std::error::
         target: String::new(),
         paths: Vec::new(),
         calling_ae: "TOMO_SEND".to_string(),
-        called_ae: "DICOMLANCE".to_string(),
+        called_ae: "TOMO".to_string(),
         ca_cert_path: None,
         client_cert_path: None,
         client_key_path: None,
@@ -4018,7 +4018,7 @@ pub fn run_deid_offline(opts: &DeidCliOptions) -> DeidCliReport {
 
 fn print_deid_usage() {
     println!(
-        "Tomo (dicom-lance) v{} — Offline HIPAA / DICOM PS3.15 De-Identification CLI\n\n\
+        "Tomo v{} — Offline HIPAA / DICOM PS3.15 De-Identification CLI\n\n\
          USAGE:\n  tomo deid [OPTIONS] <PATH>...\n\n\
          ARGS:\n  \
            <PATH>...                  One or more DICOM Part-10 files or directories (walked recursively)\n\n\
@@ -4557,7 +4557,7 @@ pub async fn run_find_query(opts: &FindOptions) -> FindReport {
 
 fn print_find_usage() {
     println!(
-        "Tomo (dicom-lance) v{} — Pure-Rust DICOM C-FIND Query Utility\n\n\
+        "Tomo v{} — Pure-Rust DICOM C-FIND Query Utility\n\n\
          USAGE:\n  tomo find [OPTIONS] <TARGET>\n\n\
          ARGS:\n  \
            <TARGET>                   host:port or tls://host:port[?sni=hostname]\n\n\
@@ -4575,7 +4575,7 @@ fn print_find_usage() {
            --series-desc <TEXT>       Filter by SeriesDescription (0008,103E)\n  \
            --body-part <PART>         Filter by BodyPartExamined (0018,0015)\n  \
            --calling-ae <AE>          Local calling AE title (default: TOMO_FIND)\n  \
-           --called-ae <AE>           Remote called AE title (default: DICOMLANCE)\n  \
+           --called-ae <AE>           Remote called AE title (default: TOMO)\n  \
            --ca-cert <PATH>           PEM CA bundle for DIMSE TLS / mTLS\n  \
            --client-cert <PATH>       PEM client certificate for mTLS\n  \
            --client-key <PATH>        PEM client private key for mTLS\n  \
@@ -4593,7 +4593,7 @@ async fn run_find_subcommand(args: &[String]) -> Result<(), Box<dyn std::error::
     let mut opts = FindOptions {
         target: String::new(),
         calling_ae: "TOMO_FIND".to_string(),
-        called_ae: "DICOMLANCE".to_string(),
+        called_ae: "TOMO".to_string(),
         level: FindLevel::Study,
         patient_id: None,
         patient_name: None,
@@ -5194,7 +5194,7 @@ pub async fn run_get_retrieve(opts: &GetOptions) -> GetReport {
 
 fn print_get_usage() {
     println!(
-        "Tomo (dicom-lance) v{} — Pure-Rust DICOM C-GET Retrieve Utility\n\n\
+        "Tomo v{} — Pure-Rust DICOM C-GET Retrieve Utility\n\n\
          USAGE:\n  tomo get [OPTIONS] <TARGET>\n\n\
          ARGS:\n  \
            <TARGET>                   host:port or tls://host:port[?sni=hostname]\n\n\
@@ -5205,7 +5205,7 @@ fn print_get_usage() {
            --sop-uid <UID>            Optional SOPInstanceUID (implies IMAGE level)\n  \
            --level <LEVEL>            Optional explicit level: study | series | image\n  \
            --calling-ae <AE>          Local calling AE title (default: TOMO_GET)\n  \
-           --called-ae <AE>           Remote called AE title (default: DICOMLANCE)\n  \
+           --called-ae <AE>           Remote called AE title (default: TOMO)\n  \
            --ca-cert <PATH>           PEM CA bundle for DIMSE TLS / mTLS\n  \
            --client-cert <PATH>       PEM client certificate for mTLS\n  \
            --client-key <PATH>        PEM client private key for mTLS\n  \
@@ -5224,7 +5224,7 @@ async fn run_get_subcommand(args: &[String]) -> Result<(), Box<dyn std::error::E
         target: String::new(),
         output_dir: PathBuf::new(),
         calling_ae: "TOMO_GET".to_string(),
-        called_ae: "DICOMLANCE".to_string(),
+        called_ae: "TOMO".to_string(),
         level: None,
         study_uid: String::new(),
         series_uid: None,
@@ -5689,7 +5689,7 @@ fn print_dump_elements_text(elements: &[DumpElement], indent: usize) {
 
 fn print_dump_usage() {
     println!(
-        "Tomo (dicom-lance) v{} — Pure-Rust DICOM Part-10 Tag & Sequence Inspector\n\n\
+        "Tomo v{} — Pure-Rust DICOM Part-10 Tag & Sequence Inspector\n\n\
          USAGE:\n  tomo dump [OPTIONS] <FILE>\n\n\
          ARGS:\n  \
            <FILE>                     DICOM Part-10 file to inspect\n\n\
@@ -5967,7 +5967,7 @@ pub async fn run_ingest_offline(opts: &IngestCliOptions) -> IngestCliReport {
 
 fn print_ingest_usage() {
     println!(
-        "Tomo (dicom-lance) v{} — Offline DICOM-to-Lance v2.2 Batch Ingestor\n\n\
+        "Tomo v{} — Offline DICOM-to-Lance v2.2 Batch Ingestor\n\n\
          USAGE:\n  tomo ingest [OPTIONS] <PATH>...\n\n\
          ARGS:\n  \
            <PATH>...                  One or more DICOM Part-10 files or directories (walked recursively)\n\n\
@@ -6439,7 +6439,7 @@ pub async fn run_export_offline(opts: &ExportCliOptions) -> ExportCliReport {
 
 fn print_export_usage() {
     println!(
-        "Tomo (dicom-lance) v{} — Offline Lance Cohort & 3D NIfTI-1 Exporter\n\n\
+        "Tomo v{} — Offline Lance Cohort & 3D NIfTI-1 Exporter\n\n\
          USAGE:\n  tomo export [OPTIONS]\n\n\
          OPTIONS:\n  \
            --dataset-uri <URI>        Local path or s3:// / gs:// / az:// Lance URI (default: ./data)\n  \

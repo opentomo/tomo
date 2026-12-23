@@ -1,9 +1,9 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: dicom-lance-data
+  name: tomo-data
   labels:
-    app.kubernetes.io/name: dicom-lance
+    app.kubernetes.io/name: tomo
 spec:
   accessModes:
     - ReadWriteOnce
@@ -17,9 +17,9 @@ spec:
 apiVersion: v1
 kind: Secret
 metadata:
-  name: dicom-lance-secrets
+  name: tomo-secrets
   labels:
-    app.kubernetes.io/name: dicom-lance
+    app.kubernetes.io/name: tomo
 type: Opaque
 stringData:
   API_TOKEN: "replace-with-strong-random-token"
@@ -28,9 +28,9 @@ stringData:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: dicom-lance
+  name: tomo
   labels:
-    app.kubernetes.io/name: dicom-lance
+    app.kubernetes.io/name: tomo
 spec:
   # Lance datasets use single-writer ReadWriteOnce storage; keep replicas: 1
   # and Recreate strategy so old pods release /data locks before replacement starts.
@@ -39,11 +39,11 @@ spec:
     type: Recreate
   selector:
     matchLabels:
-      app.kubernetes.io/name: dicom-lance
+      app.kubernetes.io/name: tomo
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: dicom-lance
+        app.kubernetes.io/name: tomo
       # Enable if scraping /metrics without API_TOKEN on a private cluster network:
       # annotations:
       #   prometheus.io/scrape: "true"
@@ -58,7 +58,7 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       containers:
-        - name: dicom-lance
+        - name: tomo
           image: ghcr.io/opentomo/tomo:0.24.1
           imagePullPolicy: IfNotPresent
           ports:
@@ -80,7 +80,7 @@ spec:
             - name: DIMSE_PORT
               value: "11112"
             - name: DIMSE_AE_TITLE
-              value: "DICOMLANCE"
+              value: "TOMO"
             - name: DIMSE_STRICT_AE
               value: "true"
             # - name: DIMSE_MOVE_DESTINATIONS
@@ -94,12 +94,12 @@ spec:
             - name: API_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: dicom-lance-secrets
+                  name: tomo-secrets
                   key: API_TOKEN
             - name: DEIDENTIFY_SALT
               valueFrom:
                 secretKeyRef:
-                  name: dicom-lance-secrets
+                  name: tomo-secrets
                   key: DEIDENTIFY_SALT
           securityContext:
             allowPrivilegeEscalation: false
@@ -133,18 +133,18 @@ spec:
       volumes:
         - name: data
           persistentVolumeClaim:
-            claimName: dicom-lance-data
+            claimName: tomo-data
 ---
 apiVersion: v1
 kind: Service
 metadata:
-  name: dicom-lance
+  name: tomo
   labels:
-    app.kubernetes.io/name: dicom-lance
+    app.kubernetes.io/name: tomo
 spec:
   type: ClusterIP
   selector:
-    app.kubernetes.io/name: dicom-lance
+    app.kubernetes.io/name: tomo
   ports:
     - name: http
       port: 80

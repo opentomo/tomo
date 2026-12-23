@@ -64,7 +64,7 @@ pub fn constant_time_token_eq(expected: &str, candidate: &str) -> bool {
 /// Computes a non-reversible audit identifier (`tok:<12-hex>`) from a bearer token.
 pub fn token_fingerprint(token: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"dicom-lance-audit-actor:");
+    hasher.update(b"tomo-audit-actor:");
     hasher.update(token.as_bytes());
     let digest = hasher.finalize();
     format!(
@@ -229,7 +229,7 @@ pub enum OidcAuthError {
 /// Computes a non-reversible audit identifier (`oidc:<12-hex>`) from an OIDC issuer + subject.
 pub fn oidc_actor_fingerprint(issuer: &str, subject: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"dicom-lance-oidc-actor:");
+    hasher.update(b"tomo-oidc-actor:");
     hasher.update(issuer.trim().as_bytes());
     hasher.update([0u8]);
     hasher.update(subject.trim().as_bytes());
@@ -240,7 +240,7 @@ pub fn oidc_actor_fingerprint(issuer: &str, subject: &str) -> String {
     )
 }
 
-/// Parses an OIDC role claim string, stripping optional `tomo:` / `dicom-lance:` namespaces.
+/// Parses an OIDC role claim string, stripping optional `tomo:` namespace.
 pub fn parse_oidc_role_value(raw: &str) -> Option<Role> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -248,8 +248,6 @@ pub fn parse_oidc_role_value(raw: &str) -> Option<Role> {
     }
     let stripped = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("tomo:") {
         &trimmed[5..]
-    } else if trimmed.len() >= 12 && trimmed[..12].eq_ignore_ascii_case("dicom-lance:") {
-        &trimmed[12..]
     } else {
         trimmed
     };
@@ -621,10 +619,7 @@ mod tests {
     #[test]
     fn parse_oidc_role_value_strips_prefixes_and_ignores_unknown() {
         assert_eq!(parse_oidc_role_value("TOMO:Admin"), Some(Role::Admin));
-        assert_eq!(
-            parse_oidc_role_value("dicom-lance:curator"),
-            Some(Role::Annotate)
-        );
+        assert_eq!(parse_oidc_role_value("tomo:curator"), Some(Role::Annotate));
         assert_eq!(parse_oidc_role_value("offline_access"), None);
     }
 

@@ -1,5 +1,5 @@
 services:
-  dicom-lance:
+  tomo:
     image: ghcr.io/opentomo/tomo:0.24.1
     build:
       context: .
@@ -19,7 +19,7 @@ services:
       DATA_DIR: "/data"
       SEED_ON_START: "${SEED_ON_START:-true}"
       DIMSE_PORT: "${DIMSE_PORT:-11112}"
-      DIMSE_AE_TITLE: "${DIMSE_AE_TITLE:-DICOMLANCE}"
+      DIMSE_AE_TITLE: "${DIMSE_AE_TITLE:-TOMO}"
       DIMSE_STRICT_AE: "${DIMSE_STRICT_AE:-false}"
       # Production hardening (uncomment and set strong values before network exposure):
       # API_TOKEN: "replace-with-strong-random-token"
@@ -43,14 +43,14 @@ services:
       # DIMSE_TLS_CLIENT_CA: "/etc/tomo/dimse-tls/ca.crt"
       #
       # Optional remote Lance URI (requires `--features cloud` image build):
-      # DATASET_URI: "s3://your-bucket/dicom-lance"
+      # DATASET_URI: "s3://your-bucket/tomo"
       #
       # Optional CPU-only OpenAI-compatible embeddings (e.g. local Ollama / llama.cpp):
       # EMBEDDER_URL: "http://host.docker.internal:11434/v1/embeddings"
       # EMBEDDER_MODEL: "nomic-embed-text"
       # EMBEDDER_API_KEY: "optional-key"
     volumes:
-      - dicom_lance_data:/data
+      - tomo_data:/data
     healthcheck:
       test:
         - CMD
@@ -126,7 +126,7 @@ services:
       DATASET_URI: "s3://${S3_BUCKET:-tomo-lakehouse}/tomo"
       SEED_ON_START: "${SEED_ON_START:-true}"
       DIMSE_PORT: "${DIMSE_PORT:-11112}"
-      DIMSE_AE_TITLE: "${DIMSE_AE_TITLE:-DICOMLANCE}"
+      DIMSE_AE_TITLE: "${DIMSE_AE_TITLE:-TOMO}"
       AWS_ENDPOINT: "http://minio:9000"
       AWS_REGION: "us-east-1"
       AWS_ACCESS_KEY_ID: "${MINIO_ROOT_USER:-minioadmin}"
@@ -145,6 +145,6 @@ services:
       start_period: 15s
 
 volumes:
-  dicom_lance_data: {}
+  tomo_data: {}
   minio_data: {}
 

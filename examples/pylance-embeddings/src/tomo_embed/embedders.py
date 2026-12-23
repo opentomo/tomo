@@ -1,4 +1,4 @@
-"""Multimodal 768-d embedders for dicom-lance datasets."""
+"""Multimodal 768-d embedders for tomo datasets."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Any
 
 import numpy as np
 
-from dicom_lance_embed.loader import window_to_uint8
+from tomo_embed.loader import window_to_uint8
 
 EMBEDDING_DIM = 768
 TEXT_DIMS = 512

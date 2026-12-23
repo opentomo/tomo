@@ -76,7 +76,7 @@ prefetch:
 dimse:
   enabled: true
   port: 11112
-  aeTitle: "DICOMLANCE"
+  aeTitle: "TOMO"
   strictAe: true
   allowedCallingAes: ""
   ingestMode: "lance"

@@ -44,7 +44,7 @@ pub const PATIENT_ROOT_QR_MOVE_UID: &str = "1.2.840.10008.5.1.4.1.2.1.2";
 pub const STUDY_ROOT_QR_MOVE_UID: &str = "1.2.840.10008.5.1.4.1.2.2.2";
 pub const MODALITY_WORKLIST_FIND_UID: &str = "1.2.840.10008.5.1.4.31";
 pub const IMPL_CLASS_UID: &str = "1.2.826.0.1.3680043.10.5432.0.5";
-pub const IMPL_VERSION_NAME: &str = "DICOMLANCE050";
+pub const IMPL_VERSION_NAME: &str = "TOMO050";
 
 pub const PDU_ASSOCIATE_RQ: u8 = 0x01;
 pub const PDU_ASSOCIATE_AC: u8 = 0x02;
@@ -145,7 +145,7 @@ pub struct DimseConfig {
 impl Default for DimseConfig {
     fn default() -> Self {
         Self {
-            ae_title: "DICOMLANCE".to_string(),
+            ae_title: "TOMO".to_string(),
             additional_called_aes: BTreeSet::new(),
             strict_ae_title: false,
             allowed_calling_aes: None,

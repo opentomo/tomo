@@ -152,9 +152,8 @@ jobs:
             CHART_VERSION="${GITHUB_REF_NAME#v}"
           fi
           rm -rf /tmp/tomo-chart /tmp/charts
-          cp -r deploy/helm/dicom-lance /tmp/tomo-chart
+          cp -r deploy/helm/tomo /tmp/tomo-chart
           mkdir -p /tmp/charts
-          sed -i 's/^name: dicom-lance$/name: tomo/' /tmp/tomo-chart/Chart.yaml
           helm lint /tmp/tomo-chart
           helm package /tmp/tomo-chart --version "$CHART_VERSION" --app-version "$CHART_VERSION" --destination /tmp/charts
           echo "$GITHUB_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin

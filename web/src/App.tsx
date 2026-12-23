@@ -4627,7 +4627,7 @@ export function App() {
               name="move_destination_ae"
               type="text"
               className="text-input"
-              placeholder={stats?.dimse_ae_title ?? 'DICOMLANCE'}
+              placeholder={stats?.dimse_ae_title ?? 'TOMO'}
               value={prefetchMoveDestAe}
               onChange={(e) => setPrefetchMoveDestAe(e.target.value)}
             />

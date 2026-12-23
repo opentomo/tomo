@@ -15,7 +15,7 @@ services:
       SEED_ON_START: "true"
       CORS_ORIGINS: "http://localhost:3000,http://127.0.0.1:3000"
       DIMSE_PORT: "11112"
-      DIMSE_AE_TITLE: "DICOMLANCE"
+      DIMSE_AE_TITLE: "TOMO"
     volumes:
       - tomo_ohif_data:/data
     healthcheck:

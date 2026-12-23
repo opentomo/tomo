@@ -2369,63 +2369,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dicom-lance"
-version = "0.24.1"
-dependencies = [
- "arrow-array",
- "arrow-buffer",
- "arrow-cast",
- "arrow-csv",
- "arrow-ipc",
- "arrow-json",
- "arrow-schema",
- "axum",
- "bytes",
- "datafusion",
- "dicom-core",
- "dicom-dictionary-std",
- "dicom-encoding",
- "dicom-json",
- "dicom-object",
- "dicom-pixeldata",
- "dicom-transfer-syntax-registry",
- "flate2",
- "futures",
- "hegeltest",
- "http-body-util",
- "jpeg-encoder",
- "jsonwebtoken",
- "lance",
- "lance-core",
- "lance-file",
- "lance-index",
- "lance-linalg",
- "lance-namespace",
- "lance-namespace-impls",
- "opentelemetry",
- "opentelemetry-otlp",
- "opentelemetry_sdk",
- "ort",
- "parquet",
- "png 0.17.16",
- "reqwest 0.12.28",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "tokenizers",
- "tokio",
- "tokio-rustls",
- "tower 0.5.3",
- "tower-http",
- "tracing",
- "tracing-opentelemetry",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "dicom-object"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7754,6 +7697,63 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6769c452d71ba30696c6b37770c439a9cc9110f47f7d5cdbeda79840ef5ea31"
 dependencies = [
  "winnow",
+]
+
+[[package]]
+name = "tomo"
+version = "0.24.1"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-cast",
+ "arrow-csv",
+ "arrow-ipc",
+ "arrow-json",
+ "arrow-schema",
+ "axum",
+ "bytes",
+ "datafusion",
+ "dicom-core",
+ "dicom-dictionary-std",
+ "dicom-encoding",
+ "dicom-json",
+ "dicom-object",
+ "dicom-pixeldata",
+ "dicom-transfer-syntax-registry",
+ "flate2",
+ "futures",
+ "hegeltest",
+ "http-body-util",
+ "jpeg-encoder",
+ "jsonwebtoken",
+ "lance",
+ "lance-core",
+ "lance-file",
+ "lance-index",
+ "lance-linalg",
+ "lance-namespace",
+ "lance-namespace-impls",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "ort",
+ "parquet",
+ "png 0.17.16",
+ "reqwest 0.12.28",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokenizers",
+ "tokio",
+ "tokio-rustls",
+ "tower 0.5.3",
+ "tower-http",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
 ]
 
 [[package]]

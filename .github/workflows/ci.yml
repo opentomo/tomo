@@ -81,27 +81,27 @@ jobs:
 
       - name: Lint and render Helm v3 chart
         run: |
-          helm lint deploy/helm/dicom-lance
-          helm template dicom-lance deploy/helm/dicom-lance >/dev/null
-          helm template dicom-lance deploy/helm/dicom-lance --set ingress.enabled=true --set networkPolicy.enabled=true --set serviceMonitor.enabled=true --set rbac.readTokens=r1 --set rbac.annotateTokens=a1 --set rbac.adminTokens=ad1 --set dimse.moveDestinations="PACS=10.0.0.5:104" --set oidc.enabled=true --set oidc.issuer=https://idp.example.org --set oidc.audience=tomo-api --set oidc.roleClaim=realm_access.roles >/dev/null
-          helm template dicom-lance deploy/helm/dicom-lance --set dimse.tls.enabled=true --set dimse.tls.existingSecret=dimse-tls-secret --set dimse.tls.clientCaFile=ca.crt | grep -q 'DIMSE_TLS_CERT'
-          helm template dicom-lance deploy/helm/dicom-lance --set dimse.tls.enabled=true --set dimse.tls.existingSecret=dimse-tls-secret --set dimse.tls.clientCaFile=ca.crt | grep -q 'DIMSE_TLS_KEY'
-          helm template dicom-lance deploy/helm/dicom-lance --set dimse.tls.enabled=true --set dimse.tls.existingSecret=dimse-tls-secret --set dimse.tls.clientCaFile=ca.crt --set dimse.tls.outboundCaFile=ca.crt | grep -q 'DIMSE_TLS_CLIENT_CA'
-          helm template dicom-lance deploy/helm/dicom-lance --set dimse.tls.enabled=true --set dimse.tls.existingSecret=dimse-tls-secret --set dimse.tls.outboundCaFile=ca.crt | grep -q 'DIMSE_TLS_OUTBOUND_CA'
-          helm template dicom-lance deploy/helm/dicom-lance --set webhooks.url=https://ai.example.org/hook --set webhooks.secret=hook-secret | grep -q 'WEBHOOK_URL'
-          helm template dicom-lance deploy/helm/dicom-lance --set webhooks.url=https://ai.example.org/hook --set webhooks.secret=hook-secret | grep -q 'WEBHOOK_EVENTS'
-          helm template dicom-lance deploy/helm/dicom-lance --set webhooks.url=https://ai.example.org/hook --set webhooks.secret=hook-secret | grep -q 'WEBHOOK_SECRET'
-          helm template dicom-lance deploy/helm/dicom-lance --set deidentify.profile=retain_longitudinal_dates | grep -q 'DEID_PROFILE'
-          helm template dicom-lance deploy/helm/dicom-lance --set inference.url=https://ai.example.org/infer --set inference.token=infer-secret | grep -q 'INFERENCE_URL'
-          helm template dicom-lance deploy/helm/dicom-lance --set prefetch.auto=true --set prefetch.sourceAe=PACS --set prefetch.maxPriors=5 --set prefetch.lookbackDays=730 --set dimse.moveDestinations="PACS=10.0.0.5:104" | grep -q 'PREFETCH_AUTO'
-          helm template dicom-lance deploy/helm/dicom-lance --set prefetch.auto=true --set prefetch.sourceAe=PACS --set dimse.moveDestinations="PACS=10.0.0.5:104" | grep -q 'PREFETCH_SOURCE_AE'
-          helm template dicom-lance deploy/helm/dicom-lance --set prefetch.auto=true --set prefetch.sourceAe=PACS --set prefetch.maxPriors=5 --set dimse.moveDestinations="PACS=10.0.0.5:104" | grep -q 'PREFETCH_MAX_PRIORS'
-          helm template dicom-lance deploy/helm/dicom-lance --set prefetch.auto=true --set prefetch.sourceAe=PACS --set prefetch.lookbackDays=730 --set dimse.moveDestinations="PACS=10.0.0.5:104" | grep -q 'PREFETCH_LOOKBACK_DAYS'
-          helm template dicom-lance deploy/helm/dicom-lance --set dimse.ingestMode=both --set dimse.spool.dir=/data/spool | grep -q 'INGEST_MODE'
-          helm template dicom-lance deploy/helm/dicom-lance --set dimse.ingestMode=both --set dimse.spool.dir=/data/spool | grep -q 'SPOOL_DIR'
-          helm template dicom-lance deploy/helm/dicom-lance --set dimse.ingestMode=both --set dimse.spool.dir=/data/spool | grep -q 'SPOOL_MAX_INFLIGHT_BYTES'
-          helm template dicom-lance deploy/helm/dicom-lance --set dimse.ingestMode=both --set dimse.spool.dir=/data/spool | grep -q 'SPOOL_MAX_HISTORY_ENTRIES'
-          rendered_oidc=$(helm template dicom-lance deploy/helm/dicom-lance --set rbac.disableStaticTokens=true --set oidc.enabled=true --set oidc.issuer=https://idp.example.org --set oidc.tenantClaim=org.tenant --set oidc.expectedTenant=east-clinic --set audit.stdoutJson=true --set otlp.endpoint=http://otel-collector:4317 --set storage.warehouseUri=s3://bucket/wh --set storage.tenantSlug=clinic-a --set storage.registerLanceNamespace=true --set embedder.url=https://embed.example.org/v1/embeddings --set embedder.model=biomedclip --set embedder.apiKey=embed-secret)
+          helm lint deploy/helm/tomo
+          helm template tomo deploy/helm/tomo >/dev/null
+          helm template tomo deploy/helm/tomo --set ingress.enabled=true --set networkPolicy.enabled=true --set serviceMonitor.enabled=true --set rbac.readTokens=r1 --set rbac.annotateTokens=a1 --set rbac.adminTokens=ad1 --set dimse.moveDestinations="PACS=10.0.0.5:104" --set oidc.enabled=true --set oidc.issuer=https://idp.example.org --set oidc.audience=tomo-api --set oidc.roleClaim=realm_access.roles >/dev/null
+          helm template tomo deploy/helm/tomo --set dimse.tls.enabled=true --set dimse.tls.existingSecret=dimse-tls-secret --set dimse.tls.clientCaFile=ca.crt | grep -q 'DIMSE_TLS_CERT'
+          helm template tomo deploy/helm/tomo --set dimse.tls.enabled=true --set dimse.tls.existingSecret=dimse-tls-secret --set dimse.tls.clientCaFile=ca.crt | grep -q 'DIMSE_TLS_KEY'
+          helm template tomo deploy/helm/tomo --set dimse.tls.enabled=true --set dimse.tls.existingSecret=dimse-tls-secret --set dimse.tls.clientCaFile=ca.crt --set dimse.tls.outboundCaFile=ca.crt | grep -q 'DIMSE_TLS_CLIENT_CA'
+          helm template tomo deploy/helm/tomo --set dimse.tls.enabled=true --set dimse.tls.existingSecret=dimse-tls-secret --set dimse.tls.outboundCaFile=ca.crt | grep -q 'DIMSE_TLS_OUTBOUND_CA'
+          helm template tomo deploy/helm/tomo --set webhooks.url=https://ai.example.org/hook --set webhooks.secret=hook-secret | grep -q 'WEBHOOK_URL'
+          helm template tomo deploy/helm/tomo --set webhooks.url=https://ai.example.org/hook --set webhooks.secret=hook-secret | grep -q 'WEBHOOK_EVENTS'
+          helm template tomo deploy/helm/tomo --set webhooks.url=https://ai.example.org/hook --set webhooks.secret=hook-secret | grep -q 'WEBHOOK_SECRET'
+          helm template tomo deploy/helm/tomo --set deidentify.profile=retain_longitudinal_dates | grep -q 'DEID_PROFILE'
+          helm template tomo deploy/helm/tomo --set inference.url=https://ai.example.org/infer --set inference.token=infer-secret | grep -q 'INFERENCE_URL'
+          helm template tomo deploy/helm/tomo --set prefetch.auto=true --set prefetch.sourceAe=PACS --set prefetch.maxPriors=5 --set prefetch.lookbackDays=730 --set dimse.moveDestinations="PACS=10.0.0.5:104" | grep -q 'PREFETCH_AUTO'
+          helm template tomo deploy/helm/tomo --set prefetch.auto=true --set prefetch.sourceAe=PACS --set dimse.moveDestinations="PACS=10.0.0.5:104" | grep -q 'PREFETCH_SOURCE_AE'
+          helm template tomo deploy/helm/tomo --set prefetch.auto=true --set prefetch.sourceAe=PACS --set prefetch.maxPriors=5 --set dimse.moveDestinations="PACS=10.0.0.5:104" | grep -q 'PREFETCH_MAX_PRIORS'
+          helm template tomo deploy/helm/tomo --set prefetch.auto=true --set prefetch.sourceAe=PACS --set prefetch.lookbackDays=730 --set dimse.moveDestinations="PACS=10.0.0.5:104" | grep -q 'PREFETCH_LOOKBACK_DAYS'
+          helm template tomo deploy/helm/tomo --set dimse.ingestMode=both --set dimse.spool.dir=/data/spool | grep -q 'INGEST_MODE'
+          helm template tomo deploy/helm/tomo --set dimse.ingestMode=both --set dimse.spool.dir=/data/spool | grep -q 'SPOOL_DIR'
+          helm template tomo deploy/helm/tomo --set dimse.ingestMode=both --set dimse.spool.dir=/data/spool | grep -q 'SPOOL_MAX_INFLIGHT_BYTES'
+          helm template tomo deploy/helm/tomo --set dimse.ingestMode=both --set dimse.spool.dir=/data/spool | grep -q 'SPOOL_MAX_HISTORY_ENTRIES'
+          rendered_oidc=$(helm template tomo deploy/helm/tomo --set rbac.disableStaticTokens=true --set oidc.enabled=true --set oidc.issuer=https://idp.example.org --set oidc.tenantClaim=org.tenant --set oidc.expectedTenant=east-clinic --set audit.stdoutJson=true --set otlp.endpoint=http://otel-collector:4317 --set storage.warehouseUri=s3://bucket/wh --set storage.tenantSlug=clinic-a --set storage.registerLanceNamespace=true --set embedder.url=https://embed.example.org/v1/embeddings --set embedder.model=biomedclip --set embedder.apiKey=embed-secret)
           echo "$rendered_oidc" | grep -q 'DISABLE_STATIC_TOKENS'
           echo "$rendered_oidc" | grep -q 'OIDC_TENANT_CLAIM'
           echo "$rendered_oidc" | grep -q 'EXPECTED_TENANT'
@@ -250,14 +250,14 @@ jobs:
         with:
           context: .
           load: true
-          tags: dicom-lance:ci
+          tags: tomo:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Smoke test container startup, seeding, and Lance v2.2 telemetry
         run: |
-          docker run -d --name dicom-lance-smoke -p 18095:8090 -p 18112:11112 -e SEED_ON_START=true -e DIMSE_PORT=11112 -e DIMSE_AE_TITLE=DICOMLANCE -e AUDIT_LOG_PATH=/data/audit.ndjson dicom-lance:ci
-          trap 'docker logs dicom-lance-smoke || true; docker rm -f dicom-lance-smoke || true' EXIT
+          docker run -d --name tomo-smoke -p 18095:8090 -p 18112:11112 -e SEED_ON_START=true -e DIMSE_PORT=11112 -e DIMSE_AE_TITLE=TOMO -e AUDIT_LOG_PATH=/data/audit.ndjson tomo:ci
+          trap 'docker logs tomo-smoke || true; docker rm -f tomo-smoke || true' EXIT
           for i in $(seq 1 60); do
             if curl -sf http://127.0.0.1:18095/healthz >/dev/null; then
               break
@@ -265,16 +265,16 @@ jobs:
             sleep 1
           done
           curl -sf http://127.0.0.1:18095/healthz
-          docker exec dicom-lance-smoke bash -c 'exec 3<>/dev/tcp/127.0.0.1/8090 && printf "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3 && head -n1 <&3 | grep -q "200"'
+          docker exec tomo-smoke bash -c 'exec 3<>/dev/tcp/127.0.0.1/8090 && printf "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" >&3 && head -n1 <&3 | grep -q "200"'
           stats=$(curl -sf http://127.0.0.1:18095/api/stats)
           echo "$stats"
-          echo "$stats" | jq -e '.frames_dataset.storage_version == "2.2" and .blob_v2_kind_sample == "Packed" and .series_dataset.row_count == 4 and .frames_dataset.row_count == 128 and .dimse_port == 11112 and .dimse_ae_title == "DICOMLANCE" and .dimse_tls_enabled == false and .auth_enabled == false and .current_role == "admin" and .audit_sink_enabled == true'
-          curl -sf http://127.0.0.1:18095/metrics | grep -q 'dicom_lance_dataset_rows{dataset="frames"} 128'
+          echo "$stats" | jq -e '.frames_dataset.storage_version == "2.2" and .blob_v2_kind_sample == "Packed" and .series_dataset.row_count == 4 and .frames_dataset.row_count == 128 and .dimse_port == 11112 and .dimse_ae_title == "TOMO" and .dimse_tls_enabled == false and .auth_enabled == false and .current_role == "admin" and .audit_sink_enabled == true'
+          curl -sf http://127.0.0.1:18095/metrics | grep -q 'tomo_dataset_rows{dataset="frames"} 128'
           curl -sf http://127.0.0.1:18095/api/datasets/versions | jq -e '.series_latest_version >= 1 and .frames_latest_version >= 1'
           reembed=$(curl -sf -X POST -H 'Content-Type: application/json' -d '{"study_uid":"1.2.826.0.1.3680043.10.5432.1001"}' http://127.0.0.1:18095/api/maintenance/reembed)
           echo "$reembed"
           echo "$reembed" | jq -e '.series_reembedded == 3 and .frames_reembedded == 80'
-          curl -sf http://127.0.0.1:18095/metrics | grep -q 'dicom_lance_reembeds_total 1'
+          curl -sf http://127.0.0.1:18095/metrics | grep -q 'tomo_reembeds_total 1'
           curl -sD /tmp/export.hdr -f "http://127.0.0.1:18095/api/export/series?format=csv" -o /tmp/cohort.csv
           grep -qi '^x-lance-dataset-version:' /tmp/export.hdr
           head -n1 /tmp/cohort.csv | grep -q '^study_instance_uid,series_instance_uid,.*,cohort_tags$'
@@ -284,18 +284,18 @@ jobs:
           job=$(curl -sD /tmp/job.hdr -X POST -H 'Content-Type: application/json' -d '{"only_stale":true}' "http://127.0.0.1:18095/api/maintenance/reembed?async=true")
           grep -q '202' /tmp/job.hdr && echo "$job" | jq -e '.id | startswith("job-")'
           curl -sf "http://127.0.0.1:18095/api/jobs" | jq -e '.jobs | length >= 1'
-          curl -sf http://127.0.0.1:18095/metrics | grep -q 'dicom_lance_jobs_total'
+          curl -sf http://127.0.0.1:18095/metrics | grep -q 'tomo_jobs_total'
           curl -sf "http://127.0.0.1:18095/api/studies/1.2.826.0.1.3680043.10.5432.2001/archive.zip" -o /tmp/study.zip
           test "$(od -An -N4 -tx1 /tmp/study.zip | tr -d ' \n')" = "504b0304"
           curl -sf "http://127.0.0.1:18095/api/studies/1.2.826.0.1.3680043.10.5432.2001/archive.zip?deidentify=true" -o /tmp/study-deid.zip
           test "$(od -An -N4 -tx1 /tmp/study-deid.zip | tr -d ' \n')" = "504b0304"
-          docker exec dicom-lance-smoke /usr/local/bin/tomo --version | grep -q '0.24.1'
-          docker exec dicom-lance-smoke /usr/local/bin/tomo query --data-dir /data --format json "SELECT modality, SUM(frame_count) AS frames FROM dicom_series GROUP BY modality ORDER BY modality" | jq -e 'length == 4 and (.[0].modality == "CT") and (.[0].frames == 64)'
-          docker exec dicom-lance-smoke /usr/local/bin/tomo doctor --data-dir /data --audit-log /data/audit.ndjson --json | jq -e '.ok == true and .lance.series_rows == 4 and .lance.frames_rows == 128 and .audit_chain.chain_valid == true'
-          docker exec dicom-lance-smoke /usr/local/bin/tomo echo 127.0.0.1:11112 --called-ae DICOMLANCE --json | jq -e '.ok == true and .dimse_status == 0'
-          docker exec dicom-lance-smoke /usr/local/bin/tomo find 127.0.0.1:11112 --called-ae DICOMLANCE --level study --modality CT --redact-phi --json | jq -e '.ok == true and .total_matches == 1 and .phi_redacted == true and (.matches[0].patient_id == null) and (.matches[0].study_instance_uid != null)'
-          docker exec dicom-lance-smoke /usr/local/bin/tomo get 127.0.0.1:11112 --called-ae DICOMLANCE --study-uid 1.2.826.0.1.3680043.10.5432.1001 --series-uid 1.2.826.0.1.3680043.10.5432.1001.1 --sop-uid 1.2.826.0.1.3680043.10.5432.1001.1.1 --output /tmp/cget-out --json | jq -e '.ok == true and .completed == 1 and .failed == 0 and .files_written == 1 and .bytes_written > 0'
-          docker exec dicom-lance-smoke bash -c 'f=$(find /tmp/cget-out -name "*.dcm" | head -n1); test -n "$f" && test "$(od -An -j128 -N4 -tx1 "$f" | tr -d " \n")" = "4449434d"'
+          docker exec tomo-smoke /usr/local/bin/tomo --version | grep -q '0.24.1'
+          docker exec tomo-smoke /usr/local/bin/tomo query --data-dir /data --format json "SELECT modality, SUM(frame_count) AS frames FROM dicom_series GROUP BY modality ORDER BY modality" | jq -e 'length == 4 and (.[0].modality == "CT") and (.[0].frames == 64)'
+          docker exec tomo-smoke /usr/local/bin/tomo doctor --data-dir /data --audit-log /data/audit.ndjson --json | jq -e '.ok == true and .lance.series_rows == 4 and .lance.frames_rows == 128 and .audit_chain.chain_valid == true'
+          docker exec tomo-smoke /usr/local/bin/tomo echo 127.0.0.1:11112 --called-ae TOMO --json | jq -e '.ok == true and .dimse_status == 0'
+          docker exec tomo-smoke /usr/local/bin/tomo find 127.0.0.1:11112 --called-ae TOMO --level study --modality CT --redact-phi --json | jq -e '.ok == true and .total_matches == 1 and .phi_redacted == true and (.matches[0].patient_id == null) and (.matches[0].study_instance_uid != null)'
+          docker exec tomo-smoke /usr/local/bin/tomo get 127.0.0.1:11112 --called-ae TOMO --study-uid 1.2.826.0.1.3680043.10.5432.1001 --series-uid 1.2.826.0.1.3680043.10.5432.1001.1 --sop-uid 1.2.826.0.1.3680043.10.5432.1001.1.1 --output /tmp/cget-out --json | jq -e '.ok == true and .completed == 1 and .failed == 0 and .files_written == 1 and .bytes_written > 0'
+          docker exec tomo-smoke bash -c 'f=$(find /tmp/cget-out -name "*.dcm" | head -n1); test -n "$f" && test "$(od -An -j128 -N4 -tx1 "$f" | tr -d " \n")" = "4449434d"'
           curl -sf -X POST -H 'Content-Type: application/json' -d '{"sql":"SELECT modality, SUM(frame_count) AS frames FROM dicom_series GROUP BY modality ORDER BY modality"}' http://127.0.0.1:18095/api/sql | jq -e '.row_count == 4 and .truncated == false and .rows[0][0] == "CT" and .rows[0][1] == 64'
           curl -sf "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/metadata" | jq -e 'length == 65'
           curl -sf "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1/instances/1.2.826.0.1.3680043.10.5432.1001.1.1/metadata" | jq -e '.[0]["7FE00010"]["BulkDataURI"] | contains("/bulkdata/7FE00010")'
@@ -309,20 +309,20 @@ jobs:
           curl -sf -X POST -H 'Content-Type: application/json' -d '{"older_than_date":"2027-01-01","exclude_tags":["baseline"],"dry_run":true}' "http://127.0.0.1:18095/api/maintenance/retention" | jq -e '.dry_run == true and .matched_studies == 1 and .protected_by_tags == 1 and .deleted_studies == 0'
           curl -sf -H 'Accept: application/dicom' "http://127.0.0.1:18095/dicomweb/studies/1.2.826.0.1.3680043.10.5432.1001/series/1.2.826.0.1.3680043.10.5432.1001.1/instances/1.2.826.0.1.3680043.10.5432.1001.1.1" -o /tmp/instance.dcm
           test "$(od -An -j128 -N4 -tx1 /tmp/instance.dcm | tr -d ' \n')" = "4449434d"
-          docker cp /tmp/instance.dcm dicom-lance-smoke:/tmp/instance.dcm
-          docker exec dicom-lance-smoke /usr/local/bin/tomo send 127.0.0.1:11112 /tmp/instance.dcm --called-ae DICOMLANCE --json | jq -e '.ok == true and .protocol == "dimse" and .files_sent == 1 and .files_failed == 0 and .batches == 1'
-          docker exec dicom-lance-smoke /usr/local/bin/tomo send stow://127.0.0.1:8090/dicomweb/studies /tmp/instance.dcm --json | jq -e '.ok == true and .protocol == "stow-rs" and .files_sent == 1 and .files_failed == 0 and .batches == 1 and .last_http_status == 200'
-          docker exec dicom-lance-smoke /usr/local/bin/tomo deid /tmp/instance.dcm --output /tmp/deid-out --profile retain_longitudinal_dates --salt ci-smoke-salt --json | jq -e '.ok == true and .files_processed == 1 and .files_failed == 0 and .bytes_written > 0 and .uses_default_salt == false'
-          docker exec dicom-lance-smoke bash -c 'f=$(find /tmp/deid-out -name "*.dcm" | head -n1); test -n "$f" && test "$(od -An -j128 -N4 -tx1 "$f" | tr -d " \n")" = "4449434d"'
-          docker exec dicom-lance-smoke /usr/local/bin/tomo dump /tmp/instance.dcm --redact-phi --json | jq -e '.ok == true and .phi_redacted == true and (.meta.rows > 0) and (.meta.columns > 0) and ([.elements[] | select(.keyword == "PatientName") | .value] | all(. == "[REDACTED]"))'
-          docker exec dicom-lance-smoke /usr/local/bin/tomo ingest /tmp/instance.dcm --data-dir /tmp/offline-ingest --deidentify --salt ci-ingest-salt --json | jq -e '.ok == true and .deidentified == true and .files_discovered == 1 and .frames_ingested == 1 and .series_ingested == 1'
-          docker exec dicom-lance-smoke /usr/local/bin/tomo doctor --data-dir /tmp/offline-ingest --json | jq -e '.ok == true and .lance.series_rows == 1 and .lance.frames_rows == 1'
-          docker exec dicom-lance-smoke /usr/local/bin/tomo export --data-dir /data --kind series --format parquet --output /tmp/series.parquet --json | jq -e '.ok == true and .format == "parquet" and .rows_exported == 4 and .bytes_written > 0'
-          docker exec dicom-lance-smoke bash -c 'test "$(od -An -N4 -tx1 /tmp/series.parquet | tr -d " \n")" = "50415231"'
-          docker exec dicom-lance-smoke /usr/local/bin/tomo export --data-dir /data --kind frames --format arrow --limit 16 --output /tmp/frames.arrow --json | jq -e '.ok == true and .format == "arrow" and .rows_exported == 16 and .bytes_written > 0'
-          docker exec dicom-lance-smoke bash -c 'test "$(od -An -N6 -tx1 /tmp/frames.arrow | tr -d " \n")" = "4152524f5731"'
-          docker exec dicom-lance-smoke /usr/local/bin/tomo export --data-dir /data --kind nifti --study-uid 1.2.826.0.1.3680043.10.5432.2001 --series-uid 1.2.826.0.1.3680043.10.5432.2001.1 --output /tmp/brain.nii.gz --json | jq -e '.ok == true and .format == "nii.gz" and .rows_exported == 48 and .bytes_written > 0'
-          docker exec dicom-lance-smoke bash -c 'test "$(od -An -N2 -tx1 /tmp/brain.nii.gz | tr -d " \n")" = "1f8b"'
+          docker cp /tmp/instance.dcm tomo-smoke:/tmp/instance.dcm
+          docker exec tomo-smoke /usr/local/bin/tomo send 127.0.0.1:11112 /tmp/instance.dcm --called-ae TOMO --json | jq -e '.ok == true and .protocol == "dimse" and .files_sent == 1 and .files_failed == 0 and .batches == 1'
+          docker exec tomo-smoke /usr/local/bin/tomo send stow://127.0.0.1:8090/dicomweb/studies /tmp/instance.dcm --json | jq -e '.ok == true and .protocol == "stow-rs" and .files_sent == 1 and .files_failed == 0 and .batches == 1 and .last_http_status == 200'
+          docker exec tomo-smoke /usr/local/bin/tomo deid /tmp/instance.dcm --output /tmp/deid-out --profile retain_longitudinal_dates --salt ci-smoke-salt --json | jq -e '.ok == true and .files_processed == 1 and .files_failed == 0 and .bytes_written > 0 and .uses_default_salt == false'
+          docker exec tomo-smoke bash -c 'f=$(find /tmp/deid-out -name "*.dcm" | head -n1); test -n "$f" && test "$(od -An -j128 -N4 -tx1 "$f" | tr -d " \n")" = "4449434d"'
+          docker exec tomo-smoke /usr/local/bin/tomo dump /tmp/instance.dcm --redact-phi --json | jq -e '.ok == true and .phi_redacted == true and (.meta.rows > 0) and (.meta.columns > 0) and ([.elements[] | select(.keyword == "PatientName") | .value] | all(. == "[REDACTED]"))'
+          docker exec tomo-smoke /usr/local/bin/tomo ingest /tmp/instance.dcm --data-dir /tmp/offline-ingest --deidentify --salt ci-ingest-salt --json | jq -e '.ok == true and .deidentified == true and .files_discovered == 1 and .frames_ingested == 1 and .series_ingested == 1'
+          docker exec tomo-smoke /usr/local/bin/tomo doctor --data-dir /tmp/offline-ingest --json | jq -e '.ok == true and .lance.series_rows == 1 and .lance.frames_rows == 1'
+          docker exec tomo-smoke /usr/local/bin/tomo export --data-dir /data --kind series --format parquet --output /tmp/series.parquet --json | jq -e '.ok == true and .format == "parquet" and .rows_exported == 4 and .bytes_written > 0'
+          docker exec tomo-smoke bash -c 'test "$(od -An -N4 -tx1 /tmp/series.parquet | tr -d " \n")" = "50415231"'
+          docker exec tomo-smoke /usr/local/bin/tomo export --data-dir /data --kind frames --format arrow --limit 16 --output /tmp/frames.arrow --json | jq -e '.ok == true and .format == "arrow" and .rows_exported == 16 and .bytes_written > 0'
+          docker exec tomo-smoke bash -c 'test "$(od -An -N6 -tx1 /tmp/frames.arrow | tr -d " \n")" = "4152524f5731"'
+          docker exec tomo-smoke /usr/local/bin/tomo export --data-dir /data --kind nifti --study-uid 1.2.826.0.1.3680043.10.5432.2001 --series-uid 1.2.826.0.1.3680043.10.5432.2001.1 --output /tmp/brain.nii.gz --json | jq -e '.ok == true and .format == "nii.gz" and .rows_exported == 48 and .bytes_written > 0'
+          docker exec tomo-smoke bash -c 'test "$(od -An -N2 -tx1 /tmp/brain.nii.gz | tr -d " \n")" = "1f8b"'
           curl -sf "http://127.0.0.1:18095/wado?requestType=WADO&studyUID=1.2.826.0.1.3680043.10.5432.1001&seriesUID=1.2.826.0.1.3680043.10.5432.1001.1&objectUID=1.2.826.0.1.3680043.10.5432.1001.1.1&contentType=application/dicom" -o /tmp/wado-uri.dcm
           test "$(od -An -j128 -N4 -tx1 /tmp/wado-uri.dcm | tr -d ' \n')" = "4449434d"
           curl -sf "http://127.0.0.1:18095/wado?requestType=WADO&studyUID=1.2.826.0.1.3680043.10.5432.1001&seriesUID=1.2.826.0.1.3680043.10.5432.1001.1&objectUID=1.2.826.0.1.3680043.10.5432.1001.1.1&contentType=image/png&windowCenter=-600&windowWidth=1500" -o /tmp/wado-uri.png
