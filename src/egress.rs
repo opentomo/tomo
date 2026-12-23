@@ -199,8 +199,10 @@ impl PeerEgressPolicyRegistry {
                 "maximum number of peer egress policies ({MAX_PEER_EGRESS_POLICIES}) reached"
             )));
         }
-        map.insert(clean_ae.clone(), normalized.clone());
-        self.persist_locked(&map)?;
+        let mut next = map.clone();
+        next.insert(clean_ae.clone(), normalized.clone());
+        self.persist_locked(&next)?;
+        *map = next;
         Ok((clean_ae, normalized))
     }
 
@@ -210,12 +212,15 @@ impl PeerEgressPolicyRegistry {
             .policies
             .write()
             .map_err(|_| GatewayPeerError::Invalid("peer policy registry lock poisoned".to_string()))?;
-        if map.remove(clean_ae).is_none() {
+        if !map.contains_key(clean_ae) {
             return Err(GatewayPeerError::NotFound(format!(
                 "no egress policy configured for peer AE: {clean_ae}"
             )));
         }
-        self.persist_locked(&map)?;
+        let mut next = map.clone();
+        next.remove(clean_ae);
+        self.persist_locked(&next)?;
+        *map = next;
         Ok(clean_ae.to_string())
     }
 
@@ -356,11 +361,13 @@ pub fn apply_egress_policy_to_part10(
                         .to_vec(),
                 );
             }
+            let photometric = decoded.photometric_interpretation().as_str().to_string();
             Some((
                 decoded.rows() as usize,
                 decoded.columns() as usize,
                 decoded.samples_per_pixel() as usize,
                 decoded.bits_allocated() as usize,
+                photometric,
                 frames,
             ))
         } else {
@@ -370,7 +377,21 @@ pub fn apply_egress_policy_to_part10(
         let mut inner = file_obj.into_inner();
         inner.retain(|elem| elem.tag().0 != 0x0002);
 
-        if let Some((rows, cols, spp, bits, frames)) = decoded_opt {
+        if let Some((rows, cols, spp, bits, photometric, frames)) = decoded_opt {
+            if !photometric.is_empty() {
+                inner.put_element(DataElement::new(
+                    tags::PHOTOMETRIC_INTERPRETATION,
+                    VR::CS,
+                    PrimitiveValue::from(photometric.as_str()),
+                ));
+            }
+            if spp > 1 {
+                inner.put_element(DataElement::new(
+                    tags::PLANAR_CONFIGURATION,
+                    VR::US,
+                    PrimitiveValue::from(0u16),
+                ));
+            }
             inner.remove_element(tags::PIXEL_DATA);
             match syntax {
                 Part10TransferSyntax::RleLossless => {

@@ -123,7 +123,8 @@ pub fn required_role_for_request(method: &Method, path: &str) -> Role {
         || path == "/api/gateway/spool/flush"
         || path == "/api/gateway/calling-aes"
         || path == "/api/gateway/peers"
-        || path.starts_with("/api/gateway/peers/")
+        || (path.starts_with("/api/gateway/peers/")
+            && !(*method == Method::GET && path.ends_with("/policy")))
         || (path.starts_with("/api/gateway/outbound/") && path.ends_with("/retry"))
         || path.starts_with("/api/maintenance/")
         || path.starts_with("/api/ingest/")
@@ -666,6 +667,29 @@ mod tests {
             extract_oidc_tenant(&slug_first, None).as_deref(),
             Some("primary-slug")
         );
-        assert_eq!(extract_oidc_tenant(&slug_first, Some("missing")), None);
+        assert_eq!(
+            extract_oidc_tenant(&slug_first, Some("missing")),
+            None
+        );
+    }
+
+    #[test]
+    fn required_role_aligns_gateway_policy_and_mwl_endpoints() {
+        assert_eq!(
+            required_role_for_request(&Method::GET, "/api/gateway/peers/PACS_A/policy"),
+            Role::Read
+        );
+        assert_eq!(
+            required_role_for_request(&Method::PUT, "/api/gateway/peers/PACS_A/policy"),
+            Role::Admin
+        );
+        assert_eq!(
+            required_role_for_request(&Method::DELETE, "/api/gateway/peers/PACS_A/policy"),
+            Role::Admin
+        );
+        assert_eq!(
+            required_role_for_request(&Method::POST, "/api/gateway/mwl/query"),
+            Role::Read
+        );
     }
 }
