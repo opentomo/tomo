@@ -4,6 +4,18 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.24.0] - 2026-12-22
+
+### Added
+- **Gateway Staging URI Prefix, Zero-PHI Series Webhook Summary & Hash Lookup (`#6`)**:
+  - Added `--staging-uri` / `STAGING_URI` to emit object-storage `manifest_claim_uri` values, zero-PHI series summaries on `study.assembled` webhooks, and `study_uid_sha256` lookup with staging-mode fallback on `/route` and `/prefetch`.
+- **Hot-Reloadable Calling-AE Allowlist, Multi-Called-AE & Durable Outbound Queue (`#7`)**:
+  - Added atomic `<data_dir>/calling_aes.json` `CallingAeRegistry` management, comma-separated Called-AE titles, and a durable WAL-backed outbound writeback queue with exponential backoff and dead-letter recovery.
+- **MWL `C-FIND` SCU & Per-Peer Egress Policies (`#8`)**:
+  - Added `src/mwl.rs` (`MODALITY_WORKLIST_FIND_UID` `1.2.840.10008.5.1.4.31`) `C-FIND` SCU helpers and durable per-peer outbound tag coercion and transfer-syntax transcoding policies.
+- **Tomo Branding, GitHub Pages Site & Community Health Polish (`#5`, `#9`)**:
+  - Added the Tomo icon suite, web favicon, GitHub Pages site, Apache-2.0 license fixes, and community health files (removing stale public `dicom-lance` references).
+
 ## [0.23.0] - 2026-12-20
 
 ### Added

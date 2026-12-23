@@ -481,7 +481,7 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache',
         },
-        body: 'event: connected\ndata: {"ok":true,"version":"0.23.0","topics":[]}\n\n',
+        body: 'event: connected\ndata: {"ok":true,"version":"0.24.0","topics":[]}\n\n',
       }),
     );
 
