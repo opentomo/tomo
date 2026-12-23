@@ -209,7 +209,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --register-lance-namespace Opt-in DirectoryNamespace __manifest table registration\n  \
                        --seed-on-start            Seed built-in CT/SR/SEG + MR phantoms on boot\n  \
                        --dimse-port <PORT>        Enable DIMSE SCP TCP listener (e.g. 11112)\n  \
-                       --dimse-ae-title <AE>      Local DIMSE AE Title (default: DICOMLANCE)\n  \
+                       --dimse-ae-title <AE[,AE]> Local DIMSE AE Title, or comma-separated Called AEs (default: DICOMLANCE)\n  \
                        --dimse-allowed-calling-ae <AE[,AE]> Allowlisted Calling AE Titles (repeatable)\n  \
                        --ingest-mode <MODE>       DIMSE ingest mode: lance, header_only, staging, or both\n  \
                        --spool-dir <PATH>         WAL study spool & staging directory\n  \
@@ -1173,10 +1173,25 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let validated_ae = if dimse_port.is_some() {
-        Some(validate_ae_title(&dimse_ae_title)?)
+    let (validated_ae, additional_called_aes) = if dimse_port.is_some() {
+        let mut iter = dimse_ae_title
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let primary_raw = iter
+            .next()
+            .ok_or("DIMSE AE title (--dimse-ae-title / DIMSE_AE_TITLE) must not be empty")?;
+        let primary = validate_ae_title(primary_raw)?;
+        let mut additional = BTreeSet::new();
+        for extra in iter {
+            let clean = validate_ae_title(extra)?;
+            if clean != primary {
+                additional.insert(clean);
+            }
+        }
+        (Some(primary), additional)
     } else {
-        None
+        (None, BTreeSet::new())
     };
 
     let dimse_tls = match (dimse_tls_cert, dimse_tls_key, dimse_tls_client_ca) {
@@ -1299,6 +1314,13 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
         .map_err(|e| format!("failed to initialize gateway peer registry: {e}"))?,
     );
+    let calling_ae_registry = Arc::new(
+        crate::peers::CallingAeRegistry::new(
+            allowed_calling_aes.clone().unwrap_or_default(),
+            store.local_root_dir().map(|p| p.join("calling_aes.json")),
+        )
+        .map_err(|e| format!("failed to initialize calling AE registry: {e}"))?,
+    );
 
     let server_config = ServerConfig {
         api_token,
@@ -1315,12 +1337,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         dimse_tls_enabled: dimse_tls.is_some(),
         dimse_mtls_enabled: dimse_tls.as_ref().is_some_and(|t| t.client_ca_path.is_some()),
         dimse_outbound_tls: dimse_outbound_tls.clone(),
-        dimse_allowed_calling_aes: allowed_calling_aes
-            .as_ref()
-            .map(|set| set.iter().cloned().collect())
-            .unwrap_or_default(),
+        dimse_allowed_calling_aes: calling_ae_registry.list_all(),
+        calling_ae_registry: Some(Arc::clone(&calling_ae_registry)),
         dimse_move_destinations: dimse_move_dests.clone(),
         peer_registry: Some(Arc::clone(&peer_registry)),
+        outbound_queue: None,
         ingest_mode,
         audit_log_path,
         webhooks: webhooks_cfg,
@@ -1438,8 +1459,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         let d_shutdown = shutdown_rx.clone();
         let d_cfg = DimseConfig {
             ae_title: ae.clone(),
+            additional_called_aes: additional_called_aes.clone(),
             strict_ae_title: dimse_strict_ae,
             allowed_calling_aes: allowed_calling_aes.clone(),
+            calling_ae_registry: Some(Arc::clone(&calling_ae_registry)),
             deid,
             move_destinations: dimse_move_dests.clone(),
             tls: dimse_tls.clone(),

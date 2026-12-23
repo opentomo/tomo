@@ -169,6 +169,86 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/gateway/calling-aes",
+        json!({
+            "put": op(
+                "Replace the durable runtime Calling AE allowlist without restarting the DIMSE SCP",
+                "admin",
+                &["Gateway"],
+                Some(json!({
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["calling_aes"],
+                                    "properties": {
+                                        "calling_aes": { "type": "array", "items": { "type": "string" } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/gateway/outbound",
+        json!({
+            "post": op(
+                "Enqueue a study or series for durable WAL-backed outbound STOW-RS or DIMSE C-STORE delivery",
+                "annotate",
+                &["Gateway"],
+                Some(json!({
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["study_uid"],
+                                    "properties": {
+                                        "study_uid": { "type": "string", "description": "Raw StudyInstanceUID or 64-char hex SHA-256 study digest" },
+                                        "series_uid": { "type": "string" },
+                                        "destination_ae": { "type": "string" },
+                                        "destination_url": { "type": "string" },
+                                        "bearer_token": { "type": "string", "description": "Ephemeral in-memory token; never persisted to disk" },
+                                        "idempotency_key": { "type": "string" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/gateway/outbound/status",
+        json!({ "get": op("Inspect durable WAL outbound writeback queue counts and recent zero-PHI jobs", "read", &["Gateway"], None) }),
+    );
+    add_path(
+        &mut paths,
+        "/api/gateway/outbound/{id}/retry",
+        json!({
+            "post": op(
+                "Re-queue a dead-lettered outbound writeback job back to pending for immediate retry",
+                "admin",
+                &["Gateway"],
+                Some(json!({
+                    "parameters": [
+                        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ]
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/audit",
         json!({
             "get": op(

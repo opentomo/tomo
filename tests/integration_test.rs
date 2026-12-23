@@ -13719,3 +13719,420 @@ async fn staging_mode_route_by_study_uid_sha256_routes_to_stow() {
     stow_task.abort();
     spooler.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn hot_reload_calling_ae_allowlist_updates_live_dimse_scp() {
+    use std::collections::BTreeSet;
+    use tokio::net::TcpListener;
+
+    let tmp = TempDir::new().unwrap();
+    let lake_dir = tmp.path().join("lake");
+    let persist_path = tmp.path().join("calling_aes.json");
+
+    let store = Arc::new(DicomLanceStore::new(&lake_dir));
+    let metrics = Arc::new(AppMetrics::new());
+    let jobs = Arc::new(dicom_lance::jobs::JobManager::new());
+    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
+    let webhooks = Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
+        Vec::new(),
+        Arc::clone(&metrics),
+    ));
+
+    let calling_aes = Arc::new(
+        dicom_lance::peers::CallingAeRegistry::new(BTreeSet::new(), Some(persist_path)).unwrap(),
+    );
+    calling_aes
+        .replace_runtime(&["ALLOWED_CT".to_string()])
+        .unwrap();
+
+    let mut additional_called = BTreeSet::new();
+    additional_called.insert("TOMO_ALT".to_string());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dimse_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let dimse_cfg = DimseConfig {
+        ae_title: "TOMO_GW".to_string(),
+        additional_called_aes: additional_called,
+        strict_ae_title: true,
+        calling_ae_registry: Some(Arc::clone(&calling_aes)),
+        ..DimseConfig::default()
+    };
+    let scp_task = tokio::spawn(dicom_lance::dimse::serve_dimse_scp_with_audit_and_shutdown(
+        listener,
+        Arc::clone(&store),
+        dimse_cfg,
+        Arc::clone(&metrics),
+        Arc::clone(&audit),
+        shutdown_rx,
+    ));
+
+    // Primary and secondary Called AEs accept ALLOWED_CT; unknown Called AE is rejected.
+    let ok_primary = dicom_lance::dimse::send_c_echo(dimse_addr, "ALLOWED_CT", "TOMO_GW")
+        .await
+        .unwrap();
+    assert_eq!(ok_primary, dicom_lance::dimse::DIMSE_STATUS_SUCCESS);
+
+    let ok_secondary = dicom_lance::dimse::send_c_echo(dimse_addr, "ALLOWED_CT", "TOMO_ALT")
+        .await
+        .unwrap();
+    assert_eq!(ok_secondary, dicom_lance::dimse::DIMSE_STATUS_SUCCESS);
+
+    assert!(
+        dicom_lance::dimse::send_c_echo(dimse_addr, "ALLOWED_CT", "WRONG_AE")
+            .await
+            .is_err()
+    );
+
+    // NEW_CT is initially rejected by the allowlist.
+    assert!(
+        dicom_lance::dimse::send_c_echo(dimse_addr, "NEW_CT", "TOMO_GW")
+            .await
+            .is_err()
+    );
+
+    let cfg = ServerConfig {
+        dimse_ae_title: Some("TOMO_GW".to_string()),
+        dimse_port: Some(dimse_addr.port()),
+        dimse_strict_ae: true,
+        calling_ae_registry: Some(Arc::clone(&calling_aes)),
+        ..ServerConfig::default()
+    };
+    let app = dicom_lance::api::build_router_with_gateway_services(
+        store, None, cfg, metrics, jobs, audit, webhooks, None,
+    );
+
+    // Hot-reload allowlist over HTTP.
+    let put_req = Request::builder()
+        .method("PUT")
+        .uri("/api/gateway/calling-aes")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "calling_aes": ["ALLOWED_CT", "NEW_CT"],
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let put_resp = app.clone().oneshot(put_req).await.unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+    let put_body = put_resp.into_body().collect().await.unwrap().to_bytes();
+    let put_json: serde_json::Value = serde_json::from_slice(&put_body).unwrap();
+    assert_eq!(put_json["enforced"], true);
+    assert_eq!(
+        put_json["allowed_calling_aes"],
+        serde_json::json!(["ALLOWED_CT", "NEW_CT"])
+    );
+
+    // Live DIMSE SCP immediately accepts NEW_CT without restart.
+    let ok_new = dicom_lance::dimse::send_c_echo(dimse_addr, "NEW_CT", "TOMO_GW")
+        .await
+        .unwrap();
+    assert_eq!(ok_new, dicom_lance::dimse::DIMSE_STATUS_SUCCESS);
+
+    // Gateway status reports the updated allowlist.
+    let status_req = Request::builder()
+        .method("GET")
+        .uri("/api/gateway/status")
+        .body(Body::empty())
+        .unwrap();
+    let status_resp = app.oneshot(status_req).await.unwrap();
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let status_body = status_resp.into_body().collect().await.unwrap().to_bytes();
+    let status_json: serde_json::Value = serde_json::from_slice(&status_body).unwrap();
+    assert_eq!(
+        status_json["dimse_allowed_calling_aes"],
+        serde_json::json!(["ALLOWED_CT", "NEW_CT"])
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = scp_task.await;
+}
+
+#[tokio::test]
+async fn outbound_queue_dead_letters_and_recovers_on_manual_retry() {
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    let tmp = TempDir::new().unwrap();
+    let lake_dir = tmp.path().join("lake");
+    let spool_dir = tmp.path().join("spool");
+    let queue_dir = tmp.path().join("outbound");
+    let phantom_dir = tmp.path().join("phantoms");
+
+    let store = Arc::new(DicomLanceStore::new(&lake_dir));
+    let metrics = Arc::new(AppMetrics::new());
+    let jobs = Arc::new(dicom_lance::jobs::JobManager::new());
+    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
+    let webhooks = Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
+        Vec::new(),
+        Arc::clone(&metrics),
+    ));
+
+    let healthy = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let healthy_srv = Arc::clone(&healthy);
+    let hits_srv = Arc::clone(&hits);
+    let stow_app = Router::new().route(
+        "/studies",
+        post(move |_body: axum::body::Bytes| {
+            let ok = Arc::clone(&healthy_srv);
+            let h = Arc::clone(&hits_srv);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                if ok.load(Ordering::SeqCst) {
+                    (StatusCode::OK, Json(serde_json::json!({})))
+                } else {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({"error": "upstream unavailable"})),
+                    )
+                }
+            }
+        }),
+    );
+    let stow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stow_addr = stow_listener.local_addr().unwrap();
+    let stow_task = tokio::spawn(async move {
+        let _ = axum::serve(stow_listener, stow_app).await;
+    });
+
+    let spooler = dicom_lance::spool::StudySpooler::open(
+        dicom_lance::spool::SpoolConfig {
+            spool_dir,
+            staging_uri: Some("storage://example-bucket/staging".to_string()),
+            ingest_mode: dicom_lance::spool::IngestMode::Staging,
+            grace_ms: 60_000,
+            idle_debounce_ms: 60_000,
+            max_study_wait_ms: 120_000,
+            scan_interval_ms: 60_000,
+            deid: None,
+            max_history_entries: 16,
+            max_inflight_bytes: 64 * 1024 * 1024,
+        },
+        None,
+        Some(Arc::clone(&webhooks)),
+        Some(Arc::clone(&metrics)),
+    )
+    .unwrap();
+
+    let phantom_files = dicom_lance::phantom::generate_phantom_dicom_files(&phantom_dir).unwrap();
+    let ct_file = phantom_files
+        .into_iter()
+        .find(|p| p.to_string_lossy().contains("ct") && p.extension().is_some_and(|e| e == "dcm"))
+        .expect("phantom ct dcm");
+    let raw_ct = bytes::Bytes::from(std::fs::read(&ct_file).unwrap());
+    let obj = dicom_object::open_file(&ct_file).unwrap();
+    let study_uid = obj
+        .element(dicom_dictionary_std::tags::STUDY_INSTANCE_UID)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .trim()
+        .to_string();
+    let sop_uid = obj
+        .element(dicom_dictionary_std::tags::SOP_INSTANCE_UID)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .trim()
+        .to_string();
+    let sop_class = obj
+        .element(dicom_dictionary_std::tags::SOP_CLASS_UID)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .trim()
+        .to_string();
+    let study_hash = dicom_lance::spool::sha256_hex(&study_uid);
+
+    spooler
+        .accept_sop(dicom_lance::spool::SopEnvelope {
+            sop_class_uid: sop_class,
+            sop_instance_uid: sop_uid,
+            transfer_syntax_uid: "1.2.840.10008.1.2.1".to_string(),
+            study_instance_uid: None,
+            series_instance_uid: None,
+            calling_ae: Some("CT_01".to_string()),
+            called_ae: Some("TOMO_GW".to_string()),
+            association_id: Some(1),
+            payload: dicom_lance::spool::SpoolPayload::Part10Bytes(raw_ct),
+        })
+        .await
+        .unwrap();
+    assert_eq!(spooler.flush_all().await.unwrap().len(), 1);
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let queue = dicom_lance::outbound_queue::OutboundQueue::open(
+        dicom_lance::outbound_queue::OutboundQueueConfig {
+            queue_dir,
+            max_attempts: 2,
+            base_backoff_ms: 10,
+            max_backoff_ms: 20,
+            scan_interval_ms: 30,
+            max_history_entries: 16,
+        },
+        "TOMO_GW".to_string(),
+        None,
+        Some(Arc::clone(&metrics)),
+        shutdown_rx,
+    )
+    .unwrap();
+
+    let cfg = ServerConfig {
+        ingest_mode: dicom_lance::spool::IngestMode::Staging,
+        dimse_ae_title: Some("TOMO_GW".to_string()),
+        outbound_queue: Some(Arc::clone(&queue)),
+        ..ServerConfig::default()
+    };
+    let app = dicom_lance::api::build_router_with_gateway_services(
+        store,
+        None,
+        cfg,
+        metrics,
+        jobs,
+        audit,
+        webhooks,
+        Some(Arc::clone(&spooler)),
+    );
+
+    let enqueue_body = serde_json::json!({
+        "study_uid": study_hash,
+        "destination_ae": "PARTNER_STOW",
+        "destination_url": format!("http://{stow_addr}/studies"),
+        "idempotency_key": "wb-1",
+    })
+    .to_string();
+    let enq_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/gateway/outbound")
+                .header("content-type", "application/json")
+                .body(Body::from(enqueue_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(enq_resp.status(), StatusCode::ACCEPTED);
+    let enq_json: serde_json::Value = serde_json::from_slice(
+        &enq_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(enq_json["deduplicated"], false);
+    let job_id = enq_json["job"]["job_id"].as_str().unwrap().to_string();
+
+    // Duplicate idempotency key returns 200 OK with deduplicated=true.
+    let dup_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/gateway/outbound")
+                .header("content-type", "application/json")
+                .body(Body::from(enqueue_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_resp.status(), StatusCode::OK);
+    let dup_json: serde_json::Value = serde_json::from_slice(
+        &dup_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(dup_json["deduplicated"], true);
+    assert_eq!(dup_json["job"]["job_id"], job_id);
+
+    // Wait for background worker to exhaust max_attempts=2 and dead-letter.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let snap = queue.status_snapshot().await;
+        if snap.dead_letter == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for dead_letter, status={snap:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // Flip upstream healthy and manually retry via HTTP.
+    healthy.store(true, Ordering::SeqCst);
+    let retry_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/gateway/outbound/{job_id}/retry"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry_resp.status(), StatusCode::OK);
+    let retry_json: serde_json::Value = serde_json::from_slice(
+        &retry_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(retry_json["state"], "pending");
+
+    let deliver_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let status_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/gateway/outbound/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_json: serde_json::Value = serde_json::from_slice(
+            &status_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        if status_json["delivered"].as_u64() == Some(1) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deliver_deadline,
+            "timed out waiting for delivered, status={status_json}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(hits.load(Ordering::SeqCst) >= 3);
+
+    let metrics_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let metrics_text = String::from_utf8(
+        metrics_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_text.contains("dicom_lance_outbound_retry_queue_depth 0"));
+    assert!(metrics_text.contains("dicom_lance_outbound_deliveries_total{outcome=\"delivered\"} 1"));
+
+    let _ = shutdown_tx.send(true);
+    stow_task.abort();
+    spooler.shutdown().await.unwrap();
+}

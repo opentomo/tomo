@@ -123,8 +123,10 @@ pub struct DimseOutboundTlsConfig {
 #[derive(Debug, Clone)]
 pub struct DimseConfig {
     pub ae_title: String,
+    pub additional_called_aes: BTreeSet<String>,
     pub strict_ae_title: bool,
     pub allowed_calling_aes: Option<BTreeSet<String>>,
+    pub calling_ae_registry: Option<Arc<crate::peers::CallingAeRegistry>>,
     pub max_pdu_length: u32,
     pub max_dataset_bytes: usize,
     pub max_concurrent_associations: usize,
@@ -143,8 +145,10 @@ impl Default for DimseConfig {
     fn default() -> Self {
         Self {
             ae_title: "DICOMLANCE".to_string(),
+            additional_called_aes: BTreeSet::new(),
             strict_ae_title: false,
             allowed_calling_aes: None,
+            calling_ae_registry: None,
             max_pdu_length: 65_536,
             max_dataset_bytes: 256 * 1024 * 1024,
             max_concurrent_associations: 16,
@@ -2926,7 +2930,13 @@ async fn handle_association<S: AsyncRead + AsyncWrite + Unpin + Send>(
     }
     let rq = parse_associate_rq(&rq_pdu.payload)?;
     let local_ae = validate_ae_title(&config.ae_title)?;
-    if config.strict_ae_title && rq.called_ae != local_ae {
+    let called_norm = rq.called_ae.trim();
+    let called_ok = called_norm == local_ae
+        || config
+            .additional_called_aes
+            .iter()
+            .any(|ae| ae.trim() == called_norm);
+    if config.strict_ae_title && !called_ok {
         metrics.record_dimse_rejected();
         audit_dimse_association(peer, &rq.calling_ae, &rq.called_ae, "rejected");
         audit.record(
@@ -2947,30 +2957,35 @@ async fn handle_association<S: AsyncRead + AsyncWrite + Unpin + Send>(
             reason: 7,
         });
     }
-    if let Some(ref allowed) = config.allowed_calling_aes {
+    let calling_allowed = if let Some(ref registry) = config.calling_ae_registry {
+        registry.is_allowed(&rq.calling_ae)
+    } else if let Some(ref allowed) = config.allowed_calling_aes {
         let calling_norm = rq.calling_ae.trim();
-        if !allowed.iter().any(|ae| ae.trim() == calling_norm) {
-            metrics.record_dimse_rejected();
-            audit_dimse_association(peer, &rq.calling_ae, &rq.called_ae, "rejected");
-            audit.record(
-                "dimse_association",
-                "rejected",
-                None,
-                serde_json::json!({
-                    "peer": peer.to_string(),
-                    "calling_ae": rq.calling_ae,
-                    "called_ae": rq.called_ae,
-                    "reason": "calling_ae_not_recognized",
-                }),
-            );
-            let rj = encode_associate_rj(1, 1, 3);
-            write_pdu(&mut stream, PDU_ASSOCIATE_RJ, &rj).await?;
-            return Err(DimseError::Rejected {
-                result: 1,
-                diag_source: 1,
-                reason: 3,
-            });
-        }
+        allowed.iter().any(|ae| ae.trim() == calling_norm)
+    } else {
+        true
+    };
+    if !calling_allowed {
+        metrics.record_dimse_rejected();
+        audit_dimse_association(peer, &rq.calling_ae, &rq.called_ae, "rejected");
+        audit.record(
+            "dimse_association",
+            "rejected",
+            None,
+            serde_json::json!({
+                "peer": peer.to_string(),
+                "calling_ae": rq.calling_ae,
+                "called_ae": rq.called_ae,
+                "reason": "calling_ae_not_recognized",
+            }),
+        );
+        let rj = encode_associate_rj(1, 1, 3);
+        write_pdu(&mut stream, PDU_ASSOCIATE_RJ, &rj).await?;
+        return Err(DimseError::Rejected {
+            result: 1,
+            diag_source: 1,
+            reason: 3,
+        });
     }
 
     let accepted = negotiate_presentation_contexts(&rq.presentation_contexts);

@@ -274,6 +274,7 @@ pub struct GatewayMetricsSnapshot {
     pub stow_pushes_total: u64,
     pub prefetch_runs_total: u64,
     pub prefetch_priors_moved_total: u64,
+    pub outbound_retry_queue_depth: i64,
 }
 
 #[derive(Debug)]
@@ -319,6 +320,8 @@ pub struct AppMetrics {
     prefetch_priors_moved_total: AtomicU64,
     gateway_peer_tests_total: RwLock<BTreeMap<(String, &'static str), u64>>,
     spool_manual_flushes_total: AtomicU64,
+    outbound_retry_queue_depth: AtomicI64,
+    outbound_deliveries_total: RwLock<BTreeMap<&'static str, u64>>,
 }
 
 impl Default for AppMetrics {
@@ -376,6 +379,8 @@ impl AppMetrics {
             prefetch_priors_moved_total: AtomicU64::new(0),
             gateway_peer_tests_total: RwLock::new(BTreeMap::new()),
             spool_manual_flushes_total: AtomicU64::new(0),
+            outbound_retry_queue_depth: AtomicI64::new(0),
+            outbound_deliveries_total: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -583,6 +588,17 @@ impl AppMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn set_outbound_retry_queue_depth(&self, depth: usize) {
+        self.outbound_retry_queue_depth
+            .store(depth as i64, Ordering::Relaxed);
+    }
+
+    pub fn record_outbound_delivery(&self, outcome: &'static str) {
+        if let Ok(mut map) = self.outbound_deliveries_total.write() {
+            *map.entry(outcome).or_insert(0) += 1;
+        }
+    }
+
     /// Returns a live snapshot of DIMSE, routing, STOW-RS, and prefetch counters.
     pub fn gateway_snapshot(&self) -> GatewayMetricsSnapshot {
         let study_routes_total = self
@@ -608,6 +624,10 @@ impl AppMetrics {
             stow_pushes_total,
             prefetch_runs_total,
             prefetch_priors_moved_total: self.prefetch_priors_moved_total.load(Ordering::Relaxed),
+            outbound_retry_queue_depth: self
+                .outbound_retry_queue_depth
+                .load(Ordering::Relaxed)
+                .max(0),
         }
     }
 
@@ -1145,6 +1165,33 @@ impl AppMetrics {
             "dicom_lance_prefetch_priors_moved_total {}",
             self.prefetch_priors_moved_total.load(Ordering::Relaxed)
         );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_outbound_retry_queue_depth Pending and retrying jobs currently in the durable outbound writeback queue."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_outbound_retry_queue_depth gauge");
+        let _ = writeln!(
+            out,
+            "dicom_lance_outbound_retry_queue_depth {}",
+            self.outbound_retry_queue_depth
+                .load(Ordering::Relaxed)
+                .max(0)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_outbound_deliveries_total Total outbound writeback queue delivery attempts by outcome."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_outbound_deliveries_total counter");
+        if let Ok(map) = self.outbound_deliveries_total.read() {
+            for (outcome, count) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "dicom_lance_outbound_deliveries_total{{outcome=\"{outcome}\"}} {count}"
+                );
+            }
+        }
 
         if let Some(st) = stats {
             let _ = writeln!(

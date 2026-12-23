@@ -6,6 +6,7 @@ use crate::dimse::{parse_move_destination_uri, validate_ae_title};
 use crate::stow_client::{is_stow_destination_uri, parse_stow_destination_uri};
 
 pub const MAX_RUNTIME_GATEWAY_PEERS: usize = 64;
+pub const MAX_RUNTIME_CALLING_AES: usize = 256;
 
 #[derive(Debug, thiserror::Error)]
 pub enum GatewayPeerError {
@@ -202,6 +203,180 @@ impl GatewayPeerRegistry {
     }
 }
 
+/// Shared registry combining immutable static CLI/env calling AEs with hot-reloadable
+/// runtime calling AEs persisted to `<data_dir>/calling_aes.json`.
+///
+/// When both static and runtime sets are empty, calling-AE enforcement is disabled (allow all).
+#[derive(Debug)]
+pub struct CallingAeRegistry {
+    static_aes: BTreeSet<String>,
+    runtime_aes: RwLock<BTreeSet<String>>,
+    persist_path: Option<PathBuf>,
+}
+
+impl CallingAeRegistry {
+    pub fn new(
+        static_aes: BTreeSet<String>,
+        persist_path: Option<PathBuf>,
+    ) -> Result<Self, GatewayPeerError> {
+        let mut normalized_static = BTreeSet::new();
+        for raw in &static_aes {
+            let clean = validate_ae_title(raw)
+                .map_err(|e| GatewayPeerError::Invalid(format!("invalid static calling AE: {e}")))?;
+            normalized_static.insert(clean);
+        }
+
+        let mut initial_runtime = BTreeSet::new();
+        if let Some(path) = persist_path.as_deref() {
+            if path.exists() {
+                let raw = std::fs::read_to_string(path).map_err(|e| {
+                    GatewayPeerError::Invalid(format!(
+                        "failed reading persisted calling AEs {}: {e}",
+                        path.display()
+                    ))
+                })?;
+                if !raw.trim().is_empty() {
+                    let loaded: Vec<String> = serde_json::from_str(&raw).map_err(|e| {
+                        GatewayPeerError::Invalid(format!(
+                            "invalid JSON in calling AEs {}: {e}",
+                            path.display()
+                        ))
+                    })?;
+                    for ae in loaded {
+                        let clean = validate_ae_title(&ae).map_err(|e| {
+                            GatewayPeerError::Invalid(format!(
+                                "invalid persisted calling AE {ae:?}: {e}"
+                            ))
+                        })?;
+                        if !normalized_static.contains(&clean) {
+                            initial_runtime.insert(clean);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            static_aes: normalized_static,
+            runtime_aes: RwLock::new(initial_runtime),
+            persist_path,
+        })
+    }
+
+    pub fn is_enforced(&self) -> bool {
+        if !self.static_aes.is_empty() {
+            return true;
+        }
+        self.runtime_aes
+            .read()
+            .map(|set| !set.is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn is_allowed(&self, calling_ae: &str) -> bool {
+        let norm = calling_ae.trim();
+        if !self.static_aes.is_empty() {
+            if self.static_aes.contains(norm) {
+                return true;
+            }
+            return self
+                .runtime_aes
+                .read()
+                .map(|set| set.contains(norm))
+                .unwrap_or(false);
+        }
+        match self.runtime_aes.read() {
+            Ok(set) if set.is_empty() => true,
+            Ok(set) => set.contains(norm),
+            Err(_) => false,
+        }
+    }
+
+    pub fn list_all(&self) -> Vec<String> {
+        let mut merged = self.static_aes.clone();
+        if let Ok(set) = self.runtime_aes.read() {
+            merged.extend(set.iter().cloned());
+        }
+        merged.into_iter().collect()
+    }
+
+    pub fn list_static(&self) -> Vec<String> {
+        self.static_aes.iter().cloned().collect()
+    }
+
+    pub fn list_runtime(&self) -> Vec<String> {
+        self.runtime_aes
+            .read()
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        let runtime_len = self.runtime_aes.read().map(|set| set.len()).unwrap_or(0);
+        (self.static_aes.len(), runtime_len)
+    }
+
+    pub fn replace_runtime(&self, aes: &[String]) -> Result<Vec<String>, GatewayPeerError> {
+        let mut next = BTreeSet::new();
+        for raw in aes {
+            let clean = validate_ae_title(raw).map_err(|e| {
+                GatewayPeerError::Invalid(format!("invalid calling AE title {raw:?}: {e}"))
+            })?;
+            if !self.static_aes.contains(&clean) {
+                next.insert(clean);
+            }
+        }
+        if next.len() > MAX_RUNTIME_CALLING_AES {
+            return Err(GatewayPeerError::Invalid(format!(
+                "maximum number of runtime calling AEs ({MAX_RUNTIME_CALLING_AES}) exceeded"
+            )));
+        }
+
+        let mut guard = self.runtime_aes.write().map_err(|_| {
+            GatewayPeerError::Invalid("calling AE registry lock poisoned".to_string())
+        })?;
+        self.persist_locked(&next)?;
+        *guard = next;
+        let mut merged = self.static_aes.clone();
+        merged.extend(guard.iter().cloned());
+        Ok(merged.into_iter().collect())
+    }
+
+    fn persist_locked(&self, set: &BTreeSet<String>) -> Result<(), GatewayPeerError> {
+        let Some(path) = self.persist_path.as_deref() else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    GatewayPeerError::Invalid(format!(
+                        "failed creating calling AEs directory {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+        let sorted: Vec<&String> = set.iter().collect();
+        let tmp_path = path.with_extension("json.tmp");
+        let serialized = serde_json::to_vec_pretty(&sorted).map_err(|e| {
+            GatewayPeerError::Invalid(format!("failed serializing calling AEs: {e}"))
+        })?;
+        std::fs::write(&tmp_path, serialized).map_err(|e| {
+            GatewayPeerError::Invalid(format!(
+                "failed writing temporary calling AEs file {}: {e}",
+                tmp_path.display()
+            ))
+        })?;
+        std::fs::rename(&tmp_path, path).map_err(|e| {
+            GatewayPeerError::Invalid(format!(
+                "failed replacing calling AEs file {}: {e}",
+                path.display()
+            ))
+        })?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,5 +466,57 @@ mod tests {
         // Updating an existing peer still succeeds at capacity.
         reg.upsert_runtime("PEER_00", "10.0.0.2:104").unwrap();
         assert_eq!(reg.get("PEER_00").as_deref(), Some("10.0.0.2:104"));
+    }
+
+    #[test]
+    fn calling_ae_registry_hot_reloads_persists_and_enforces_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("calling_aes.json");
+
+        // Empty registry does not enforce allowlist.
+        let empty = CallingAeRegistry::new(BTreeSet::new(), Some(path.clone())).unwrap();
+        assert!(!empty.is_enforced());
+        assert!(empty.is_allowed("ANY_SCU"));
+        assert_eq!(empty.counts(), (0, 0));
+
+        // Adding runtime AEs turns on enforcement and persists across restart.
+        let merged = empty
+            .replace_runtime(&["CT_01".to_string(), "MR_01".to_string()])
+            .unwrap();
+        assert_eq!(merged, vec!["CT_01", "MR_01"]);
+        assert!(empty.is_enforced());
+        assert!(empty.is_allowed("CT_01"));
+        assert!(!empty.is_allowed("UNKNOWN_SCU"));
+        assert_eq!(empty.counts(), (0, 2));
+
+        // Static AEs always remain allowed even if omitted from replace_runtime.
+        let mut static_set = BTreeSet::new();
+        static_set.insert("PACS_A".to_string());
+        let reloaded = CallingAeRegistry::new(static_set.clone(), Some(path.clone())).unwrap();
+        assert_eq!(reloaded.list_all(), vec!["CT_01", "MR_01", "PACS_A"]);
+        assert_eq!(reloaded.counts(), (1, 2));
+
+        let replaced = reloaded
+            .replace_runtime(&["MR_01".to_string(), "PACS_A".to_string()])
+            .unwrap();
+        assert_eq!(replaced, vec!["MR_01", "PACS_A"]);
+        assert!(reloaded.is_allowed("PACS_A"));
+        assert!(reloaded.is_allowed("MR_01"));
+        assert!(!reloaded.is_allowed("CT_01"));
+        assert_eq!(reloaded.counts(), (1, 1));
+
+        // Invalid AE and overflow cap are rejected without clobbering existing list.
+        assert!(matches!(
+            reloaded.replace_runtime(&["INVALID_AE_TITLE_OVER_16".to_string()]),
+            Err(GatewayPeerError::Invalid(_))
+        ));
+        let too_many: Vec<String> = (0..=MAX_RUNTIME_CALLING_AES)
+            .map(|i| format!("AE_{i:04}"))
+            .collect();
+        assert!(matches!(
+            reloaded.replace_runtime(&too_many),
+            Err(GatewayPeerError::Invalid(_))
+        ));
+        assert!(reloaded.is_allowed("MR_01"));
     }
 }

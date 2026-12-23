@@ -121,8 +121,10 @@ pub fn required_role_for_request(method: &Method, path: &str) -> Role {
         || path == "/api/webhooks"
         || path.starts_with("/api/webhooks/")
         || path == "/api/gateway/spool/flush"
+        || path == "/api/gateway/calling-aes"
         || path == "/api/gateway/peers"
         || path.starts_with("/api/gateway/peers/")
+        || (path.starts_with("/api/gateway/outbound/") && path.ends_with("/retry"))
         || path.starts_with("/api/maintenance/")
         || path.starts_with("/api/ingest/")
         || path == "/api/cache/invalidate"
@@ -134,6 +136,7 @@ pub fn required_role_for_request(method: &Method, path: &str) -> Role {
 
     if path == "/api/tags/bulk"
         || (*method == Method::POST && path == "/api/sql/saved")
+        || (*method == Method::POST && path == "/api/gateway/outbound")
         || (path.starts_with("/api/studies/")
             && (path.ends_with("/tags")
                 || path.ends_with("/measurements/sr")

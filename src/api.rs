@@ -135,8 +135,10 @@ pub struct ServerConfig {
     pub dimse_mtls_enabled: bool,
     pub dimse_outbound_tls: Option<crate::dimse::DimseOutboundTlsConfig>,
     pub dimse_allowed_calling_aes: Vec<String>,
+    pub calling_ae_registry: Option<Arc<crate::peers::CallingAeRegistry>>,
     pub dimse_move_destinations: BTreeMap<String, String>,
     pub peer_registry: Option<Arc<crate::peers::GatewayPeerRegistry>>,
+    pub outbound_queue: Option<Arc<crate::outbound_queue::OutboundQueue>>,
     pub ingest_mode: crate::spool::IngestMode,
     pub audit_log_path: Option<PathBuf>,
     pub webhooks: Vec<WebhookTargetConfig>,
@@ -184,8 +186,10 @@ impl Default for ServerConfig {
             dimse_mtls_enabled: false,
             dimse_outbound_tls: None,
             dimse_allowed_calling_aes: Vec::new(),
+            calling_ae_registry: None,
             dimse_move_destinations: BTreeMap::new(),
             peer_registry: None,
+            outbound_queue: None,
             ingest_mode: crate::spool::IngestMode::Lance,
             audit_log_path: None,
             webhooks: Vec::new(),
@@ -213,6 +217,9 @@ pub struct AppState {
     pub prefetched_study_uids: Arc<std::sync::RwLock<BTreeSet<String>>>,
     pub spooler: Option<Arc<crate::spool::StudySpooler>>,
     pub peers: Arc<crate::peers::GatewayPeerRegistry>,
+    pub calling_aes: Arc<crate::peers::CallingAeRegistry>,
+    pub outbound_queue: Option<Arc<crate::outbound_queue::OutboundQueue>>,
+    _outbound_shutdown: Option<Arc<tokio::sync::watch::Sender<bool>>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -266,6 +273,20 @@ impl From<crate::peers::GatewayPeerError> for ApiError {
             crate::peers::GatewayPeerError::Conflict(msg) => Self::Conflict(msg),
             crate::peers::GatewayPeerError::NotFound(msg) => Self::NotFound(msg),
             crate::peers::GatewayPeerError::TooManyPeers => Self::BadRequest(err.to_string()),
+        }
+    }
+}
+
+impl From<crate::outbound_queue::OutboundQueueError> for ApiError {
+    fn from(err: crate::outbound_queue::OutboundQueueError) -> Self {
+        match err {
+            crate::outbound_queue::OutboundQueueError::Invalid(msg) => Self::BadRequest(msg),
+            crate::outbound_queue::OutboundQueueError::Conflict(msg) => Self::Conflict(msg),
+            crate::outbound_queue::OutboundQueueError::NotFound(msg) => Self::NotFound(msg),
+            crate::outbound_queue::OutboundQueueError::Io(e) => Self::Io(e),
+            crate::outbound_queue::OutboundQueueError::Json(e) => {
+                Self::Io(std::io::Error::other(e.to_string()))
+            }
         }
     }
 }
@@ -802,6 +823,47 @@ pub fn build_router_with_gateway_services(
             .expect("in-memory GatewayPeerRegistry never fails initialization"),
         )
     });
+    let calling_aes = config_arc.calling_ae_registry.clone().unwrap_or_else(|| {
+        let static_set: BTreeSet<String> = config_arc
+            .dimse_allowed_calling_aes
+            .iter()
+            .cloned()
+            .collect();
+        Arc::new(
+            crate::peers::CallingAeRegistry::new(static_set, None)
+                .unwrap_or_else(|e| panic!("failed to initialize CallingAeRegistry: {e}")),
+        )
+    });
+    let (outbound_queue, outbound_shutdown) = if let Some(existing) =
+        config_arc.outbound_queue.clone()
+    {
+        (Some(existing), None)
+    } else if let Some(queue_dir) = spooler
+        .as_ref()
+        .map(|s| s.spool_dir().join("outbound"))
+        .or_else(|| store.local_root_dir().map(|p| p.join("outbound")))
+    {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let local_ae = config_arc
+            .dimse_ae_title
+            .as_deref()
+            .unwrap_or("DICOMLANCE")
+            .to_string();
+        let q = crate::outbound_queue::OutboundQueue::open(
+            crate::outbound_queue::OutboundQueueConfig {
+                queue_dir,
+                ..crate::outbound_queue::OutboundQueueConfig::default()
+            },
+            local_ae,
+            config_arc.dimse_outbound_tls.clone(),
+            Some(Arc::clone(&metrics)),
+            rx,
+        )
+        .unwrap_or_else(|e| panic!("failed to initialize outbound writeback queue: {e}"));
+        (Some(q), Some(Arc::new(tx)))
+    } else {
+        (None, None)
+    };
     let state = AppState {
         store,
         config: config_arc,
@@ -816,6 +878,9 @@ pub fn build_router_with_gateway_services(
         prefetched_study_uids: Arc::new(std::sync::RwLock::new(BTreeSet::new())),
         spooler,
         peers,
+        calling_aes,
+        outbound_queue,
+        _outbound_shutdown: outbound_shutdown,
     };
 
     let protected_router = Router::new()
@@ -824,9 +889,13 @@ pub fn build_router_with_gateway_services(
         .route("/api/openapi.json", get(get_openapi))
         .route("/api/stats", get(get_stats))
         .route("/api/gateway/status", get(get_gateway_status))
+        .route("/api/gateway/calling-aes", axum::routing::put(replace_gateway_calling_aes))
         .route("/api/gateway/peers", post(register_gateway_peer))
         .route("/api/gateway/peers/{ae}", delete(delete_gateway_peer))
         .route("/api/gateway/peers/{ae}/test", post(test_gateway_peer))
+        .route("/api/gateway/outbound", post(enqueue_gateway_outbound))
+        .route("/api/gateway/outbound/status", get(get_gateway_outbound_status))
+        .route("/api/gateway/outbound/{id}/retry", post(retry_gateway_outbound_job))
         .route("/api/gateway/spool/flush", post(flush_gateway_spool))
         .route("/api/audit", get(get_audit))
         .route("/api/deid/preview", post(preview_deid))
@@ -1332,7 +1401,7 @@ async fn get_gateway_status(State(state): State<AppState>) -> Json<GatewayStatus
         dimse_tls_enabled: cfg.dimse_tls_enabled,
         dimse_mtls_enabled: cfg.dimse_mtls_enabled,
         dimse_outbound_tls_enabled: global_outbound_tls,
-        dimse_allowed_calling_aes: cfg.dimse_allowed_calling_aes.clone(),
+        dimse_allowed_calling_aes: state.calling_aes.list_all(),
         ingest_mode: cfg.ingest_mode,
         prefetch_enabled: cfg.prefetch.enabled,
         prefetch_source_ae: cfg.prefetch.source_ae.clone(),
@@ -1379,6 +1448,281 @@ pub struct GatewaySpoolFlushResponse {
 struct RegisterGatewayPeerRequest {
     ae_title: String,
     endpoint: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReplaceCallingAesRequest {
+    calling_aes: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReplaceCallingAesResponse {
+    static_calling_aes: Vec<String>,
+    runtime_calling_aes: Vec<String>,
+    allowed_calling_aes: Vec<String>,
+    enforced: bool,
+}
+
+async fn replace_gateway_calling_aes(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    Json(req): Json<ReplaceCallingAesRequest>,
+) -> Result<Json<ReplaceCallingAesResponse>, ApiError> {
+    let allowed_calling_aes = state.calling_aes.replace_runtime(&req.calling_aes)?;
+    let static_calling_aes = state.calling_aes.list_static();
+    let runtime_calling_aes = state.calling_aes.list_runtime();
+    let enforced = state.calling_aes.is_enforced();
+    state.events.publish(
+        "gateway.calling_aes_updated",
+        serde_json::json!({
+            "static_count": static_calling_aes.len(),
+            "runtime_count": runtime_calling_aes.len(),
+            "enforced": enforced,
+        }),
+    );
+    state.audit.record(
+        "gateway_calling_aes_updated",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "static_count": static_calling_aes.len(),
+            "runtime_count": runtime_calling_aes.len(),
+            "enforced": enforced,
+        }),
+    );
+    Ok(Json(ReplaceCallingAesResponse {
+        static_calling_aes,
+        runtime_calling_aes,
+        allowed_calling_aes,
+        enforced,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct EnqueueOutboundRequest {
+    study_uid: String,
+    #[serde(default)]
+    series_uid: Option<String>,
+    #[serde(default)]
+    destination_ae: String,
+    #[serde(default)]
+    destination_url: Option<String>,
+    #[serde(default)]
+    bearer_token: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct EnqueueOutboundResponse {
+    deduplicated: bool,
+    job: crate::outbound_queue::OutboundJobRecord,
+}
+
+async fn enqueue_gateway_outbound(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    Json(req): Json<EnqueueOutboundRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Some(queue) = state.outbound_queue.as_ref() else {
+        return Err(ApiError::BadRequest(
+            "outbound writeback queue is not configured on this server".to_string(),
+        ));
+    };
+
+    let raw_study = req.study_uid.trim();
+    if raw_study.is_empty() {
+        return Err(ApiError::BadRequest("study_uid must not be empty".to_string()));
+    }
+    let mut clean_study = raw_study.to_string();
+    validate_sql_literal(&clean_study, "study_instance_uid")?;
+    if let Some(spooler) = &state.spooler {
+        if let Some(resolved) = spooler.resolve_study_uid(&clean_study).await {
+            clean_study = resolved;
+        }
+    }
+    let clean_series = req
+        .series_uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if let Some(ref s_uid) = clean_series {
+        validate_sql_literal(s_uid, "series_instance_uid")?;
+    }
+
+    let explicit_url = req
+        .destination_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let dest_ae_raw = req.destination_ae.trim().to_string();
+
+    let (dest_label, destination_endpoint, transport) = if let Some(url_str) = explicit_url {
+        let parsed = parse_stow_destination_uri(&url_str).map_err(ApiError::BadRequest)?;
+        let label = if dest_ae_raw.is_empty() {
+            parsed.original.clone()
+        } else {
+            dest_ae_raw.clone()
+        };
+        (
+            label,
+            parsed.http_url,
+            crate::outbound_queue::OutboundTransport::StowRs,
+        )
+    } else if !dest_ae_raw.is_empty() {
+        let Some(target) = state.peers.get(&dest_ae_raw) else {
+            return Err(ApiError::BadRequest(format!(
+                "unknown or unconfigured move destination AE: {dest_ae_raw}"
+            )));
+        };
+        if is_stow_destination_uri(&target) {
+            let parsed = parse_stow_destination_uri(&target).map_err(ApiError::BadRequest)?;
+            (
+                dest_ae_raw.clone(),
+                parsed.http_url,
+                crate::outbound_queue::OutboundTransport::StowRs,
+            )
+        } else {
+            crate::dimse::parse_move_destination_uri(&target).map_err(|e| {
+                ApiError::BadRequest(format!("invalid move destination {dest_ae_raw}: {e}"))
+            })?;
+            (
+                dest_ae_raw.clone(),
+                target,
+                crate::outbound_queue::OutboundTransport::DimseCStore,
+            )
+        }
+    } else {
+        return Err(ApiError::BadRequest(
+            "either destination_ae or destination_url must be provided".to_string(),
+        ));
+    };
+
+    let lance_result = match state
+        .store
+        .resolve_instance_handles(&clean_study, clean_series.as_deref(), None)
+        .await
+    {
+        Ok(res) => Some(res),
+        Err(StoreError::NotFound(_)) if state.spooler.is_some() => None,
+        Err(err) => return Err(err.into()),
+    };
+    let part10_files: Vec<Vec<u8>> = if let Some((dataset, handles)) =
+        lance_result.filter(|(_, h)| !h.is_empty())
+    {
+        let mut files = Vec::with_capacity(handles.len());
+        for handle in &handles {
+            let input = DicomLanceStore::read_resolved_instance(&dataset, handle).await?;
+            let dcm_bytes = tokio::task::spawn_blocking(move || {
+                encode_reconstructed_part10(&input, Part10TransferSyntax::ExplicitVrLittleEndian)
+            })
+            .await
+            .map_err(|e| ApiError::BadRequest(e.to_string()))?
+            .map_err(ApiError::BadRequest)?;
+            files.push(dcm_bytes);
+        }
+        files
+    } else if let Some(spooler) = &state.spooler {
+        match spooler
+            .read_staged_part10_files(raw_study, clean_series.as_deref())
+            .await
+            .map_err(|e| {
+                ApiError::Io(std::io::Error::other(format!(
+                    "failed reading staged study files: {e}"
+                )))
+            })? {
+            Some((staged_study_uid, files)) if !files.is_empty() => {
+                clean_study = staged_study_uid;
+                files
+            }
+            _ => {
+                return Err(ApiError::NotFound(format!(
+                    "no instances found for study {clean_study}"
+                )));
+            }
+        }
+    } else {
+        return Err(ApiError::NotFound(format!(
+            "no instances found for study {clean_study}"
+        )));
+    };
+
+    let (job, deduplicated) = queue
+        .enqueue(crate::outbound_queue::EnqueueOutboundParams {
+            idempotency_key: req.idempotency_key,
+            study_instance_uid: clean_study,
+            series_instance_uid: clean_series,
+            destination_ae: dest_label,
+            destination_endpoint,
+            transport,
+            bearer_token: req.bearer_token,
+            part10_files,
+        })
+        .await?;
+
+    state.audit.record(
+        "gateway_outbound_enqueued",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "job_id": job.job_id,
+            "study_uid_sha256": job.study_uid_sha256,
+            "destination_ae": job.destination_ae,
+            "deduplicated": deduplicated,
+            "instance_count": job.instance_count,
+        }),
+    );
+
+    let status = if deduplicated {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok((status, Json(EnqueueOutboundResponse { deduplicated, job })))
+}
+
+async fn get_gateway_outbound_status(
+    State(state): State<AppState>,
+) -> Json<crate::outbound_queue::OutboundQueueStatus> {
+    let status = match state.outbound_queue.as_ref() {
+        Some(q) => q.status_snapshot().await,
+        None => crate::outbound_queue::OutboundQueueStatus {
+            enabled: false,
+            queue_dir: String::new(),
+            pending: 0,
+            retrying: 0,
+            delivered: 0,
+            dead_letter: 0,
+            recent_jobs: Vec::new(),
+        },
+    };
+    Json(status)
+}
+
+async fn retry_gateway_outbound_job(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath(job_id): AxumPath<String>,
+) -> Result<Json<crate::outbound_queue::OutboundJobRecord>, ApiError> {
+    let Some(queue) = state.outbound_queue.as_ref() else {
+        return Err(ApiError::BadRequest(
+            "outbound writeback queue is not configured on this server".to_string(),
+        ));
+    };
+    let job = queue.retry_job(&job_id).await?;
+    state.audit.record(
+        "gateway_outbound_retried",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "job_id": job.job_id,
+            "study_uid_sha256": job.study_uid_sha256,
+            "destination_ae": job.destination_ae,
+        }),
+    );
+    Ok(Json(job))
 }
 
 async fn register_gateway_peer(
