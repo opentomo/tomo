@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -132,6 +132,8 @@ struct OutboundQueueInner {
     jobs: BTreeMap<String, OutboundJobRecord>,
     /// Bearer tokens live strictly in memory for the lifetime of the process and are never persisted.
     ephemeral_tokens: HashMap<String, String>,
+    /// Job IDs currently undergoing delivery to prevent duplicate concurrent attempts.
+    in_flight: HashSet<String>,
 }
 
 /// Durable file-backed WAL queue for asynchronous outbound DICOM writebacks (STOW-RS and DIMSE C-STORE).
@@ -191,6 +193,7 @@ impl OutboundQueue {
             inner: Mutex::new(OutboundQueueInner {
                 jobs: loaded_jobs,
                 ephemeral_tokens: HashMap::new(),
+                in_flight: HashSet::new(),
             }),
         });
 
@@ -216,6 +219,23 @@ impl OutboundQueue {
         }
 
         Ok(queue)
+    }
+
+    /// Looks up an active (non-`dead_letter`) outbound job matching `idempotency_key`.
+    pub async fn find_idempotent(&self, idempotency_key: &str) -> Option<OutboundJobRecord> {
+        let key = idempotency_key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let guard = self.inner.lock().await;
+        guard
+            .jobs
+            .values()
+            .find(|j| {
+                j.idempotency_key.as_deref() == Some(key)
+                    && j.state != OutboundJobState::DeadLetter
+            })
+            .cloned()
     }
 
     /// Enqueues a durable outbound delivery job.
@@ -316,19 +336,54 @@ impl OutboundQueue {
         .await
         .map_err(|e| OutboundQueueError::Invalid(format!("outbound persist task failed: {e}")))??;
 
-        let depth = {
+        let (existing_opt, depth) = {
             let mut guard = self.inner.lock().await;
-            if let Some(tok) = params
-                .bearer_token
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty())
-            {
-                guard.ephemeral_tokens.insert(job_id.clone(), tok);
+            if let Some(ref key) = record.idempotency_key {
+                if let Some(existing) = guard
+                    .jobs
+                    .values()
+                    .find(|j| {
+                        j.idempotency_key.as_deref() == Some(key.as_str())
+                            && j.state != OutboundJobState::DeadLetter
+                    })
+                    .cloned()
+                {
+                    (Some(existing), count_active(&guard.jobs))
+                } else {
+                    if let Some(tok) = params
+                        .bearer_token
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                    {
+                        guard.ephemeral_tokens.insert(job_id.clone(), tok);
+                    }
+                    guard.jobs.insert(job_id.clone(), record.clone());
+                    self.prune_delivered_history(&mut guard.jobs);
+                    (None, count_active(&guard.jobs))
+                }
+            } else {
+                if let Some(tok) = params
+                    .bearer_token
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                {
+                    guard.ephemeral_tokens.insert(job_id.clone(), tok);
+                }
+                guard.jobs.insert(job_id.clone(), record.clone());
+                self.prune_delivered_history(&mut guard.jobs);
+                (None, count_active(&guard.jobs))
             }
-            guard.jobs.insert(job_id, record.clone());
-            self.prune_delivered_history(&mut guard.jobs);
-            count_active(&guard.jobs)
         };
+        if let Some(existing) = existing_opt {
+            let queue_dir = self.config.queue_dir.clone();
+            let orphan_id = job_id;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = fs::remove_file(job_file_for(&queue_dir, &orphan_id));
+                let _ = fs::remove_dir_all(payload_dir_for(&queue_dir, &orphan_id));
+            })
+            .await;
+            return Ok((existing, true));
+        }
         if let Some(ref m) = self.metrics {
             m.set_outbound_retry_queue_depth(depth);
         }
@@ -341,8 +396,8 @@ impl OutboundQueue {
     pub async fn process_due_once(&self) -> usize {
         let now = now_ms();
         let due: Vec<(OutboundJobRecord, Option<String>)> = {
-            let guard = self.inner.lock().await;
-            guard
+            let mut guard = self.inner.lock().await;
+            let selected: Vec<(OutboundJobRecord, Option<String>)> = guard
                 .jobs
                 .values()
                 .filter(|j| {
@@ -350,12 +405,17 @@ impl OutboundQueue {
                         j.state,
                         OutboundJobState::Pending | OutboundJobState::Retrying
                     ) && j.next_attempt_at_ms <= now
+                        && !guard.in_flight.contains(&j.job_id)
                 })
                 .map(|j| {
                     let tok = guard.ephemeral_tokens.get(&j.job_id).cloned();
                     (j.clone(), tok)
                 })
-                .collect()
+                .collect();
+            for (job, _) in &selected {
+                guard.in_flight.insert(job.job_id.clone());
+            }
+            selected
         };
 
         let attempted = due.len();
@@ -497,6 +557,7 @@ impl OutboundQueue {
         let now = now_ms();
         let (metric_label, cleanup_payload, depth) = {
             let mut guard = self.inner.lock().await;
+            guard.in_flight.remove(job_id);
             let Some(job) = guard.jobs.get_mut(job_id) else {
                 return;
             };
@@ -807,6 +868,79 @@ mod tests {
         assert_eq!(snap_done.dead_letter, 0);
         assert_eq!(metrics.gateway_snapshot().outbound_retry_queue_depth, 0);
         assert!(!payload_dir_for(&queue_dir, &job.job_id).exists());
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_enqueue_deduplicates_and_in_flight_prevents_double_delivery() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().unwrap();
+        let queue_dir = dir.path().join("outbound");
+        let delivery_count = Arc::new(AtomicUsize::new(0));
+        let srv_count = Arc::clone(&delivery_count);
+
+        let app = Router::new().route(
+            "/studies",
+            post(move |_body: axum::body::Bytes| {
+                let cnt = Arc::clone(&srv_count);
+                async move {
+                    cnt.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    (StatusCode::OK, Json(serde_json::json!({})))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = OutboundQueueConfig {
+            queue_dir: queue_dir.clone(),
+            max_attempts: 2,
+            base_backoff_ms: 0,
+            max_backoff_ms: 0,
+            scan_interval_ms: 0,
+            max_history_entries: 10,
+        };
+        let (_tx, rx) = watch::channel(false);
+        let queue = OutboundQueue::open(cfg, "TOMO_GW".to_string(), None, None, rx).unwrap();
+        let endpoint = format!("http://{addr}/studies");
+
+        let mk_params = || EnqueueOutboundParams {
+            idempotency_key: Some("race-idem-key".to_string()),
+            study_instance_uid: "1.2.3.4.900".to_string(),
+            series_instance_uid: None,
+            destination_ae: "PARTNER_STOW".to_string(),
+            destination_endpoint: endpoint.clone(),
+            transport: OutboundTransport::StowRs,
+            bearer_token: None,
+            part10_files: vec![b"DICM-FAKE-PAYLOAD".to_vec()],
+        };
+
+        let (r1, r2) = tokio::join!(queue.enqueue(mk_params()), queue.enqueue(mk_params()));
+        let (j1, d1) = r1.unwrap();
+        let (j2, d2) = r2.unwrap();
+        assert_eq!(j1.job_id, j2.job_id);
+        assert_ne!(d1, d2, "exactly one concurrent enqueue must deduplicate");
+
+        let job_files = fs::read_dir(queue_dir.join("jobs"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .count();
+        let payload_dirs = fs::read_dir(queue_dir.join("payloads"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .count();
+        assert_eq!(job_files, 1);
+        assert_eq!(payload_dirs, 1);
+
+        let (n1, n2) = tokio::join!(queue.process_due_once(), queue.process_due_once());
+        assert_eq!(n1 + n2, 1, "in_flight guard must prevent double delivery");
+        assert_eq!(delivery_count.load(Ordering::SeqCst), 1);
 
         server_task.abort();
     }

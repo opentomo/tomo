@@ -1307,23 +1307,27 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Some(set)
     };
 
+    let state_dir = store
+        .local_root_dir()
+        .map(PathBuf::from)
+        .or_else(|| spool_dir.clone());
     let peer_registry = Arc::new(
         crate::peers::GatewayPeerRegistry::new(
             dimse_move_dests.clone(),
-            store.local_root_dir().map(|p| p.join("gateway_peers.json")),
+            state_dir.as_deref().map(|p| p.join("gateway_peers.json")),
         )
         .map_err(|e| format!("failed to initialize gateway peer registry: {e}"))?,
     );
     let calling_ae_registry = Arc::new(
         crate::peers::CallingAeRegistry::new(
             allowed_calling_aes.clone().unwrap_or_default(),
-            store.local_root_dir().map(|p| p.join("calling_aes.json")),
+            state_dir.as_deref().map(|p| p.join("calling_aes.json")),
         )
         .map_err(|e| format!("failed to initialize calling AE registry: {e}"))?,
     );
     let peer_policy_registry = Arc::new(
         crate::egress::PeerEgressPolicyRegistry::new(
-            store.local_root_dir().map(|p| p.join("peer_policies.json")),
+            state_dir.as_deref().map(|p| p.join("peer_policies.json")),
         )
         .map_err(|e| format!("failed to initialize peer egress policy registry: {e}"))?,
     );

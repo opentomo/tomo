@@ -1774,6 +1774,35 @@ async fn enqueue_gateway_outbound(
         ));
     };
 
+    if let Some(key) = req
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(job) = queue.find_idempotent(key).await {
+            state.audit.record(
+                "gateway_outbound_enqueued",
+                "ok",
+                auth_ext.as_ref().map(|Extension(c)| c),
+                serde_json::json!({
+                    "job_id": job.job_id,
+                    "study_uid_sha256": job.study_uid_sha256,
+                    "destination_ae": job.destination_ae,
+                    "deduplicated": true,
+                    "instance_count": job.instance_count,
+                }),
+            );
+            return Ok((
+                StatusCode::OK,
+                Json(EnqueueOutboundResponse {
+                    deduplicated: true,
+                    job,
+                }),
+            ));
+        }
+    }
+
     let lance_result = match state
         .store
         .resolve_instance_handles(&clean_study, clean_series.as_deref(), None)

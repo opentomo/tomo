@@ -457,6 +457,7 @@ impl SpoolState {
             while self.assembled_history.len() > max_entries {
                 if let Some(oldest) = self.history_order.pop_front() {
                     self.assembled_history.remove(&oldest);
+                    self.hash_to_study_uid.remove(&oldest);
                 } else {
                     break;
                 }
@@ -935,11 +936,12 @@ impl StudySpooler {
         match self.load_staged_manifest(&lower).await {
             Ok(Some(manifest)) => {
                 let uid = manifest.study_instance_uid;
-                self.state
-                    .lock()
-                    .await
-                    .hash_to_study_uid
-                    .insert(lower, uid.clone());
+                let mut st = self.state.lock().await;
+                if self.config.max_history_entries == 0
+                    || st.hash_to_study_uid.len() < self.config.max_history_entries
+                {
+                    st.hash_to_study_uid.insert(lower, uid.clone());
+                }
                 Some(uid)
             }
             _ => None,
@@ -2230,6 +2232,73 @@ mod tests {
             .expect("exists");
         assert_eq!(manifest.study_uid_sha256, study_hash);
         assert!(path.exists());
+
+        spooler.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn hash_to_study_uid_stays_bounded_and_falls_back_to_manifest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let study_1 = "1.2.3.501";
+        let study_2 = "1.2.3.502";
+        let hash_1 = sha256_hex(study_1);
+        let hash_2 = sha256_hex(study_2);
+
+        let cfg = SpoolConfig {
+            spool_dir: dir.path().join("spool"),
+            staging_uri: None,
+            ingest_mode: IngestMode::Staging,
+            grace_ms: 5_000,
+            idle_debounce_ms: 10_000,
+            max_study_wait_ms: 60_000,
+            scan_interval_ms: 50,
+            deid: None,
+            max_history_entries: 1,
+            max_inflight_bytes: 16 * 1024 * 1024,
+        };
+        let spooler = StudySpooler::open(cfg, None, None, None).expect("open");
+
+        for (study_uid, series_uid, sop_uid) in [
+            (study_1, "1.2.3.501.1", "1.2.3.501.1.1"),
+            (study_2, "1.2.3.502.1", "1.2.3.502.1.1"),
+        ] {
+            let p10 = make_part10(study_uid, series_uid, sop_uid, 8, true);
+            spooler
+                .accept_sop(SopEnvelope {
+                    sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+                    sop_instance_uid: sop_uid.to_string(),
+                    transfer_syntax_uid: uids::EXPLICIT_VR_LITTLE_ENDIAN.to_string(),
+                    study_instance_uid: None,
+                    series_instance_uid: None,
+                    calling_ae: Some("CT_01".to_string()),
+                    called_ae: Some("TOMO".to_string()),
+                    association_id: Some(1),
+                    payload: SpoolPayload::Part10Bytes(p10),
+                })
+                .await
+                .expect("accept");
+            let flushed = spooler.flush_all().await.expect("flush");
+            assert_eq!(flushed.len(), 1);
+        }
+
+        // Only study_2 should remain in the bounded in-memory hash index.
+        {
+            let st = spooler.state.lock().await;
+            assert_eq!(st.hash_to_study_uid.len(), 1);
+            assert!(!st.hash_to_study_uid.contains_key(&hash_1));
+            assert!(st.hash_to_study_uid.contains_key(&hash_2));
+        }
+
+        // Evicted study_1 still resolves via its persisted manifest.json without growing the map.
+        assert_eq!(
+            spooler.resolve_study_uid(&hash_1).await.as_deref(),
+            Some(study_1)
+        );
+        {
+            let st = spooler.state.lock().await;
+            assert_eq!(st.hash_to_study_uid.len(), 1);
+            assert!(!st.hash_to_study_uid.contains_key(&hash_1));
+        }
 
         spooler.shutdown().await.expect("shutdown");
     }
