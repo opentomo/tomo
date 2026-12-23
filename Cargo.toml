@@ -64,7 +64,7 @@ dicom-object = { version = "0.10", features = ["deflate"] }
 dicom-pixeldata = { version = "0.10", default-features = false, features = ["rle", "jpeg", "openjpeg-sys", "deflate", "jpegxl", "image"] }
 dicom-json = "0.10"
 flate2 = "1"
-png = "0.17"
+png = "0.18"
 jpeg-encoder = "0.7"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
