@@ -1,6 +1,6 @@
 [package]
 name = "tomo"
-version = "0.24.1"
+version = "0.25.0"
 edition = "2021"
 license = "Apache-2.0"
 readme = "README.md"
@@ -55,7 +55,7 @@ parquet = { version = "58.0.0", default-features = false, features = ["arrow", "
 datafusion = { version = "54.0.0", default-features = false, features = ["sql", "string_expressions", "unicode_expressions", "datetime_expressions", "nested_expressions", "regex_expressions"] }
 axum = { version = "0.8", features = ["multipart"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["fs", "cors", "set-header"] }
+tower-http = { version = "0.7", features = ["fs", "cors", "set-header"] }
 bytes = "1"
 dicom-core = "0.10"
 dicom-dictionary-std = "0.10"
@@ -69,7 +69,7 @@ jpeg-encoder = "0.7"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto", "use_pem"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "sync", "signal"] }
@@ -82,7 +82,7 @@ tonic = { version = "0.12", default-features = false, features = ["codegen", "pr
 tokio-stream = "0.1"
 opentelemetry = { version = "0.29", optional = true }
 opentelemetry_sdk = { version = "0.29", features = ["rt-tokio"], optional = true }
-opentelemetry-otlp = { version = "0.29", default-features = false, features = ["grpc-tonic", "trace"], optional = true }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["grpc-tonic", "trace"], optional = true }
 tracing-opentelemetry = { version = "0.30", optional = true }
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-17", "tracing"], optional = true }
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"], optional = true }
