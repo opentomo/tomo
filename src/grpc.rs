@@ -1,4 +1,5 @@
 //! Typed Protobuf/gRPC gateway control and streaming event plane (`opentomo.gateway.v1.GatewayService`).
+#![allow(clippy::result_large_err)]
 
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -38,7 +39,6 @@ impl GatewayGrpcService {
         Self { state }
     }
 
-    #[allow(clippy::result_large_err)]
     fn authorize(&self, metadata: &MetadataMap, required: Role) -> Result<Option<AuthContext>, Status> {
         let cfg = &self.state.config;
         if !cfg.auth_enabled() {
