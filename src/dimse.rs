@@ -42,6 +42,7 @@ pub const PATIENT_ROOT_QR_GET_UID: &str = "1.2.840.10008.5.1.4.1.2.1.3";
 pub const STUDY_ROOT_QR_GET_UID: &str = "1.2.840.10008.5.1.4.1.2.2.3";
 pub const PATIENT_ROOT_QR_MOVE_UID: &str = "1.2.840.10008.5.1.4.1.2.1.2";
 pub const STUDY_ROOT_QR_MOVE_UID: &str = "1.2.840.10008.5.1.4.1.2.2.2";
+pub const MODALITY_WORKLIST_FIND_UID: &str = "1.2.840.10008.5.1.4.31";
 pub const IMPL_CLASS_UID: &str = "1.2.826.0.1.3680043.10.5432.0.5";
 pub const IMPL_VERSION_NAME: &str = "DICOMLANCE050";
 
@@ -4316,6 +4317,25 @@ pub async fn send_c_find_to_destination(
     }
 }
 
+/// Queries a Modality Worklist (MWL `1.2.840.10008.5.1.4.31`) SCP over DIMSE `C-FIND`.
+pub async fn send_mwl_find_to_destination(
+    dest_spec: &str,
+    calling_ae: &str,
+    called_ae: &str,
+    query: &InMemDicomObject,
+    outbound_tls: Option<&DimseOutboundTlsConfig>,
+) -> Result<Vec<InMemDicomObject>, DimseError> {
+    send_c_find_to_destination(
+        dest_spec,
+        calling_ae,
+        called_ae,
+        MODALITY_WORKLIST_FIND_UID,
+        query,
+        outbound_tls,
+    )
+    .await
+}
+
 #[derive(Debug, Clone)]
 pub struct CGetResult {
     pub final_status: u16,
@@ -4826,5 +4846,182 @@ mod tests {
                 "expected rejection for {bad:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn mwl_c_find_scu_round_trip() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let scp_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let rq_pdu = read_pdu(&mut stream, 65_536).await.unwrap();
+            assert_eq!(rq_pdu.pdu_type, PDU_ASSOCIATE_RQ);
+            let rq = parse_associate_rq(&rq_pdu.payload).unwrap();
+            assert_eq!(rq.called_ae, "RIS_MWL");
+            assert_eq!(rq.calling_ae, "TOMO_GW");
+            let pc = &rq.presentation_contexts[0];
+            assert_eq!(pc.abstract_syntax, MODALITY_WORKLIST_FIND_UID);
+            let ac = AssociateAc {
+                protocol_version: 1,
+                called_ae: rq.called_ae,
+                calling_ae: rq.calling_ae,
+                application_context: APPLICATION_CONTEXT_UID.to_string(),
+                presentation_contexts: vec![AcceptedContext {
+                    id: pc.id,
+                    result: 0,
+                    transfer_syntax: Some("1.2.840.10008.1.2.1".to_string()),
+                }],
+                max_pdu_length: 65_536,
+                impl_class_uid: Some(IMPL_CLASS_UID.to_string()),
+                impl_version_name: Some(IMPL_VERSION_NAME.to_string()),
+                role_selections: Vec::new(),
+            };
+            let ac_bytes = encode_associate_ac(&ac).unwrap();
+            write_pdu(&mut stream, PDU_ASSOCIATE_AC, &ac_bytes)
+                .await
+                .unwrap();
+
+            let cfg = DimseConfig::default();
+            let (pc_id, cmd, ds_opt) = read_dimse_message(&mut stream, &cfg)
+                .await
+                .unwrap()
+                .expect("C-FIND-RQ");
+            assert_eq!(cmd.command_field, CMD_C_FIND_RQ);
+            assert_eq!(cmd.affected_sop_class_uid, MODALITY_WORKLIST_FIND_UID);
+            let q_bytes = ds_opt.expect("MWL query dataset");
+            let q_obj = decode_dimse_object_bytes(
+                MODALITY_WORKLIST_FIND_UID,
+                "1.2.840.10008.1.2.1",
+                &q_bytes,
+            )
+            .unwrap();
+            assert!(
+                q_obj.element_opt(tags::QUERY_RETRIEVE_LEVEL).unwrap().is_none(),
+                "MWL C-FIND identifier must not include QueryRetrieveLevel"
+            );
+
+            // Build one matching MWL response item.
+            let mut sps_item = InMemDicomObject::new_empty();
+            sps_item.put_element(DataElement::new(
+                tags::MODALITY,
+                VR::CS,
+                PrimitiveValue::from("CT"),
+            ));
+            sps_item.put_element(DataElement::new(
+                tags::SCHEDULED_STATION_AE_TITLE,
+                VR::AE,
+                PrimitiveValue::from("CT_01"),
+            ));
+            sps_item.put_element(DataElement::new(
+                tags::SCHEDULED_PROCEDURE_STEP_START_DATE,
+                VR::DA,
+                PrimitiveValue::from("20261222"),
+            ));
+            sps_item.put_element(DataElement::new(
+                tags::SCHEDULED_PROCEDURE_STEP_START_TIME,
+                VR::TM,
+                PrimitiveValue::from("093000"),
+            ));
+            sps_item.put_element(DataElement::new(
+                tags::SCHEDULED_PROCEDURE_STEP_ID,
+                VR::SH,
+                PrimitiveValue::from("SPS-1"),
+            ));
+            sps_item.put_element(DataElement::new(
+                tags::SCHEDULED_PROCEDURE_STEP_DESCRIPTION,
+                VR::LO,
+                PrimitiveValue::from("CT HEAD WO"),
+            ));
+
+            let mut match_obj = InMemDicomObject::new_empty();
+            match_obj.put_element(DataElement::new(
+                tags::PATIENT_ID,
+                VR::LO,
+                PrimitiveValue::from("PAT-001"),
+            ));
+            match_obj.put_element(DataElement::new(
+                tags::PATIENT_NAME,
+                VR::PN,
+                PrimitiveValue::from("DOE^JANE"),
+            ));
+            match_obj.put_element(DataElement::new(
+                tags::ACCESSION_NUMBER,
+                VR::SH,
+                PrimitiveValue::from("ACC-1001"),
+            ));
+            match_obj.put_element(DataElement::new(
+                tags::STUDY_INSTANCE_UID,
+                VR::UI,
+                PrimitiveValue::from("1.2.3.4.9999"),
+            ));
+            match_obj.put_element(DataElement::new(
+                tags::SCHEDULED_PROCEDURE_STEP_SEQUENCE,
+                VR::SQ,
+                dicom_core::value::DataSetSequence::from(vec![sps_item]),
+            ));
+
+            let match_bytes = encode_dimse_object_bytes(
+                match_obj,
+                MODALITY_WORKLIST_FIND_UID,
+                "1.2.840.10008.1.2.1",
+            )
+            .unwrap();
+            send_c_find_rsp(
+                &mut stream,
+                pc_id,
+                MODALITY_WORKLIST_FIND_UID,
+                cmd.message_id,
+                DIMSE_STATUS_PENDING,
+                Some(&match_bytes),
+                65_536,
+            )
+            .await
+            .unwrap();
+            send_c_find_rsp(
+                &mut stream,
+                pc_id,
+                MODALITY_WORKLIST_FIND_UID,
+                cmd.message_id,
+                DIMSE_STATUS_SUCCESS,
+                None,
+                65_536,
+            )
+            .await
+            .unwrap();
+
+            let rel = read_pdu(&mut stream, 1024).await.unwrap();
+            assert_eq!(rel.pdu_type, PDU_RELEASE_RQ);
+            write_pdu(&mut stream, PDU_RELEASE_RP, &[0u8; 4])
+                .await
+                .unwrap();
+        });
+
+        let req = crate::mwl::MwlQueryRequest {
+            source_ae: "RIS_MWL".to_string(),
+            scheduled_station_ae: Some("CT_01".to_string()),
+            modality: Some("CT".to_string()),
+            scheduled_date: Some("20261222".to_string()),
+            accession_number: Some("ACC-1001".to_string()),
+            ..crate::mwl::MwlQueryRequest::default()
+        };
+        let resp = crate::mwl::query_mwl_peer(&addr.to_string(), "TOMO_GW", &req, None)
+            .await
+            .unwrap();
+        assert_eq!(resp.source_ae, "RIS_MWL");
+        assert_eq!(resp.count, 1);
+        let item = &resp.items[0];
+        assert_eq!(item.patient_id.as_deref(), Some("PAT-001"));
+        assert_eq!(item.patient_name.as_deref(), Some("DOE^JANE"));
+        assert_eq!(item.accession_number.as_deref(), Some("ACC-1001"));
+        assert_eq!(item.modality.as_deref(), Some("CT"));
+        assert_eq!(item.scheduled_station_ae.as_deref(), Some("CT_01"));
+        assert_eq!(item.scheduled_start_date.as_deref(), Some("20261222"));
+        assert_eq!(
+            item.study_uid_sha256.as_deref(),
+            Some(crate::spool::sha256_hex("1.2.3.4.9999").as_str())
+        );
+
+        scp_task.await.unwrap();
     }
 }

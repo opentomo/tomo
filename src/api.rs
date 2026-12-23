@@ -138,6 +138,7 @@ pub struct ServerConfig {
     pub calling_ae_registry: Option<Arc<crate::peers::CallingAeRegistry>>,
     pub dimse_move_destinations: BTreeMap<String, String>,
     pub peer_registry: Option<Arc<crate::peers::GatewayPeerRegistry>>,
+    pub peer_policy_registry: Option<Arc<crate::egress::PeerEgressPolicyRegistry>>,
     pub outbound_queue: Option<Arc<crate::outbound_queue::OutboundQueue>>,
     pub ingest_mode: crate::spool::IngestMode,
     pub audit_log_path: Option<PathBuf>,
@@ -189,6 +190,7 @@ impl Default for ServerConfig {
             calling_ae_registry: None,
             dimse_move_destinations: BTreeMap::new(),
             peer_registry: None,
+            peer_policy_registry: None,
             outbound_queue: None,
             ingest_mode: crate::spool::IngestMode::Lance,
             audit_log_path: None,
@@ -217,6 +219,7 @@ pub struct AppState {
     pub prefetched_study_uids: Arc<std::sync::RwLock<BTreeSet<String>>>,
     pub spooler: Option<Arc<crate::spool::StudySpooler>>,
     pub peers: Arc<crate::peers::GatewayPeerRegistry>,
+    pub peer_policies: Arc<crate::egress::PeerEgressPolicyRegistry>,
     pub calling_aes: Arc<crate::peers::CallingAeRegistry>,
     pub outbound_queue: Option<Arc<crate::outbound_queue::OutboundQueue>>,
     _outbound_shutdown: Option<Arc<tokio::sync::watch::Sender<bool>>>,
@@ -823,6 +826,12 @@ pub fn build_router_with_gateway_services(
             .expect("in-memory GatewayPeerRegistry never fails initialization"),
         )
     });
+    let peer_policies = config_arc.peer_policy_registry.clone().unwrap_or_else(|| {
+        Arc::new(
+            crate::egress::PeerEgressPolicyRegistry::new(None)
+                .expect("in-memory PeerEgressPolicyRegistry never fails initialization"),
+        )
+    });
     let calling_aes = config_arc.calling_ae_registry.clone().unwrap_or_else(|| {
         let static_set: BTreeSet<String> = config_arc
             .dimse_allowed_calling_aes
@@ -878,6 +887,7 @@ pub fn build_router_with_gateway_services(
         prefetched_study_uids: Arc::new(std::sync::RwLock::new(BTreeSet::new())),
         spooler,
         peers,
+        peer_policies,
         calling_aes,
         outbound_queue,
         _outbound_shutdown: outbound_shutdown,
@@ -893,6 +903,13 @@ pub fn build_router_with_gateway_services(
         .route("/api/gateway/peers", post(register_gateway_peer))
         .route("/api/gateway/peers/{ae}", delete(delete_gateway_peer))
         .route("/api/gateway/peers/{ae}/test", post(test_gateway_peer))
+        .route(
+            "/api/gateway/peers/{ae}/policy",
+            get(get_gateway_peer_policy)
+                .put(put_gateway_peer_policy)
+                .delete(delete_gateway_peer_policy),
+        )
+        .route("/api/gateway/mwl/query", post(query_gateway_mwl))
         .route("/api/gateway/outbound", post(enqueue_gateway_outbound))
         .route("/api/gateway/outbound/status", get(get_gateway_outbound_status))
         .route("/api/gateway/outbound/{id}/retry", post(retry_gateway_outbound_job))
@@ -1297,6 +1314,7 @@ pub struct GatewayPeerStatus {
     pub supports_prefetch: bool,
     pub source: String,
     pub removable: bool,
+    pub has_egress_policy: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1356,6 +1374,7 @@ fn classify_gateway_peer(
                 supports_prefetch: false,
                 source,
                 removable,
+                has_egress_policy: false,
             };
         }
     }
@@ -1374,6 +1393,7 @@ fn classify_gateway_peer(
         supports_prefetch: true,
         source,
         removable,
+        has_egress_policy: false,
     }
 }
 
@@ -1385,7 +1405,13 @@ async fn get_gateway_status(State(state): State<AppState>) -> Json<GatewayStatus
         .list_all()
         .into_iter()
         .map(|(ae, target, is_runtime)| {
-            classify_gateway_peer(&ae, &target, global_outbound_tls, is_runtime)
+            let mut status =
+                classify_gateway_peer(&ae, &target, global_outbound_tls, is_runtime);
+            status.has_egress_policy = state
+                .peer_policies
+                .get(&ae)
+                .is_some_and(|p| !p.is_empty());
+            status
         })
         .collect();
     let spool = match &state.spooler {
@@ -1442,6 +1468,154 @@ pub struct GatewaySpoolFlushResponse {
     pub flushed_studies: usize,
     pub total_sops: usize,
     pub assembled: Vec<crate::spool::SpoolRecentAssembly>,
+}
+
+#[derive(Debug, Serialize)]
+struct PeerEgressPolicyResponse {
+    ae_title: String,
+    configured: bool,
+    policy: crate::egress::PeerEgressPolicy,
+}
+
+async fn get_gateway_peer_policy(
+    State(state): State<AppState>,
+    AxumPath(ae): AxumPath<String>,
+) -> Json<PeerEgressPolicyResponse> {
+    let clean_ae = ae.trim().to_string();
+    let policy_opt = state.peer_policies.get(&clean_ae);
+    Json(PeerEgressPolicyResponse {
+        ae_title: clean_ae,
+        configured: policy_opt.is_some(),
+        policy: policy_opt.unwrap_or_default(),
+    })
+}
+
+async fn put_gateway_peer_policy(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath(ae): AxumPath<String>,
+    Json(policy): Json<crate::egress::PeerEgressPolicy>,
+) -> Result<Json<PeerEgressPolicyResponse>, ApiError> {
+    let (clean_ae, saved) = state.peer_policies.upsert(&ae, policy)?;
+    state.events.publish(
+        "gateway.peer_policy_updated",
+        serde_json::json!({
+            "action": "updated",
+            "ae_title": clean_ae,
+        }),
+    );
+    state.audit.record(
+        "gateway_peer_policy_updated",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "ae_title": clean_ae,
+            "target_transfer_syntax": saved.target_transfer_syntax,
+            "tag_override_count": saved.tag_overrides.len(),
+            "strip_tag_count": saved.strip_tags.len(),
+            "strip_private_tags": saved.strip_private_tags,
+        }),
+    );
+    Ok(Json(PeerEgressPolicyResponse {
+        ae_title: clean_ae,
+        configured: true,
+        policy: saved,
+    }))
+}
+
+async fn delete_gateway_peer_policy(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath(ae): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let clean_ae = state.peer_policies.remove(&ae)?;
+    state.events.publish(
+        "gateway.peer_policy_updated",
+        serde_json::json!({
+            "action": "deleted",
+            "ae_title": clean_ae,
+        }),
+    );
+    state.audit.record(
+        "gateway_peer_policy_deleted",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "ae_title": clean_ae,
+        }),
+    );
+    Ok(Json(serde_json::json!({
+        "deleted": true,
+        "ae_title": clean_ae,
+    })))
+}
+
+async fn query_gateway_mwl(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    Json(req): Json<crate::mwl::MwlQueryRequest>,
+) -> Result<Json<crate::mwl::MwlQueryResponse>, ApiError> {
+    let source_ae = req.source_ae.trim().to_string();
+    if source_ae.is_empty() {
+        return Err(ApiError::BadRequest("source_ae must not be empty".to_string()));
+    }
+    let Some(dest_spec) = state.peers.get(&source_ae) else {
+        return Err(ApiError::BadRequest(format!(
+            "unknown or unconfigured MWL source AE: {source_ae}"
+        )));
+    };
+    if is_stow_destination_uri(&dest_spec) {
+        return Err(ApiError::BadRequest(format!(
+            "peer {source_ae} uses STOW-RS and does not support DIMSE MWL C-FIND"
+        )));
+    }
+    // Validate MWL filter syntax before opening a network association.
+    crate::mwl::build_mwl_cfind_dataset(&req).map_err(ApiError::BadRequest)?;
+
+    let local_ae = state
+        .config
+        .dimse_ae_title
+        .as_deref()
+        .unwrap_or("DICOMLANCE");
+    match crate::mwl::query_mwl_peer(
+        &dest_spec,
+        local_ae,
+        &req,
+        state.config.dimse_outbound_tls.as_ref(),
+    )
+    .await
+    {
+        Ok(resp) => {
+            state.metrics.record_mwl_query("success");
+            state.audit.record(
+                "gateway_mwl_query",
+                "ok",
+                auth_ext.as_ref().map(|Extension(c)| c),
+                serde_json::json!({
+                    "source_ae": resp.source_ae,
+                    "modality": req.modality,
+                    "scheduled_date": req.scheduled_date,
+                    "count": resp.count,
+                }),
+            );
+            Ok(Json(resp))
+        }
+        Err(err) => {
+            state.metrics.record_mwl_query("failure");
+            state.audit.record(
+                "gateway_mwl_query",
+                "failure",
+                auth_ext.as_ref().map(|Extension(c)| c),
+                serde_json::json!({
+                    "source_ae": source_ae,
+                    "modality": req.modality,
+                    "scheduled_date": req.scheduled_date,
+                    "error": err,
+                }),
+            );
+            Err(ApiError::BadGateway(err))
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1649,6 +1823,21 @@ async fn enqueue_gateway_outbound(
         )));
     };
 
+    let part10_files = if let Some(policy) = state
+        .peer_policies
+        .get(&dest_label)
+        .filter(|p| !p.is_empty())
+    {
+        tokio::task::spawn_blocking(move || {
+            crate::egress::apply_egress_policy_batch(part10_files, &policy)
+        })
+        .await
+        .map_err(|e| ApiError::Io(std::io::Error::other(e.to_string())))?
+        .map_err(ApiError::BadRequest)?
+    } else {
+        part10_files
+    };
+
     let (job, deduplicated) = queue
         .enqueue(crate::outbound_queue::EnqueueOutboundParams {
             idempotency_key: req.idempotency_key,
@@ -1731,12 +1920,16 @@ async fn register_gateway_peer(
     Json(req): Json<RegisterGatewayPeerRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     let (clean_ae, stored_spec) = state.peers.upsert_runtime(&req.ae_title, &req.endpoint)?;
-    let status = classify_gateway_peer(
+    let mut status = classify_gateway_peer(
         &clean_ae,
         &stored_spec,
         state.config.dimse_outbound_tls.is_some(),
         true,
     );
+    status.has_egress_policy = state
+        .peer_policies
+        .get(&clean_ae)
+        .is_some_and(|p| !p.is_empty());
     state.events.publish(
         "gateway.peers_updated",
         serde_json::json!({
@@ -1800,12 +1993,16 @@ async fn test_gateway_peer(
         )));
     };
 
-    let peer = classify_gateway_peer(
+    let mut peer = classify_gateway_peer(
         &ae_clean,
         &target_spec,
         state.config.dimse_outbound_tls.is_some(),
         false,
     );
+    peer.has_egress_policy = state
+        .peer_policies
+        .get(&ae_clean)
+        .is_some_and(|p| !p.is_empty());
     let started = std::time::Instant::now();
     let (ok, dimse_status, http_status, detail) =
         if is_stow_destination_uri(&target_spec) {
@@ -2879,6 +3076,24 @@ async fn route_study_to_pacs(
         )));
     };
     let total = part10_files.len();
+
+    let dest_label_for_policy = match &route_target {
+        RouteTarget::Stow { label, .. } | RouteTarget::Dimse { label, .. } => label.clone(),
+    };
+    let part10_files = if let Some(policy) = state
+        .peer_policies
+        .get(&dest_label_for_policy)
+        .filter(|p| !p.is_empty())
+    {
+        tokio::task::spawn_blocking(move || {
+            crate::egress::apply_egress_policy_batch(part10_files, &policy)
+        })
+        .await
+        .map_err(|e| ApiError::Io(std::io::Error::other(e.to_string())))?
+        .map_err(ApiError::BadRequest)?
+    } else {
+        part10_files
+    };
 
     let slices: Vec<&[u8]> = part10_files.iter().map(Vec::as_slice).collect();
     let (dest_label, sent, failed) = match route_target {

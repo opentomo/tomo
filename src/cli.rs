@@ -1321,6 +1321,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )
         .map_err(|e| format!("failed to initialize calling AE registry: {e}"))?,
     );
+    let peer_policy_registry = Arc::new(
+        crate::egress::PeerEgressPolicyRegistry::new(
+            store.local_root_dir().map(|p| p.join("peer_policies.json")),
+        )
+        .map_err(|e| format!("failed to initialize peer egress policy registry: {e}"))?,
+    );
 
     let server_config = ServerConfig {
         api_token,
@@ -1341,6 +1347,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         calling_ae_registry: Some(Arc::clone(&calling_ae_registry)),
         dimse_move_destinations: dimse_move_dests.clone(),
         peer_registry: Some(Arc::clone(&peer_registry)),
+        peer_policy_registry: Some(Arc::clone(&peer_policy_registry)),
         outbound_queue: None,
         ingest_mode,
         audit_log_path,

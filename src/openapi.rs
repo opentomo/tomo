@@ -143,6 +143,92 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/gateway/peers/{ae}/policy",
+        json!({
+            "get": op(
+                "Inspect the per-peer outbound egress tag-coercion and transfer-syntax transcoding policy",
+                "read",
+                &["Gateway"],
+                Some(json!({
+                    "parameters": [
+                        { "name": "ae", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ]
+                })),
+            ),
+            "put": op(
+                "Create or replace the durable per-peer outbound egress policy",
+                "admin",
+                &["Gateway"],
+                Some(json!({
+                    "parameters": [
+                        { "name": "ae", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "target_transfer_syntax": { "type": "string", "description": "Explicit VR LE, Implicit VR LE, Deflated Explicit VR LE, or RLE Lossless UID" },
+                                        "tag_overrides": { "type": "object", "additionalProperties": { "type": "string" } },
+                                        "strip_tags": { "type": "array", "items": { "type": "string" } },
+                                        "strip_private_tags": { "type": "boolean" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })),
+            ),
+            "delete": op(
+                "Remove the per-peer outbound egress policy",
+                "admin",
+                &["Gateway"],
+                Some(json!({
+                    "parameters": [
+                        { "name": "ae", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ]
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/gateway/mwl/query",
+        json!({
+            "post": op(
+                "Query a configured DIMSE peer using Modality Worklist (MWL 1.2.840.10008.5.1.4.31) C-FIND",
+                "read",
+                &["Gateway"],
+                Some(json!({
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["source_ae"],
+                                    "properties": {
+                                        "source_ae": { "type": "string" },
+                                        "scheduled_station_ae": { "type": "string" },
+                                        "modality": { "type": "string" },
+                                        "scheduled_date": { "type": "string", "description": "YYYYMMDD or DICOM date range" },
+                                        "accession_number": { "type": "string" },
+                                        "patient_id": { "type": "string" },
+                                        "study_instance_uid": { "type": "string" },
+                                        "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/gateway/spool/flush",
         json!({
             "post": op(

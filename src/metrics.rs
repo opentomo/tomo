@@ -322,6 +322,7 @@ pub struct AppMetrics {
     spool_manual_flushes_total: AtomicU64,
     outbound_retry_queue_depth: AtomicI64,
     outbound_deliveries_total: RwLock<BTreeMap<&'static str, u64>>,
+    mwl_queries_total: RwLock<BTreeMap<&'static str, u64>>,
 }
 
 impl Default for AppMetrics {
@@ -381,6 +382,7 @@ impl AppMetrics {
             spool_manual_flushes_total: AtomicU64::new(0),
             outbound_retry_queue_depth: AtomicI64::new(0),
             outbound_deliveries_total: RwLock::new(BTreeMap::new()),
+            mwl_queries_total: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -595,6 +597,12 @@ impl AppMetrics {
 
     pub fn record_outbound_delivery(&self, outcome: &'static str) {
         if let Ok(mut map) = self.outbound_deliveries_total.write() {
+            *map.entry(outcome).or_insert(0) += 1;
+        }
+    }
+
+    pub fn record_mwl_query(&self, outcome: &'static str) {
+        if let Ok(mut map) = self.mwl_queries_total.write() {
             *map.entry(outcome).or_insert(0) += 1;
         }
     }
@@ -1189,6 +1197,20 @@ impl AppMetrics {
                 let _ = writeln!(
                     out,
                     "dicom_lance_outbound_deliveries_total{{outcome=\"{outcome}\"}} {count}"
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP dicom_lance_mwl_queries_total Total Modality Worklist (MWL) C-FIND SCU queries by outcome."
+        );
+        let _ = writeln!(out, "# TYPE dicom_lance_mwl_queries_total counter");
+        if let Ok(map) = self.mwl_queries_total.read() {
+            for (outcome, count) in map.iter() {
+                let _ = writeln!(
+                    out,
+                    "dicom_lance_mwl_queries_total{{outcome=\"{outcome}\"}} {count}"
                 );
             }
         }

@@ -14136,3 +14136,379 @@ async fn outbound_queue_dead_letters_and_recovers_on_manual_retry() {
     stow_task.abort();
     spooler.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn peer_egress_policy_coerces_tags_and_transcodes_on_route_and_outbound() {
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use dicom_core::header::Header;
+    use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
+    use dicom_object::FileMetaTableBuilder;
+    use dicom_pixeldata::PixelDecoder;
+    use std::sync::Mutex;
+    use tokio::net::TcpListener;
+
+    let tmp = TempDir::new().unwrap();
+    let lake_dir = tmp.path().join("lake");
+    let spool_dir = tmp.path().join("spool");
+    let phantom_dir = tmp.path().join("phantoms");
+
+    let store = Arc::new(DicomLanceStore::new(&lake_dir));
+    let metrics = Arc::new(AppMetrics::new());
+    let jobs = Arc::new(dicom_lance::jobs::JobManager::new());
+    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
+    let webhooks = Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
+        Vec::new(),
+        Arc::clone(&metrics),
+    ));
+
+    let captured_dcm: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured_dcm);
+    let stow_app = Router::new().route(
+        "/studies",
+        post(move |body: axum::body::Bytes| {
+            let cap = Arc::clone(&captured_srv);
+            async move {
+                // Extract the PS3.10 payload starting 128 bytes before "DICM" and ending
+                // before the closing "\r\n--tomo-stow-boundary-" multipart delimiter.
+                let bytes = body.to_vec();
+                if let Some(pos) = bytes.windows(4).position(|w| w == b"DICM") {
+                    let start = pos.saturating_sub(128);
+                    let tail = &bytes[start..];
+                    let marker = b"\r\n--tomo-stow-boundary-";
+                    let end = tail
+                        .windows(marker.len())
+                        .position(|w| w == marker)
+                        .unwrap_or(tail.len());
+                    cap.lock().unwrap().push(tail[..end].to_vec());
+                }
+                (StatusCode::OK, Json(serde_json::json!({})))
+            }
+        }),
+    );
+    let stow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stow_addr = stow_listener.local_addr().unwrap();
+    let stow_task = tokio::spawn(async move {
+        let _ = axum::serve(stow_listener, stow_app).await;
+    });
+
+    let spooler = dicom_lance::spool::StudySpooler::open(
+        dicom_lance::spool::SpoolConfig {
+            spool_dir,
+            staging_uri: Some("storage://example-bucket/staging".to_string()),
+            ingest_mode: dicom_lance::spool::IngestMode::Staging,
+            grace_ms: 60_000,
+            idle_debounce_ms: 60_000,
+            max_study_wait_ms: 120_000,
+            scan_interval_ms: 60_000,
+            deid: None,
+            max_history_entries: 16,
+            max_inflight_bytes: 64 * 1024 * 1024,
+        },
+        None,
+        Some(Arc::clone(&webhooks)),
+        Some(Arc::clone(&metrics)),
+    )
+    .unwrap();
+
+    // Load a phantom CT and inject StationName + a private tag, keeping Explicit VR LE.
+    let phantom_files = dicom_lance::phantom::generate_phantom_dicom_files(&phantom_dir).unwrap();
+    let ct_file = phantom_files
+        .into_iter()
+        .find(|p| p.to_string_lossy().contains("ct") && p.extension().is_some_and(|e| e == "dcm"))
+        .expect("phantom ct dcm");
+    let mut obj = dicom_object::open_file(&ct_file).unwrap().into_inner();
+    let study_uid = obj
+        .element(dicom_dictionary_std::tags::STUDY_INSTANCE_UID)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .trim()
+        .to_string();
+    let sop_uid = obj
+        .element(dicom_dictionary_std::tags::SOP_INSTANCE_UID)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .trim()
+        .to_string();
+    let sop_class = obj
+        .element(dicom_dictionary_std::tags::SOP_CLASS_UID)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .trim()
+        .to_string();
+    obj.put_element(DataElement::new(
+        dicom_dictionary_std::tags::STATION_NAME,
+        VR::SH,
+        PrimitiveValue::from("CT_01"),
+    ));
+    obj.put_element(DataElement::new(
+        Tag(0x0011, 0x0010),
+        VR::LO,
+        PrimitiveValue::from("EXAMPLE_PRIVATE"),
+    ));
+    obj.put_element(DataElement::new(
+        Tag(0x0011, 0x1001),
+        VR::LO,
+        PrimitiveValue::from("SECRET_VALUE"),
+    ));
+    let file_obj = obj
+        .with_meta(
+            FileMetaTableBuilder::new()
+                .transfer_syntax("1.2.840.10008.1.2.1")
+                .media_storage_sop_class_uid(&sop_class)
+                .media_storage_sop_instance_uid(&sop_uid)
+                .implementation_class_uid(dicom_lance::dimse::IMPL_CLASS_UID)
+                .implementation_version_name(dicom_lance::dimse::IMPL_VERSION_NAME),
+        )
+        .unwrap();
+    let mut raw_ct = Vec::new();
+    file_obj.write_all(&mut raw_ct).unwrap();
+    let study_hash = dicom_lance::spool::sha256_hex(&study_uid);
+
+    spooler
+        .accept_sop(dicom_lance::spool::SopEnvelope {
+            sop_class_uid: sop_class,
+            sop_instance_uid: sop_uid,
+            transfer_syntax_uid: "1.2.840.10008.1.2.1".to_string(),
+            study_instance_uid: None,
+            series_instance_uid: None,
+            calling_ae: Some("CT_01".to_string()),
+            called_ae: Some("TOMO_GW".to_string()),
+            association_id: Some(1),
+            payload: dicom_lance::spool::SpoolPayload::Part10Bytes(bytes::Bytes::from(raw_ct)),
+        })
+        .await
+        .unwrap();
+    assert_eq!(spooler.flush_all().await.unwrap().len(), 1);
+
+    let cfg = ServerConfig {
+        ingest_mode: dicom_lance::spool::IngestMode::Staging,
+        dimse_ae_title: Some("TOMO_GW".to_string()),
+        ..ServerConfig::default()
+    };
+    let app = dicom_lance::api::build_router_with_gateway_services(
+        store,
+        None,
+        cfg,
+        metrics,
+        jobs,
+        audit,
+        webhooks,
+        Some(Arc::clone(&spooler)),
+    );
+
+    // Register STOW_DEST peer and configure egress policy.
+    let reg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/gateway/peers")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "ae_title": "STOW_DEST",
+                        "endpoint": format!("http://{stow_addr}/studies"),
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reg_resp.status(), StatusCode::CREATED);
+
+    let put_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/gateway/peers/STOW_DEST/policy")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "target_transfer_syntax": "1.2.840.10008.1.2",
+                        "tag_overrides": { "00080080": "COERCED HOSPITAL" },
+                        "strip_tags": ["00081010"],
+                        "strip_private_tags": true,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/gateway/peers/STOW_DEST/policy")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_json: serde_json::Value =
+        serde_json::from_slice(&get_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(get_json["configured"], true);
+
+    let status_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/gateway/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&status_resp.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let peer_entry = status_json["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["ae_title"] == "STOW_DEST")
+        .expect("STOW_DEST in status");
+    assert_eq!(peer_entry["has_egress_policy"], true);
+
+    // Route study through STOW_DEST and verify egress coercion + transcoding.
+    let route_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/studies/{study_hash}/route"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "destination_ae": "STOW_DEST" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(route_resp.status(), StatusCode::OK);
+
+    {
+        let captured = captured_dcm.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        let parsed = dicom_object::from_reader(std::io::Cursor::new(&captured[0])).unwrap();
+        assert_eq!(parsed.meta().transfer_syntax().trim(), "1.2.840.10008.1.2");
+        assert_eq!(
+            parsed
+                .element(dicom_dictionary_std::tags::INSTITUTION_NAME)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .trim(),
+            "COERCED HOSPITAL"
+        );
+        assert!(parsed
+            .element_opt(dicom_dictionary_std::tags::STATION_NAME)
+            .unwrap()
+            .is_none());
+        assert!(parsed.iter().all(|e| e.tag().0 % 2 == 0));
+        assert!(parsed.decode_pixel_data().is_ok());
+    }
+
+    // Delete policy and confirm cleanup.
+    let del_resp = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/gateway/peers/STOW_DEST/policy")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    stow_task.abort();
+    spooler.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn gateway_mwl_query_validates_peer_and_rejects_stow_targets() {
+    let tmp = TempDir::new().unwrap();
+    let lake_dir = tmp.path().join("lake");
+
+    let store = Arc::new(DicomLanceStore::new(&lake_dir));
+    let metrics = Arc::new(AppMetrics::new());
+    let jobs = Arc::new(dicom_lance::jobs::JobManager::new());
+    let audit = Arc::new(dicom_lance::audit::AuditSink::noop());
+    let webhooks = Arc::new(dicom_lance::webhooks::WebhookDispatcher::new(
+        Vec::new(),
+        Arc::clone(&metrics),
+    ));
+
+    let cfg = ServerConfig {
+        dimse_ae_title: Some("TOMO_GW".to_string()),
+        ..ServerConfig::default()
+    };
+    let app = dicom_lance::api::build_router_with_gateway_services(
+        store, None, cfg, metrics, jobs, audit, webhooks, None,
+    );
+
+    // Unknown peer returns 400.
+    let unknown_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/gateway/mwl/query")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "source_ae": "NO_SUCH_MWL" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Register a STOW-RS peer and confirm MWL rejects it with 400.
+    let reg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/gateway/peers")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "ae_title": "STOW_DEST",
+                        "endpoint": "https://pacs.example.org/dicomweb/studies",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reg_resp.status(), StatusCode::CREATED);
+
+    let stow_resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/gateway/mwl/query")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "source_ae": "STOW_DEST" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stow_resp.status(), StatusCode::BAD_REQUEST);
+}
