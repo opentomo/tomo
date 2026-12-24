@@ -172,13 +172,13 @@ storescu -aet DCMTK_SCU -aec TOMO -xi 127.0.0.1 "$DIMSE_PORT" "$WORKDIR/ts-test/
 cp "$WORKDIR/ts-test/base.dcm" "$WORKDIR/ts-test/rle-src.dcm"
 dcmodify -nb -m "(0020,000D)=2.25.7100003" -m "(0020,000E)=2.25.7100003.1" -m "(0008,0018)=2.25.7100003.1.1" -m "(0010,0020)=TS-PAT-RLE" "$WORKDIR/ts-test/rle-src.dcm"
 dcmcrle "$WORKDIR/ts-test/rle-src.dcm" "$WORKDIR/ts-test/rle.dcm"
-storescu -aet DCMTK_SCU -aec TOMO +xa 127.0.0.1 "$DIMSE_PORT" "$WORKDIR/ts-test/rle.dcm"
+storescu -aet DCMTK_SCU -aec TOMO -xr 127.0.0.1 "$DIMSE_PORT" "$WORKDIR/ts-test/rle.dcm"
 
 # 4) Deflated Explicit VR Little Endian
 cp "$WORKDIR/ts-test/base.dcm" "$WORKDIR/ts-test/deflated-src.dcm"
 dcmodify -nb -m "(0020,000D)=2.25.7100004" -m "(0020,000E)=2.25.7100004.1" -m "(0008,0018)=2.25.7100004.1.1" -m "(0010,0020)=TS-PAT-DEFL" "$WORKDIR/ts-test/deflated-src.dcm"
 dcmconv +td "$WORKDIR/ts-test/deflated-src.dcm" "$WORKDIR/ts-test/deflated.dcm"
-storescu -aet DCMTK_SCU -aec TOMO +xa 127.0.0.1 "$DIMSE_PORT" "$WORKDIR/ts-test/deflated.dcm"
+storescu -aet DCMTK_SCU -aec TOMO -xd 127.0.0.1 "$DIMSE_PORT" "$WORKDIR/ts-test/deflated.dcm"
 
 for uid in 2.25.7100001 2.25.7100002 2.25.7100003 2.25.7100004; do
   count="$(curl -sf "http://127.0.0.1:$HTTP_PORT/dicomweb/studies?StudyInstanceUID=$uid" | jq 'length')"
