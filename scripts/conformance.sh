@@ -100,7 +100,7 @@ wait_tcp() {
   return 1
 }
 
-for cmd in buf curl jq openssl echoscu storescu findscu getscu movescu storescp dcmconv dcmrle dcmftest dcmodify dump2dcm wlmscpfs dciodvfy docker; do
+for cmd in buf curl jq openssl echoscu storescu findscu getscu movescu storescp dcmconv dcmcrle dcmftest dcmodify dump2dcm wlmscpfs dciodvfy docker; do
   require_cmd "$cmd"
 done
 
@@ -118,7 +118,7 @@ echo "PASS: buf lint proto"
 echo "================================================================"
 echo "Starting primary Tomo instance (HTTP :$HTTP_PORT, DIMSE :$DIMSE_PORT)"
 echo "================================================================"
-mkdir -p "$WORKDIR/data-main" "$WORKDIR/movescp-out" "$WORKDIR/cget-out" "$WORKDIR/ts-test" "$WORKDIR/iod" "$WORKDIR/mwl" "$WORKDIR/tls" "$WORKDIR/orthanc"
+mkdir -p "$WORKDIR/data-main" "$WORKDIR/spool-main" "$WORKDIR/movescp-out" "$WORKDIR/cget-out" "$WORKDIR/ts-test" "$WORKDIR/iod" "$WORKDIR/mwl" "$WORKDIR/tls" "$WORKDIR/orthanc"
 
 "$TOMO_BIN" \
   --seed-on-start \
@@ -128,6 +128,8 @@ mkdir -p "$WORKDIR/data-main" "$WORKDIR/movescp-out" "$WORKDIR/cget-out" "$WORKD
   --dimse-port "$DIMSE_PORT" \
   --dimse-ae-title TOMO \
   --dimse-move-dest "DCMTKSCP=127.0.0.1:$MOVESCP_PORT" \
+  --ingest-mode both \
+  --spool-dir "$WORKDIR/spool-main" \
   --data-dir "$WORKDIR/data-main" \
   >"$WORKDIR/tomo-main.log" 2>&1 &
 PIDS+=($!)
@@ -155,23 +157,27 @@ echo "PASS: echoscu"
 
 echo "--- 2b. C-STORE across 4 transfer syntaxes ---"
 # 1) Explicit VR Little Endian
-dcmconv +te "$WORKDIR/ts-test/base.dcm" "$WORKDIR/ts-test/evrle.dcm"
-dcmodify -nb -m "(0020,000D)=2.25.7100001" -m "(0020,000E)=2.25.7100001.1" -m "(0008,0018)=2.25.7100001.1.1" -m "(0010,0020)=TS-PAT-EVRLE" "$WORKDIR/ts-test/evrle.dcm"
+cp "$WORKDIR/ts-test/base.dcm" "$WORKDIR/ts-test/evrle-src.dcm"
+dcmodify -nb -m "(0020,000D)=2.25.7100001" -m "(0020,000E)=2.25.7100001.1" -m "(0008,0018)=2.25.7100001.1.1" -m "(0010,0020)=TS-PAT-EVRLE" "$WORKDIR/ts-test/evrle-src.dcm"
+dcmconv +te "$WORKDIR/ts-test/evrle-src.dcm" "$WORKDIR/ts-test/evrle.dcm"
 storescu -aet DCMTK_SCU -aec TOMO -xe 127.0.0.1 "$DIMSE_PORT" "$WORKDIR/ts-test/evrle.dcm"
 
 # 2) Implicit VR Little Endian
-dcmconv +ti "$WORKDIR/ts-test/base.dcm" "$WORKDIR/ts-test/ivrle.dcm"
-dcmodify -nb -m "(0020,000D)=2.25.7100002" -m "(0020,000E)=2.25.7100002.1" -m "(0008,0018)=2.25.7100002.1.1" -m "(0010,0020)=TS-PAT-IVRLE" "$WORKDIR/ts-test/ivrle.dcm"
+cp "$WORKDIR/ts-test/base.dcm" "$WORKDIR/ts-test/ivrle-src.dcm"
+dcmodify -nb -m "(0020,000D)=2.25.7100002" -m "(0020,000E)=2.25.7100002.1" -m "(0008,0018)=2.25.7100002.1.1" -m "(0010,0020)=TS-PAT-IVRLE" "$WORKDIR/ts-test/ivrle-src.dcm"
+dcmconv +ti "$WORKDIR/ts-test/ivrle-src.dcm" "$WORKDIR/ts-test/ivrle.dcm"
 storescu -aet DCMTK_SCU -aec TOMO -xi 127.0.0.1 "$DIMSE_PORT" "$WORKDIR/ts-test/ivrle.dcm"
 
 # 3) RLE Lossless
-dcmrle "$WORKDIR/ts-test/base.dcm" "$WORKDIR/ts-test/rle.dcm"
-dcmodify -nb -m "(0020,000D)=2.25.7100003" -m "(0020,000E)=2.25.7100003.1" -m "(0008,0018)=2.25.7100003.1.1" -m "(0010,0020)=TS-PAT-RLE" "$WORKDIR/ts-test/rle.dcm"
+cp "$WORKDIR/ts-test/base.dcm" "$WORKDIR/ts-test/rle-src.dcm"
+dcmodify -nb -m "(0020,000D)=2.25.7100003" -m "(0020,000E)=2.25.7100003.1" -m "(0008,0018)=2.25.7100003.1.1" -m "(0010,0020)=TS-PAT-RLE" "$WORKDIR/ts-test/rle-src.dcm"
+dcmcrle "$WORKDIR/ts-test/rle-src.dcm" "$WORKDIR/ts-test/rle.dcm"
 storescu -aet DCMTK_SCU -aec TOMO +xa 127.0.0.1 "$DIMSE_PORT" "$WORKDIR/ts-test/rle.dcm"
 
 # 4) Deflated Explicit VR Little Endian
-dcmconv +xd "$WORKDIR/ts-test/base.dcm" "$WORKDIR/ts-test/deflated.dcm"
-dcmodify -nb -m "(0020,000D)=2.25.7100004" -m "(0020,000E)=2.25.7100004.1" -m "(0008,0018)=2.25.7100004.1.1" -m "(0010,0020)=TS-PAT-DEFL" "$WORKDIR/ts-test/deflated.dcm"
+cp "$WORKDIR/ts-test/base.dcm" "$WORKDIR/ts-test/deflated-src.dcm"
+dcmodify -nb -m "(0020,000D)=2.25.7100004" -m "(0020,000E)=2.25.7100004.1" -m "(0008,0018)=2.25.7100004.1.1" -m "(0010,0020)=TS-PAT-DEFL" "$WORKDIR/ts-test/deflated-src.dcm"
+dcmconv +td "$WORKDIR/ts-test/deflated-src.dcm" "$WORKDIR/ts-test/deflated.dcm"
 storescu -aet DCMTK_SCU -aec TOMO +xa 127.0.0.1 "$DIMSE_PORT" "$WORKDIR/ts-test/deflated.dcm"
 
 for uid in 2.25.7100001 2.25.7100002 2.25.7100003 2.25.7100004; do
@@ -446,31 +452,21 @@ echo "PASS: dciodvfy IOD validation across all 8 objects"
 echo "================================================================"
 echo "Pillar 6: Live Orthanc Cross-PACS Interop ($ORTHANC_IMAGE)"
 echo "================================================================"
-cat >"$WORKDIR/orthanc/orthanc.json" <<EOF
-{
-  "Name": "ORTHANC",
-  "DicomAet": "ORTHANC",
-  "DicomPort": $ORTHANC_DIMSE_PORT,
-  "HttpPort": $ORTHANC_HTTP_PORT,
-  "RemoteAccessAllowed": true,
-  "AuthenticationEnabled": false,
-  "DicomAlwaysAllowStore": true,
-  "DicomAlwaysAllowFind": true,
-  "DicomAlwaysAllowGet": true,
-  "DicomAlwaysAllowMove": true,
-  "DicomModalities": {
-    "TOMO": ["TOMO", "127.0.0.1", $DIMSE_PORT]
-  },
-  "DicomWeb": {
-    "Enable": true,
-    "Root": "/dicom-web/"
-  }
-}
-EOF
-chmod 644 "$WORKDIR/orthanc/orthanc.json"
-
 docker run -d --name "$ORTHANC_NAME" --network host \
-  -v "$WORKDIR/orthanc/orthanc.json:/etc/orthanc/orthanc.json:ro" \
+  -e DICOM_WEB_PLUGIN_ENABLED=true \
+  -e ORTHANC__NAME=ORTHANC \
+  -e ORTHANC__DICOM_AET=ORTHANC \
+  -e "ORTHANC__DICOM_PORT=$ORTHANC_DIMSE_PORT" \
+  -e "ORTHANC__HTTP_PORT=$ORTHANC_HTTP_PORT" \
+  -e ORTHANC__REMOTE_ACCESS_ALLOWED=true \
+  -e ORTHANC__AUTHENTICATION_ENABLED=false \
+  -e ORTHANC__DICOM_ALWAYS_ALLOW_STORE=true \
+  -e ORTHANC__DICOM_ALWAYS_ALLOW_FIND=true \
+  -e ORTHANC__DICOM_ALWAYS_ALLOW_GET=true \
+  -e ORTHANC__DICOM_ALWAYS_ALLOW_MOVE=true \
+  -e "ORTHANC__DICOM_MODALITIES={\"TOMO\":[\"TOMO\",\"127.0.0.1\",$DIMSE_PORT]}" \
+  -e ORTHANC__DICOM_WEB__ENABLE=true \
+  -e ORTHANC__DICOM_WEB__ROOT=/dicom-web/ \
   "$ORTHANC_IMAGE" >/dev/null
 wait_http "http://127.0.0.1:$ORTHANC_HTTP_PORT/system" "Orthanc HTTP"
 wait_tcp "127.0.0.1" "$ORTHANC_DIMSE_PORT" "Orthanc DIMSE"
