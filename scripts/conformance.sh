@@ -26,7 +26,7 @@ MOVESCP_PORT="${TOMO_MOVESCP_PORT:-11115}"
 MWL_PORT="${TOMO_MWL_PORT:-11116}"
 ORTHANC_HTTP_PORT="${ORTHANC_HTTP_PORT:-18042}"
 ORTHANC_DIMSE_PORT="${ORTHANC_DIMSE_PORT:-14242}"
-ORTHANC_IMAGE="${ORTHANC_IMAGE:-orthancteam/orthanc:24.12.1}"
+ORTHANC_IMAGE="${ORTHANC_IMAGE:-orthancteam/orthanc:26.12.0}"
 
 CT_STUDY_UID="1.2.826.0.1.3680043.10.5432.1001"
 CT_SERIES_UID="1.2.826.0.1.3680043.10.5432.1001.1"
@@ -48,6 +48,10 @@ cleanup() {
     fi
   done
   if command -v docker >/dev/null 2>&1; then
+    if [ "$exit_code" -ne 0 ] && docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$ORTHANC_NAME"; then
+      echo "=== docker logs $ORTHANC_NAME ===" >&2
+      docker logs --tail 60 "$ORTHANC_NAME" >&2 || true
+    fi
     docker rm -f "$ORTHANC_NAME" >/dev/null 2>&1 || true
   fi
   if [ "$exit_code" -ne 0 ]; then
