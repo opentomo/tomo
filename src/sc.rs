@@ -324,16 +324,46 @@ pub fn build_secondary_capture_part10(
 
     put_if_nonempty(&mut obj, tags::PATIENT_ID, VR::LO, &parent.patient_id);
     put_if_nonempty(&mut obj, tags::PATIENT_NAME, VR::PN, &parent.patient_name);
-    put_if_nonempty(
-        &mut obj,
+    obj.put_element(DataElement::new(
+        tags::PATIENT_BIRTH_DATE,
+        VR::DA,
+        PrimitiveValue::from(""),
+    ));
+    obj.put_element(DataElement::new(
+        tags::PATIENT_SEX,
+        VR::CS,
+        PrimitiveValue::from(""),
+    ));
+    obj.put_element(DataElement::new(
         tags::ACCESSION_NUMBER,
         VR::SH,
-        &parent.accession_number,
-    );
-    put_if_nonempty(&mut obj, tags::STUDY_DATE, VR::DA, &parent.study_date);
-    if let Some(ref st) = parent.study_time {
-        put_if_nonempty(&mut obj, tags::STUDY_TIME, VR::TM, st);
-    }
+        PrimitiveValue::from(parent.accession_number.as_str()),
+    ));
+    obj.put_element(DataElement::new(
+        tags::STUDY_DATE,
+        VR::DA,
+        PrimitiveValue::from(parent.study_date.as_str()),
+    ));
+    obj.put_element(DataElement::new(
+        tags::STUDY_TIME,
+        VR::TM,
+        PrimitiveValue::from(parent.study_time.as_deref().unwrap_or("")),
+    ));
+    obj.put_element(DataElement::new(
+        tags::REFERRING_PHYSICIAN_NAME,
+        VR::PN,
+        PrimitiveValue::from(""),
+    ));
+    obj.put_element(DataElement::new(
+        tags::STUDY_ID,
+        VR::SH,
+        PrimitiveValue::from(""),
+    ));
+    obj.put_element(DataElement::new(
+        tags::MANUFACTURER,
+        VR::LO,
+        PrimitiveValue::from("Tomo"),
+    ));
     put_if_nonempty(
         &mut obj,
         tags::STUDY_DESCRIPTION,

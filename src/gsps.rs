@@ -308,6 +308,8 @@ pub fn build_gsps_part10(
     put_str(&mut pr, tags::SPECIFIC_CHARACTER_SET, VR::CS, "ISO_IR 192");
     put_str(&mut pr, tags::PATIENT_ID, VR::LO, &parent.patient_id);
     put_str(&mut pr, tags::PATIENT_NAME, VR::PN, &parent.patient_name);
+    put_str(&mut pr, tags::PATIENT_BIRTH_DATE, VR::DA, "");
+    put_str(&mut pr, tags::PATIENT_SEX, VR::CS, "");
     put_str(
         &mut pr,
         tags::ACCESSION_NUMBER,
@@ -315,6 +317,15 @@ pub fn build_gsps_part10(
         &parent.accession_number,
     );
     put_str(&mut pr, tags::STUDY_DATE, VR::DA, &parent.study_date);
+    put_str(
+        &mut pr,
+        tags::STUDY_TIME,
+        VR::TM,
+        parent.study_time.as_deref().unwrap_or(""),
+    );
+    put_str(&mut pr, tags::REFERRING_PHYSICIAN_NAME, VR::PN, "");
+    put_str(&mut pr, tags::STUDY_ID, VR::SH, "");
+    put_str(&mut pr, tags::MANUFACTURER, VR::LO, "Tomo");
     put_str(
         &mut pr,
         tags::STUDY_DESCRIPTION,

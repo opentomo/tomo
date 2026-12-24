@@ -5,14 +5,17 @@ use dicom_core::{DataElement, Length, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::{tags, uids};
 use dicom_object::{FileMetaTableBuilder, InMemDicomObject, WithMetaError};
 
+use crate::dimse::{IMPL_CLASS_UID, IMPL_VERSION_NAME};
 use crate::seg::rgb_to_dicom_cielab;
 
 pub const CT_STUDY_UID: &str = "1.2.826.0.1.3680043.10.5432.1001";
 pub const CT_SERIES_UID: &str = "1.2.826.0.1.3680043.10.5432.1001.1";
 pub const CT_SR_SERIES_UID: &str = "1.2.826.0.1.3680043.10.5432.1001.2";
 pub const CT_SEG_SERIES_UID: &str = "1.2.826.0.1.3680043.10.5432.1001.3";
+pub const CT_FRAME_OF_REF_UID: &str = "1.2.826.0.1.3680043.10.5432.1001.99";
 pub const MR_STUDY_UID: &str = "1.2.826.0.1.3680043.10.5432.2001";
 pub const MR_SERIES_UID: &str = "1.2.826.0.1.3680043.10.5432.2001.1";
+pub const MR_FRAME_OF_REF_UID: &str = "1.2.826.0.1.3680043.10.5432.2001.99";
 
 pub const CT_SLICES: usize = 64;
 pub const CT_DIM: usize = 192;
@@ -84,7 +87,9 @@ fn write_dicom(
         FileMetaTableBuilder::new()
             .transfer_syntax(uids::EXPLICIT_VR_LITTLE_ENDIAN)
             .media_storage_sop_class_uid(sop_class_uid)
-            .media_storage_sop_instance_uid(sop_instance_uid),
+            .media_storage_sop_instance_uid(sop_instance_uid)
+            .implementation_class_uid(IMPL_CLASS_UID)
+            .implementation_version_name(IMPL_VERSION_NAME),
     )?;
     file_obj.write_to_file(path)?;
     Ok(())
@@ -194,11 +199,39 @@ fn mr_voxel_signal(x_mm: f64, y_mm: f64, z_mm: f64) -> f64 {
     sig
 }
 
-fn sr_text_item(concept_meaning: &str, text_value: &str) -> InMemDicomObject {
-    let mut concept_item = InMemDicomObject::new_empty();
-    put_str(&mut concept_item, tags::CODE_VALUE, VR::SH, "121071");
-    put_str(&mut concept_item, tags::CODING_SCHEME_DESIGNATOR, VR::SH, "DCM");
-    put_str(&mut concept_item, tags::CODE_MEANING, VR::LO, concept_meaning);
+fn make_code_item(code_value: &str, scheme: &str, meaning: &str) -> InMemDicomObject {
+    let mut item = InMemDicomObject::new_empty();
+    put_str(&mut item, tags::CODE_VALUE, VR::SH, code_value);
+    put_str(&mut item, tags::CODING_SCHEME_DESIGNATOR, VR::SH, scheme);
+    put_str(&mut item, tags::CODE_MEANING, VR::LO, meaning);
+    item
+}
+
+struct PatientStudyMeta<'a> {
+    patient_id: &'a str,
+    patient_name: &'a str,
+    accession: &'a str,
+    study_date: &'a str,
+    study_time: &'a str,
+    study_id: &'a str,
+    study_description: &'a str,
+}
+
+fn put_common_patient_study_attrs(obj: &mut InMemDicomObject, meta: &PatientStudyMeta<'_>) {
+    put_str(obj, tags::PATIENT_ID, VR::LO, meta.patient_id);
+    put_str(obj, tags::PATIENT_NAME, VR::PN, meta.patient_name);
+    put_str(obj, tags::PATIENT_BIRTH_DATE, VR::DA, "");
+    put_str(obj, tags::PATIENT_SEX, VR::CS, "");
+    put_str(obj, tags::ACCESSION_NUMBER, VR::SH, meta.accession);
+    put_str(obj, tags::STUDY_DATE, VR::DA, meta.study_date);
+    put_str(obj, tags::STUDY_TIME, VR::TM, meta.study_time);
+    put_str(obj, tags::REFERRING_PHYSICIAN_NAME, VR::PN, "");
+    put_str(obj, tags::STUDY_ID, VR::SH, meta.study_id);
+    put_str(obj, tags::STUDY_DESCRIPTION, VR::LO, meta.study_description);
+}
+
+fn sr_text_item(code_value: &str, concept_meaning: &str, text_value: &str) -> InMemDicomObject {
+    let concept_item = make_code_item(code_value, "DCM", concept_meaning);
 
     let mut item = InMemDicomObject::new_empty();
     put_str(&mut item, tags::RELATIONSHIP_TYPE, VR::CS, "CONTAINS");
@@ -230,6 +263,16 @@ pub fn generate_phantom_dicom_files(out_dir: &Path) -> Result<Vec<PathBuf>, Phan
     let ct_origin_x = -(CT_DIM as f64 * ct_spacing) * 0.5;
     let ct_origin_y = -(CT_DIM as f64 * ct_spacing) * 0.5;
 
+    let ct_meta = PatientStudyMeta {
+        patient_id: "PAT-ONC-001",
+        patient_name: "Rivera^Elena",
+        accession: "ACC-CT-2026-0142",
+        study_date: "20261115",
+        study_time: "101500",
+        study_id: "1",
+        study_description: "CT Chest w/ Contrast - Pulmonary Nodule Surveillance",
+    };
+
     for z_idx in 0..CT_SLICES {
         let z_mm = -80.0 + (z_idx as f64) * ct_thickness;
         let mut pixels = Vec::with_capacity(CT_DIM * CT_DIM * 2);
@@ -244,18 +287,13 @@ pub fn generate_phantom_dicom_files(out_dir: &Path) -> Result<Vec<PathBuf>, Phan
         }
 
         let mut obj = InMemDicomObject::new_empty();
-        put_str(&mut obj, tags::PATIENT_ID, VR::LO, "PAT-ONC-001");
-        put_str(&mut obj, tags::PATIENT_NAME, VR::PN, "Rivera^Elena");
-        put_str(&mut obj, tags::ACCESSION_NUMBER, VR::SH, "ACC-CT-2026-0142");
-        put_str(&mut obj, tags::STUDY_DATE, VR::DA, "20261115");
-        put_str(
-            &mut obj,
-            tags::STUDY_DESCRIPTION,
-            VR::LO,
-            "CT Chest w/ Contrast - Pulmonary Nodule Surveillance",
-        );
+        put_common_patient_study_attrs(&mut obj, &ct_meta);
+        put_str(&mut obj, tags::IMAGE_TYPE, VR::CS, "ORIGINAL\\PRIMARY\\AXIAL");
         put_str(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, CT_STUDY_UID);
         put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, CT_SERIES_UID);
+        put_str(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, CT_FRAME_OF_REF_UID);
+        put_str(&mut obj, tags::POSITION_REFERENCE_INDICATOR, VR::LO, "");
+        put_str(&mut obj, tags::KVP, VR::DS, "120");
         put_str(&mut obj, tags::MODALITY, VR::CS, "CT");
         put_str(&mut obj, tags::BODY_PART_EXAMINED, VR::CS, "CHEST");
         put_str(&mut obj, Tag(0x0008, 0x0080), VR::LO, "Tomo Clinical Research Hospital");
@@ -338,16 +376,12 @@ pub fn generate_phantom_dicom_files(out_dir: &Path) -> Result<Vec<PathBuf>, Phan
     {
         let mut sr = InMemDicomObject::new_empty();
         put_str(&mut sr, tags::SPECIFIC_CHARACTER_SET, VR::CS, "ISO_IR 192");
-        put_str(&mut sr, tags::PATIENT_ID, VR::LO, "PAT-ONC-001");
-        put_str(&mut sr, tags::PATIENT_NAME, VR::PN, "Rivera^Elena");
-        put_str(&mut sr, tags::ACCESSION_NUMBER, VR::SH, "ACC-CT-2026-0142");
-        put_str(&mut sr, tags::STUDY_DATE, VR::DA, "20261115");
-        put_str(
-            &mut sr,
-            tags::STUDY_DESCRIPTION,
-            VR::LO,
-            "CT Chest w/ Contrast - Pulmonary Nodule Surveillance",
-        );
+        put_common_patient_study_attrs(&mut sr, &ct_meta);
+        put_str(&mut sr, tags::MANUFACTURER, VR::LO, "Tomo");
+        put_str(&mut sr, tags::CONTENT_DATE, VR::DA, "20261115");
+        put_str(&mut sr, tags::CONTENT_TIME, VR::TM, "101500");
+        put_str(&mut sr, tags::COMPLETION_FLAG, VR::CS, "COMPLETE");
+        put_str(&mut sr, tags::VERIFICATION_FLAG, VR::CS, "UNVERIFIED");
         put_str(&mut sr, tags::STUDY_INSTANCE_UID, VR::UI, CT_STUDY_UID);
         put_str(&mut sr, tags::SERIES_INSTANCE_UID, VR::UI, CT_SR_SERIES_UID);
         put_str(&mut sr, tags::MODALITY, VR::CS, "SR");
@@ -361,19 +395,67 @@ pub fn generate_phantom_dicom_files(out_dir: &Path) -> Result<Vec<PathBuf>, Phan
         );
         put_str(&mut sr, tags::INSTANCE_NUMBER, VR::IS, "1");
         sr.put_element(DataElement::new(
+            tags::PERFORMED_PROCEDURE_CODE_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::new(vec![], Length::UNDEFINED),
+        ));
+        put_str(&mut sr, tags::VALUE_TYPE, VR::CS, "CONTAINER");
+        put_str(&mut sr, tags::CONTINUITY_OF_CONTENT, VR::CS, "SEPARATE");
+        sr.put_element(DataElement::new(
+            tags::CONCEPT_NAME_CODE_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::new(
+                vec![make_code_item("126000", "DCM", "Imaging Measurement Report")],
+                Length::UNDEFINED,
+            ),
+        ));
+
+        // CurrentRequestedProcedureEvidenceSequence linking SR -> parent CT study/series/SOP
+        let mut ev_sop = InMemDicomObject::new_empty();
+        put_str(&mut ev_sop, tags::REFERENCED_SOP_CLASS_UID, VR::UI, uids::CT_IMAGE_STORAGE);
+        put_str(
+            &mut ev_sop,
+            tags::REFERENCED_SOP_INSTANCE_UID,
+            VR::UI,
+            &format!("{CT_SERIES_UID}.23"),
+        );
+        let mut ev_series = InMemDicomObject::new_empty();
+        put_str(&mut ev_series, tags::SERIES_INSTANCE_UID, VR::UI, CT_SERIES_UID);
+        ev_series.put_element(DataElement::new(
+            tags::REFERENCED_SOP_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::new(vec![ev_sop], Length::UNDEFINED),
+        ));
+        let mut ev_study = InMemDicomObject::new_empty();
+        put_str(&mut ev_study, tags::STUDY_INSTANCE_UID, VR::UI, CT_STUDY_UID);
+        ev_study.put_element(DataElement::new(
+            tags::REFERENCED_SERIES_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::new(vec![ev_series], Length::UNDEFINED),
+        ));
+        sr.put_element(DataElement::new(
+            tags::CURRENT_REQUESTED_PROCEDURE_EVIDENCE_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::new(vec![ev_study], Length::UNDEFINED),
+        ));
+
+        sr.put_element(DataElement::new(
             tags::CONTENT_SEQUENCE,
             VR::SQ,
             DataSetSequence::new(
                 vec![
                     sr_text_item(
+                        "121071",
                         "Finding",
                         "16.2 mm part-solid spiculated pulmonary nodule in Right Upper Lobe (Slice 23, z=-25.0 mm) with ground-glass halo.",
                     ),
                     sr_text_item(
+                        "121073",
                         "Assessment",
                         "Lung-RADS 4B - Suspicious pulmonary malignancy.",
                     ),
                     sr_text_item(
+                        "121075",
                         "Recommendation",
                         "Diagnostic PET/CT and CT-guided biopsy recommended.",
                     ),
@@ -390,18 +472,26 @@ pub fn generate_phantom_dicom_files(out_dir: &Path) -> Result<Vec<PathBuf>, Phan
     // 2b. Bit-packed DICOM SEG for Chest CT RUL Spiculated Nodule (Core + GGO Halo)
     {
         let mut seg = InMemDicomObject::new_empty();
-        put_str(&mut seg, tags::PATIENT_ID, VR::LO, "PAT-ONC-001");
-        put_str(&mut seg, tags::PATIENT_NAME, VR::PN, "Rivera^Elena");
-        put_str(&mut seg, tags::ACCESSION_NUMBER, VR::SH, "ACC-CT-2026-0142");
-        put_str(&mut seg, tags::STUDY_DATE, VR::DA, "20261115");
+        put_common_patient_study_attrs(&mut seg, &ct_meta);
+        put_str(&mut seg, tags::MANUFACTURER, VR::LO, "Tomo");
+        put_str(&mut seg, tags::MANUFACTURER_MODEL_NAME, VR::LO, "Tomo Phantom Generator");
+        put_str(&mut seg, tags::DEVICE_SERIAL_NUMBER, VR::LO, "TOMO-PHANTOM-01");
+        put_str(&mut seg, tags::SOFTWARE_VERSIONS, VR::LO, "0.26.0");
+        put_str(&mut seg, tags::CONTENT_DATE, VR::DA, "20261115");
+        put_str(&mut seg, tags::CONTENT_TIME, VR::TM, "101500");
+        put_str(&mut seg, tags::CONTENT_LABEL, VR::CS, "NODULE_SEG");
         put_str(
             &mut seg,
-            tags::STUDY_DESCRIPTION,
+            tags::CONTENT_DESCRIPTION,
             VR::LO,
-            "CT Chest w/ Contrast - Pulmonary Nodule Surveillance",
+            "RUL Spiculated Nodule AI Segmentation",
         );
+        put_str(&mut seg, tags::CONTENT_CREATOR_NAME, VR::PN, "Tomo^AI");
+        put_str(&mut seg, tags::IMAGE_TYPE, VR::CS, "DERIVED\\PRIMARY");
         put_str(&mut seg, tags::STUDY_INSTANCE_UID, VR::UI, CT_STUDY_UID);
         put_str(&mut seg, tags::SERIES_INSTANCE_UID, VR::UI, CT_SEG_SERIES_UID);
+        put_str(&mut seg, tags::FRAME_OF_REFERENCE_UID, VR::UI, CT_FRAME_OF_REF_UID);
+        put_str(&mut seg, tags::POSITION_REFERENCE_INDICATOR, VR::LO, "");
         put_str(&mut seg, tags::MODALITY, VR::CS, "SEG");
         put_str(&mut seg, tags::BODY_PART_EXAMINED, VR::CS, "CHEST");
         put_str(&mut seg, tags::SERIES_NUMBER, VR::IS, "3");
@@ -423,8 +513,25 @@ pub fn generate_phantom_dicom_files(out_dir: &Path) -> Result<Vec<PathBuf>, Phan
         put_u16(&mut seg, tags::PIXEL_REPRESENTATION, 0);
         put_str(&mut seg, tags::NUMBER_OF_FRAMES, VR::IS, &CT_SEG_FRAMES.to_string());
 
+        let mut ref_inst_items = Vec::new();
+        for z_idx in 17..=27 {
+            let mut ri = InMemDicomObject::new_empty();
+            put_str(&mut ri, tags::REFERENCED_SOP_CLASS_UID, VR::UI, uids::CT_IMAGE_STORAGE);
+            put_str(
+                &mut ri,
+                tags::REFERENCED_SOP_INSTANCE_UID,
+                VR::UI,
+                &format!("{CT_SERIES_UID}.{}", z_idx + 1),
+            );
+            ref_inst_items.push(ri);
+        }
         let mut ref_series_item = InMemDicomObject::new_empty();
         put_str(&mut ref_series_item, tags::SERIES_INSTANCE_UID, VR::UI, CT_SERIES_UID);
+        ref_series_item.put_element(DataElement::new(
+            tags::REFERENCED_INSTANCE_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::new(ref_inst_items, Length::UNDEFINED),
+        ));
         seg.put_element(DataElement::new(
             tags::REFERENCED_SERIES_SEQUENCE,
             VR::SQ,
@@ -440,6 +547,24 @@ pub fn generate_phantom_dicom_files(out_dir: &Path) -> Result<Vec<PathBuf>, Phan
             VR::ST,
             "Spiculated solid component (+38 HU)",
         );
+        put_str(&mut seg_item_1, tags::SEGMENT_ALGORITHM_TYPE, VR::CS, "AUTOMATIC");
+        put_str(&mut seg_item_1, tags::SEGMENT_ALGORITHM_NAME, VR::LO, "TomoPhantom");
+        seg_item_1.put_element(DataElement::new(
+            tags::SEGMENTED_PROPERTY_CATEGORY_CODE_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::new(
+                vec![make_code_item("49755003", "SCT", "Morphologically Abnormal Structure")],
+                Length::UNDEFINED,
+            ),
+        ));
+        seg_item_1.put_element(DataElement::new(
+            tags::SEGMENTED_PROPERTY_TYPE_CODE_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::new(
+                vec![make_code_item("4421005", "SCT", "Nodule")],
+                Length::UNDEFINED,
+            ),
+        ));
         put_u16_slice(
             &mut seg_item_1,
             tags::RECOMMENDED_DISPLAY_CIE_LAB_VALUE,
@@ -455,6 +580,24 @@ pub fn generate_phantom_dicom_files(out_dir: &Path) -> Result<Vec<PathBuf>, Phan
             VR::ST,
             "Perilesional ground-glass opacity (-460 HU)",
         );
+        put_str(&mut seg_item_2, tags::SEGMENT_ALGORITHM_TYPE, VR::CS, "AUTOMATIC");
+        put_str(&mut seg_item_2, tags::SEGMENT_ALGORITHM_NAME, VR::LO, "TomoPhantom");
+        seg_item_2.put_element(DataElement::new(
+            tags::SEGMENTED_PROPERTY_CATEGORY_CODE_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::new(
+                vec![make_code_item("49755003", "SCT", "Morphologically Abnormal Structure")],
+                Length::UNDEFINED,
+            ),
+        ));
+        seg_item_2.put_element(DataElement::new(
+            tags::SEGMENTED_PROPERTY_TYPE_CODE_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::new(
+                vec![make_code_item("4421005", "SCT", "Nodule")],
+                Length::UNDEFINED,
+            ),
+        ));
         put_u16_slice(
             &mut seg_item_2,
             tags::RECOMMENDED_DISPLAY_CIE_LAB_VALUE,
@@ -548,7 +691,27 @@ pub fn generate_phantom_dicom_files(out_dir: &Path) -> Result<Vec<PathBuf>, Phan
             let mut src_img = InMemDicomObject::new_empty();
             put_str(&mut src_img, tags::REFERENCED_SOP_CLASS_UID, VR::UI, uids::CT_IMAGE_STORAGE);
             put_str(&mut src_img, tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, &ref_sop);
+            src_img.put_element(DataElement::new(
+                tags::PURPOSE_OF_REFERENCE_CODE_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::new(
+                    vec![make_code_item(
+                        "121322",
+                        "DCM",
+                        "Source Image for Image Processing Operation",
+                    )],
+                    Length::UNDEFINED,
+                ),
+            ));
             let mut deriv = InMemDicomObject::new_empty();
+            deriv.put_element(DataElement::new(
+                tags::DERIVATION_CODE_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::new(
+                    vec![make_code_item("113076", "DCM", "Segmentation")],
+                    Length::UNDEFINED,
+                ),
+            ));
             deriv.put_element(DataElement::new(
                 tags::SOURCE_IMAGE_SEQUENCE,
                 VR::SQ,
@@ -586,6 +749,16 @@ pub fn generate_phantom_dicom_files(out_dir: &Path) -> Result<Vec<PathBuf>, Phan
     let mr_origin_x = -(MR_DIM as f64 * mr_spacing) * 0.5;
     let mr_origin_y = -(MR_DIM as f64 * mr_spacing) * 0.5;
 
+    let mr_meta = PatientStudyMeta {
+        patient_id: "PAT-NEURO-002",
+        patient_name: "Chen^Marcus",
+        accession: "ACC-MR-2026-0881",
+        study_date: "20261118",
+        study_time: "142000",
+        study_id: "2",
+        study_description: "MRI Brain w/ Contrast - Neuro-Oncology Follow-up",
+    };
+
     for z_idx in 0..MR_SLICES {
         let z_mm = -72.0 + (z_idx as f64) * mr_thickness;
         let mut pixels = Vec::with_capacity(MR_DIM * MR_DIM * 2);
@@ -600,18 +773,22 @@ pub fn generate_phantom_dicom_files(out_dir: &Path) -> Result<Vec<PathBuf>, Phan
         }
 
         let mut obj = InMemDicomObject::new_empty();
-        put_str(&mut obj, tags::PATIENT_ID, VR::LO, "PAT-NEURO-002");
-        put_str(&mut obj, tags::PATIENT_NAME, VR::PN, "Chen^Marcus");
-        put_str(&mut obj, tags::ACCESSION_NUMBER, VR::SH, "ACC-MR-2026-0881");
-        put_str(&mut obj, tags::STUDY_DATE, VR::DA, "20261118");
-        put_str(
-            &mut obj,
-            tags::STUDY_DESCRIPTION,
-            VR::LO,
-            "MRI Brain w/ Contrast - Neuro-Oncology Follow-up",
-        );
+        put_common_patient_study_attrs(&mut obj, &mr_meta);
+        put_str(&mut obj, tags::IMAGE_TYPE, VR::CS, "ORIGINAL\\PRIMARY\\MPR");
         put_str(&mut obj, tags::STUDY_INSTANCE_UID, VR::UI, MR_STUDY_UID);
         put_str(&mut obj, tags::SERIES_INSTANCE_UID, VR::UI, MR_SERIES_UID);
+        put_str(&mut obj, tags::FRAME_OF_REFERENCE_UID, VR::UI, MR_FRAME_OF_REF_UID);
+        put_str(&mut obj, tags::POSITION_REFERENCE_INDICATOR, VR::LO, "");
+        put_str(&mut obj, tags::SCANNING_SEQUENCE, VR::CS, "GR");
+        put_str(&mut obj, tags::SEQUENCE_VARIANT, VR::CS, "SP");
+        put_str(&mut obj, tags::SCAN_OPTIONS, VR::CS, "");
+        put_str(&mut obj, tags::MR_ACQUISITION_TYPE, VR::CS, "3D");
+        put_str(&mut obj, tags::ECHO_TIME, VR::DS, "3.2");
+        put_str(&mut obj, tags::REPETITION_TIME, VR::DS, "8.4");
+        put_str(&mut obj, tags::ECHO_TRAIN_LENGTH, VR::IS, "1");
+        put_str(&mut obj, tags::FLIP_ANGLE, VR::DS, "12");
+        put_str(&mut obj, tags::IMAGED_NUCLEUS, VR::SH, "1H");
+        put_str(&mut obj, tags::MAGNETIC_FIELD_STRENGTH, VR::DS, "3.0");
         put_str(&mut obj, tags::MODALITY, VR::CS, "MR");
         put_str(&mut obj, tags::BODY_PART_EXAMINED, VR::CS, "BRAIN");
         put_str(&mut obj, Tag(0x0008, 0x0080), VR::LO, "Tomo Neuro Imaging Center");

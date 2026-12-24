@@ -445,6 +445,8 @@ pub fn build_tid1500_measurement_sr(
     put_str(&mut sr, tags::SPECIFIC_CHARACTER_SET, VR::CS, "ISO_IR 192");
     put_str(&mut sr, tags::PATIENT_ID, VR::LO, &parent.patient_id);
     put_str(&mut sr, tags::PATIENT_NAME, VR::PN, &parent.patient_name);
+    put_str(&mut sr, tags::PATIENT_BIRTH_DATE, VR::DA, "");
+    put_str(&mut sr, tags::PATIENT_SEX, VR::CS, "");
     put_str(
         &mut sr,
         tags::ACCESSION_NUMBER,
@@ -452,6 +454,27 @@ pub fn build_tid1500_measurement_sr(
         &parent.accession_number,
     );
     put_str(&mut sr, tags::STUDY_DATE, VR::DA, &parent.study_date);
+    put_str(
+        &mut sr,
+        tags::STUDY_TIME,
+        VR::TM,
+        parent.study_time.as_deref().unwrap_or(""),
+    );
+    put_str(&mut sr, tags::REFERRING_PHYSICIAN_NAME, VR::PN, "");
+    put_str(&mut sr, tags::STUDY_ID, VR::SH, "");
+    put_str(&mut sr, tags::MANUFACTURER, VR::LO, "Tomo");
+    put_str(&mut sr, tags::CONTENT_DATE, VR::DA, &parent.study_date);
+    put_str(
+        &mut sr,
+        tags::CONTENT_TIME,
+        VR::TM,
+        parent.study_time.as_deref().unwrap_or("120000"),
+    );
+    sr.put_element(DataElement::new(
+        tags::PERFORMED_PROCEDURE_CODE_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::new(vec![], Length::UNDEFINED),
+    ));
     put_str(
         &mut sr,
         tags::STUDY_DESCRIPTION,
