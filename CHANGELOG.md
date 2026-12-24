@@ -4,6 +4,20 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.26.1] - 2026-12-23
+
+### Added
+- **DICOM PS3.2, IHE & Protobuf Conformance Suite (`#45`)**:
+  - Added the DICOM PS3.2 Conformance Statement (`docs/DICOM_CONFORMANCE_STATEMENT.md`).
+  - Added a 6-pillar CI conformance suite (`scripts/conformance.sh`, `tests/conformance_test.rs`, `proto/buf.yaml`) covering `buf lint`, DCMTK DIMSE across 4 transfer syntaxes, `wlmscpfs` Modality Worklist (IHE RAD SWF.b), BCP 195 TLS/mTLS, `dciodvfy` + `dcsrdump` IOD validation, and live Orthanc (`26.12.0`) cross-PACS interoperability.
+
+### Fixed
+- **DIMSE UTF-8 Character Set (`#45`)**: Preserved `SpecificCharacterSet = ISO_IR 192` on DIMSE `C-FIND` responses (`src/dimse.rs`).
+- **DICOM PS3.3 IOD Compliance (`#45`)**:
+  - Re-packed `BINARY` SEG frames to 1-bit (`BitsAllocated=1`, `BitsStored=1`, `HighBit=0`) during Part-10 reconstruction (`src/part10.rs`).
+  - Added missing mandatory PS3.3 attributes across CT/MR/SEG/SR/TID 1500 SR/GSPS/SC (`src/phantom.rs`, `src/sr.rs`, `src/gsps.rs`, `src/sc.rs`, `src/api.rs`), including `PatientPosition`, `AcquisitionNumber`, `ReferencedPerformedProcedureStepSequence`, `LossyImageCompression`, `DimensionOrganizationSequence`, `DimensionIndexSequence`, `FrameContentSequence`, `DisplayedAreaSelectionSequence`, `GraphicLayerSequence`, `PatientOrientation`, `SourceImageSequence`, and `ReferencedInstanceSequence`, and gated `ReferencedFrameNumber (0008,1160)` to multi-frame SOP classes.
+- **DICOM PS3.15 De-identification Compliance (`#45`)**: Replaced 5 Type 2 tags (`PatientBirthDate`, `PatientSex`, `StudyTime`, `ReferringPhysicianName`, `StudyID`) with zero-length values per Table E.1-1 Action `Z` instead of removing them, and switched to `update_meta` so Group `0002` length recalculates cleanly (`src/deid.rs`).
+
 ## [0.26.0] - 2026-12-22
 
 ### Added

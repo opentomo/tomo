@@ -1,7 +1,7 @@
 # Tomo DICOM Conformance Statement (PS3.2)
 
 **Product**: Tomo — Open Medical Imaging Lakehouse & Gateway  
-**Version**: `0.26.0`  
+**Version**: `0.26.1`  
 **Status**: Research / Non-Diagnostic Reference Implementation (Apache-2.0)  
 **Standard Alignment**: DICOM PS3.2 (Conformance), PS3.3 (IODs), PS3.4 (Service Classes), PS3.7 (DIMSE), PS3.8 (Upper Layer), PS3.10 (Media Storage / File Format), PS3.15 (Security & System Management Profiles), PS3.18 (DICOMweb)
 

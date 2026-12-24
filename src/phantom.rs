@@ -483,7 +483,7 @@ pub fn generate_phantom_dicom_files(out_dir: &Path) -> Result<Vec<PathBuf>, Phan
         put_str(&mut seg, tags::MANUFACTURER, VR::LO, "Tomo");
         put_str(&mut seg, tags::MANUFACTURER_MODEL_NAME, VR::LO, "Tomo Phantom Generator");
         put_str(&mut seg, tags::DEVICE_SERIAL_NUMBER, VR::LO, "TOMO-PHANTOM-01");
-        put_str(&mut seg, tags::SOFTWARE_VERSIONS, VR::LO, "0.26.0");
+        put_str(&mut seg, tags::SOFTWARE_VERSIONS, VR::LO, "0.26.1");
         put_str(&mut seg, tags::CONTENT_DATE, VR::DA, "20261115");
         put_str(&mut seg, tags::CONTENT_TIME, VR::TM, "101500");
         put_str(&mut seg, tags::CONTENT_LABEL, VR::CS, "NODULE_SEG");
