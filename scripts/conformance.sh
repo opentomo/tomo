@@ -180,8 +180,17 @@ dcmodify -nb -m "(0020,000D)=2.25.7100004" -m "(0020,000E)=2.25.7100004.1" -m "(
 dcmconv +td "$WORKDIR/ts-test/deflated-src.dcm" "$WORKDIR/ts-test/deflated.dcm"
 storescu -aet DCMTK_SCU -aec TOMO -xd 127.0.0.1 "$DIMSE_PORT" "$WORKDIR/ts-test/deflated.dcm"
 
+# Flush async spool so all 4 C-STORE studies are committed into Lance before querying.
+curl -sf -X POST "http://127.0.0.1:$HTTP_PORT/api/gateway/spool/flush" >/dev/null || true
 for uid in 2.25.7100001 2.25.7100002 2.25.7100003 2.25.7100004; do
-  count="$(curl -sf "http://127.0.0.1:$HTTP_PORT/dicomweb/studies?StudyInstanceUID=$uid" | jq 'length')"
+  count="0"
+  for _ in $(seq 1 15); do
+    count="$(curl -sf "http://127.0.0.1:$HTTP_PORT/dicomweb/studies?StudyInstanceUID=$uid" | jq 'length')"
+    if [ "$count" = "1" ]; then
+      break
+    fi
+    sleep 1
+  done
   if [ "$count" != "1" ]; then
     echo "ERROR: expected study $uid ingested via C-STORE, got count=$count" >&2
     exit 1
@@ -532,6 +541,7 @@ curl -sf -X POST -d "$INBOUND_OID" "http://127.0.0.1:$ORTHANC_HTTP_PORT/modaliti
 
 FOUND_INBOUND=""
 for _ in $(seq 1 20); do
+  curl -sf -X POST "http://127.0.0.1:$HTTP_PORT/api/gateway/spool/flush" >/dev/null || true
   CNT="$(curl -sf "http://127.0.0.1:$HTTP_PORT/dicomweb/studies?StudyInstanceUID=2.25.7200001" | jq 'length')"
   if [ "$CNT" = "1" ]; then
     FOUND_INBOUND="yes"
@@ -563,7 +573,15 @@ PREFETCH_RESP="$(curl -sf -X POST -H "Content-Type: application/json" \
 echo "$PREFETCH_RESP"
 echo "$PREFETCH_RESP" | jq -e '.candidates_found >= 1 and .moved_priors >= 1 and .failed == 0' >/dev/null
 
-PRIOR_CNT="$(curl -sf "http://127.0.0.1:$HTTP_PORT/dicomweb/studies?StudyInstanceUID=$PRIOR_STUDY_UID" | jq 'length')"
+curl -sf -X POST "http://127.0.0.1:$HTTP_PORT/api/gateway/spool/flush" >/dev/null || true
+PRIOR_CNT="0"
+for _ in $(seq 1 15); do
+  PRIOR_CNT="$(curl -sf "http://127.0.0.1:$HTTP_PORT/dicomweb/studies?StudyInstanceUID=$PRIOR_STUDY_UID" | jq 'length')"
+  if [ "$PRIOR_CNT" = "1" ]; then
+    break
+  fi
+  sleep 1
+done
 if [ "$PRIOR_CNT" != "1" ]; then
   echo "ERROR: expected prefetched prior study $PRIOR_STUDY_UID in Tomo, got count=$PRIOR_CNT" >&2
   exit 1

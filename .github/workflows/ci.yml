@@ -251,6 +251,8 @@ jobs:
             dcmtk dicom3tools openssl jq curl protobuf-compiler libprotobuf-dev
 
       - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ github.token }}
 
       - uses: dtolnay/rust-toolchain@stable
 
