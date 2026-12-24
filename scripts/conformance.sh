@@ -346,23 +346,27 @@ EOF
 
 # Trusted CA + server + client
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout "$WORKDIR/tls/ca.key" -out "$WORKDIR/tls/ca.crt" \
-  -subj "/CN=Tomo Conformance Test CA" -extfile "$WORKDIR/tls/ca.ext" >/dev/null 2>&1
+  -subj "/CN=Tomo Conformance Test CA" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" >/dev/null
 openssl req -newkey rsa:2048 -nodes -keyout "$WORKDIR/tls/server.key" -out "$WORKDIR/tls/server.csr" \
-  -subj "/CN=localhost" >/dev/null 2>&1
+  -subj "/CN=localhost" >/dev/null
 openssl x509 -req -in "$WORKDIR/tls/server.csr" -CA "$WORKDIR/tls/ca.crt" -CAkey "$WORKDIR/tls/ca.key" -CAcreateserial \
-  -out "$WORKDIR/tls/server.crt" -days 2 -extfile "$WORKDIR/tls/server.ext" >/dev/null 2>&1
+  -out "$WORKDIR/tls/server.crt" -days 2 -extfile "$WORKDIR/tls/server.ext" >/dev/null
 openssl req -newkey rsa:2048 -nodes -keyout "$WORKDIR/tls/client.key" -out "$WORKDIR/tls/client.csr" \
-  -subj "/CN=conformance-scu" >/dev/null 2>&1
+  -subj "/CN=conformance-scu" >/dev/null
 openssl x509 -req -in "$WORKDIR/tls/client.csr" -CA "$WORKDIR/tls/ca.crt" -CAkey "$WORKDIR/tls/ca.key" -CAcreateserial \
-  -out "$WORKDIR/tls/client.crt" -days 2 -extfile "$WORKDIR/tls/client.ext" >/dev/null 2>&1
+  -out "$WORKDIR/tls/client.crt" -days 2 -extfile "$WORKDIR/tls/client.ext" >/dev/null
 
 # Untrusted CA + untrusted client
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout "$WORKDIR/tls/bad-ca.key" -out "$WORKDIR/tls/bad-ca.crt" \
-  -subj "/CN=Untrusted Test CA" -extfile "$WORKDIR/tls/ca.ext" >/dev/null 2>&1
+  -subj "/CN=Untrusted Test CA" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" >/dev/null
 openssl req -newkey rsa:2048 -nodes -keyout "$WORKDIR/tls/bad-client.key" -out "$WORKDIR/tls/bad-client.csr" \
-  -subj "/CN=untrusted-scu" >/dev/null 2>&1
+  -subj "/CN=untrusted-scu" >/dev/null
 openssl x509 -req -in "$WORKDIR/tls/bad-client.csr" -CA "$WORKDIR/tls/bad-ca.crt" -CAkey "$WORKDIR/tls/bad-ca.key" -CAcreateserial \
-  -out "$WORKDIR/tls/bad-client.crt" -days 2 -extfile "$WORKDIR/tls/client.ext" >/dev/null 2>&1
+  -out "$WORKDIR/tls/bad-client.crt" -days 2 -extfile "$WORKDIR/tls/client.ext" >/dev/null
 
 mkdir -p "$WORKDIR/data-tls"
 "$TOMO_BIN" \
