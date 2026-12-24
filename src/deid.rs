@@ -200,12 +200,19 @@ fn format_dicom_tag(tag: Tag) -> String {
     format!("{:04X}{:04X}", tag.0, tag.1)
 }
 
+/// PS3.15 Table E.1-1 Action `Z` tags: mandatory Type 2 attributes replaced with zero-length value.
+const PHI_ZERO_LENGTH_TAGS: &[(Tag, VR)] = &[
+    (Tag(0x0010, 0x0030), VR::DA), // PatientBirthDate
+    (Tag(0x0010, 0x0040), VR::CS), // PatientSex
+    (Tag(0x0008, 0x0030), VR::TM), // StudyTime
+    (Tag(0x0008, 0x0090), VR::PN), // ReferringPhysicianName
+    (Tag(0x0020, 0x0010), VR::SH), // StudyID
+];
+
 /// PS3.15 Basic Profile direct PHI & observer tags removed during de-identification.
 const PHI_REMOVE_TAGS: &[Tag] = &[
     // Patient identifiers & demographics
-    Tag(0x0010, 0x0030), // PatientBirthDate
     Tag(0x0010, 0x0032), // PatientBirthTime
-    Tag(0x0010, 0x0040), // PatientSex
     Tag(0x0010, 0x1010), // PatientAge
     Tag(0x0010, 0x1020), // PatientSize
     Tag(0x0010, 0x1030), // PatientWeight
@@ -222,7 +229,6 @@ const PHI_REMOVE_TAGS: &[Tag] = &[
     Tag(0x0008, 0x0081), // InstitutionAddress
     Tag(0x0008, 0x1040), // InstitutionalDepartmentName
     Tag(0x0008, 0x1010), // StationName
-    Tag(0x0008, 0x0090), // ReferringPhysicianName
     Tag(0x0008, 0x0092), // ReferringPhysicianAddress
     Tag(0x0008, 0x0094), // ReferringPhysicianTelephoneNumbers
     Tag(0x0008, 0x1050), // PerformingPhysicianName
@@ -231,14 +237,12 @@ const PHI_REMOVE_TAGS: &[Tag] = &[
     Tag(0x0032, 0x1032), // RequestingPhysician
     Tag(0x0018, 0x1000), // DeviceSerialNumber
     // Exact times & study/acquisition timestamps
-    Tag(0x0008, 0x0030), // StudyTime
     Tag(0x0008, 0x0031), // SeriesTime
     Tag(0x0008, 0x0032), // AcquisitionTime
     Tag(0x0008, 0x0033), // ContentTime
     Tag(0x0008, 0x0012), // InstanceCreationDate
     Tag(0x0008, 0x0013), // InstanceCreationTime
     Tag(0x0008, 0x002A), // AcquisitionDateTime
-    Tag(0x0020, 0x0010), // StudyID
     // SR observer / participant sequences
     Tag(0x0040, 0xA073), // VerifyingObserverSequence
     Tag(0x0040, 0xA078), // AuthorObserverSequence
@@ -535,15 +539,14 @@ impl DeidConfig {
                 Some(self.remap_uid(orig))
             }
         };
-        {
-            let meta = file_obj.meta_mut();
+        file_obj.update_meta(|meta| {
             if let Some(new_sop) = remapped_media_sop {
                 meta.media_storage_sop_instance_uid = new_sop;
             }
             meta.source_application_entity_title = None;
             meta.sending_application_entity_title = None;
             meta.receiving_application_entity_title = None;
-        }
+        });
 
         self.deidentify_dataset(&mut *file_obj, true);
     }
@@ -643,7 +646,13 @@ impl DeidConfig {
                 continue;
             }
 
-            // 2. Strip PS3.15 direct PHI / observer tags
+            // 2. Replace PS3.15 Table E.1-1 Action Z (Type 2) tags with zero-length values
+            if let Some(&(_, vr)) = PHI_ZERO_LENGTH_TAGS.iter().find(|(t, _)| *t == tag) {
+                ds.put_element(DataElement::new(tag, vr, PrimitiveValue::from("")));
+                continue;
+            }
+
+            // 3. Strip PS3.15 direct PHI / observer tags
             if PHI_REMOVE_TAGS.contains(&tag) {
                 ds.remove_element(tag);
                 continue;

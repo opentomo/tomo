@@ -138,7 +138,7 @@ docker build -t tomo .
 docker run --rm -p 8090:8090 -e SEED_ON_START=true tomo
 ```
 
-See [compose.yaml](compose.yaml), [deploy/k8s/tomo.yaml](deploy/k8s/tomo.yaml), and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for production hardening, TLS reverse-proxy setup, DIMSE isolation, and Lance compaction runbooks. Open **http://127.0.0.1:8090** in your browser.
+See [compose.yaml](compose.yaml), [deploy/k8s/tomo.yaml](deploy/k8s/tomo.yaml), [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md), and the [DICOM PS3.2 Conformance Statement](docs/DICOM_CONFORMANCE_STATEMENT.md) for production hardening, TLS reverse-proxy setup, DIMSE isolation, SOP/transfer-syntax tables, and Lance compaction runbooks. Open **http://127.0.0.1:8090** in your browser.
 
 ### Example `curl` Commands
 

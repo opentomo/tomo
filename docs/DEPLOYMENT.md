@@ -1,6 +1,6 @@
 # Deployment & Operations Guide
 
-Tomo runs cleanly as a single **CPU-only** container (`no GPU required`) serving HTTP/DICOMweb (`8090`), the Cornerstone3D static viewer, and an optional asynchronous DICOM DIMSE `C-ECHO` / `C-STORE` / `C-FIND` / `C-GET` / `C-MOVE` SCP listener (`11112`) backed by persistent Lance v2.2 storage.
+Tomo runs cleanly as a single **CPU-only** container (`no GPU required`) serving HTTP/DICOMweb (`8090`), the Cornerstone3D static viewer, and an optional asynchronous DICOM DIMSE `C-ECHO` / `C-STORE` / `C-FIND` / `C-GET` / `C-MOVE` SCP listener (`11112`) backed by persistent Lance v2.2 storage. See the [DICOM PS3.2 Conformance Statement](DICOM_CONFORMANCE_STATEMENT.md) for supported SOP Classes, transfer syntaxes, BCP 195 TLS/mTLS profiles, IHE Radiology profiles, and automated conformance verification.
 
 > **Research / Non-Diagnostic Use Only**: Tomo is an experimental reference implementation. Do not deploy without TLS termination, strong authentication tokens, encrypted storage volumes, and your institution's compliance review.
 

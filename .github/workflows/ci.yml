@@ -239,6 +239,35 @@ jobs:
           ORT_REQUIRE_RUNTIME: "1"
         run: cargo test --features onnx --locked --test onnx_integration -- --nocapture
 
+  conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install conformance tools (DCMTK, dicom3tools, OpenSSL, jq, protobuf)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dcmtk dicom3tools openssl jq curl protobuf-compiler libprotobuf-dev
+
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ github.token }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: conformance
+
+      - name: Build tomo binary and conformance test harness
+        run: |
+          cargo build --locked
+          cargo test --locked --no-run --test conformance_test
+
+      - name: Run cross-vendor DICOM, IHE, and Protobuf conformance suite
+        run: ./scripts/conformance.sh
+
   docker:
     runs-on: ubuntu-latest
     steps:

@@ -182,34 +182,89 @@ pub fn build_dicom_object_from_stored(
             Part10TransferSyntax::ExplicitVrLittleEndian
             | Part10TransferSyntax::ImplicitVrLittleEndian
             | Part10TransferSyntax::DeflatedExplicitVrLittleEndian => {
-                let total_bytes: usize = input.frames.iter().map(Vec::len).sum();
-                let mut raw_pixels = Vec::with_capacity(total_bytes + 1);
-                for frame in &input.frames {
-                    raw_pixels.extend_from_slice(frame);
-                }
-                if raw_pixels.len() % 2 == 1 {
-                    raw_pixels.push(0x00);
-                }
-                if bits > 8 {
-                    let word_count = raw_pixels.len() / 2;
-                    let mut words = Vec::with_capacity(word_count);
-                    for i in 0..word_count {
-                        words.push(u16::from_le_bytes([
-                            raw_pixels[2 * i],
-                            raw_pixels[2 * i + 1],
-                        ]));
+                let is_binary_seg = sop_class == crate::seg::SEGMENTATION_STORAGE_UID
+                    && bits == 8
+                    && obj
+                        .element_opt(tags::SEGMENTATION_TYPE)
+                        .ok()
+                        .flatten()
+                        .and_then(|e| e.to_str().ok())
+                        .is_some_and(|s| s.trim().trim_end_matches('\0').eq_ignore_ascii_case("BINARY"));
+                let frame_pixels = rows.checked_mul(cols);
+                let can_repack_1bit = is_binary_seg
+                    && frame_pixels.is_some_and(|fp| input.frames.iter().all(|f| f.len() == fp));
+
+                if can_repack_1bit {
+                    let fp = frame_pixels.unwrap();
+                    let total_bits = input.frames.len() * fp;
+                    let mut packed = vec![0u8; total_bits.div_ceil(8)];
+                    let mut bit_idx = 0usize;
+                    for frame in &input.frames {
+                        for &px in frame {
+                            if px != 0 {
+                                packed[bit_idx / 8] |= 1u8 << (bit_idx % 8);
+                            }
+                            bit_idx += 1;
+                        }
+                    }
+                    if packed.len() % 2 == 1 {
+                        packed.push(0x00);
                     }
                     obj.put_element(DataElement::new(
-                        tags::PIXEL_DATA,
-                        VR::OW,
-                        PrimitiveValue::U16(words.into()),
+                        tags::BITS_ALLOCATED,
+                        VR::US,
+                        PrimitiveValue::from(1u16),
                     ));
-                } else {
+                    obj.put_element(DataElement::new(
+                        tags::BITS_STORED,
+                        VR::US,
+                        PrimitiveValue::from(1u16),
+                    ));
+                    obj.put_element(DataElement::new(
+                        tags::HIGH_BIT,
+                        VR::US,
+                        PrimitiveValue::from(0u16),
+                    ));
+                    obj.put_element(DataElement::new(
+                        tags::PIXEL_REPRESENTATION,
+                        VR::US,
+                        PrimitiveValue::from(0u16),
+                    ));
                     obj.put_element(DataElement::new(
                         tags::PIXEL_DATA,
                         VR::OB,
-                        PrimitiveValue::U8(raw_pixels.into()),
+                        PrimitiveValue::U8(packed.into()),
                     ));
+                } else {
+                    let total_bytes: usize = input.frames.iter().map(Vec::len).sum();
+                    let mut raw_pixels = Vec::with_capacity(total_bytes + 1);
+                    for frame in &input.frames {
+                        raw_pixels.extend_from_slice(frame);
+                    }
+                    if raw_pixels.len() % 2 == 1 {
+                        raw_pixels.push(0x00);
+                    }
+                    if bits > 8 {
+                        let word_count = raw_pixels.len() / 2;
+                        let mut words = Vec::with_capacity(word_count);
+                        for i in 0..word_count {
+                            words.push(u16::from_le_bytes([
+                                raw_pixels[2 * i],
+                                raw_pixels[2 * i + 1],
+                            ]));
+                        }
+                        obj.put_element(DataElement::new(
+                            tags::PIXEL_DATA,
+                            VR::OW,
+                            PrimitiveValue::U16(words.into()),
+                        ));
+                    } else {
+                        obj.put_element(DataElement::new(
+                            tags::PIXEL_DATA,
+                            VR::OB,
+                            PrimitiveValue::U8(raw_pixels.into()),
+                        ));
+                    }
                 }
             }
         }

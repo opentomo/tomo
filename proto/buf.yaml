@@ -1,0 +1,10 @@
+version: v2
+modules:
+  - path: .
+lint:
+  use:
+    - STANDARD
+  except:
+    # WatchAssembledStudies is a server-streaming RPC that emits AssembledStudyEvent
+    # messages shared with FlushSpoolResponse.
+    - RPC_RESPONSE_STANDARD_NAME

@@ -4372,17 +4372,19 @@ async fn create_series_secondary_capture(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("series not found: {study}/{series}")))?;
 
-    let blob = if let Some(ref sop_uid) = req.sop_instance_uid {
+    let (blob, source_sop_uid) = if let Some(ref sop_uid) = req.sop_instance_uid {
+        let clean_sop = sop_uid.trim().to_string();
         let frame_num = req.frame_index.map(|i| (i + 1) as i32).unwrap_or(1);
         let mut frames = state
             .store
-            .read_frames_for_render(&study, &series, sop_uid.trim(), &[frame_num])
+            .read_frames_for_render(&study, &series, &clean_sop, &[frame_num])
             .await?;
-        frames.pop().ok_or_else(|| {
+        let frame = frames.pop().ok_or_else(|| {
             ApiError::NotFound(format!(
-                "missing frame {frame_num} for instance {sop_uid} in {study}/{series}"
+                "missing frame {frame_num} for instance {clean_sop} in {study}/{series}"
             ))
-        })?
+        })?;
+        (frame, clean_sop)
     } else if let Some(idx) = req.frame_index {
         let descriptors = state
             .store
@@ -4402,15 +4404,34 @@ async fn create_series_secondary_capture(
                 &[target.frame_number],
             )
             .await?;
-        frames.pop().ok_or_else(|| {
+        let frame = frames.pop().ok_or_else(|| {
             ApiError::NotFound(format!("missing frame blob for index {idx} in {study}/{series}"))
-        })?
+        })?;
+        (frame, target.sop_instance_uid.clone())
     } else {
-        state
+        let descriptors = state
             .store
-            .read_series_middle_frame_for_render(&study, &series)
-            .await?
+            .get_series_frame_descriptors(&study, &series)
+            .await?;
+        if descriptors.is_empty() {
+            return Err(ApiError::NotFound(format!(
+                "no renderable frames found for series {study}/{series}"
+            )));
+        }
+        let mid = &descriptors[descriptors.len() / 2];
+        let mut frames = state
+            .store
+            .read_frames_for_render(&study, &series, &mid.sop_instance_uid, &[mid.frame_number])
+            .await?;
+        let frame = frames.pop().ok_or_else(|| {
+            ApiError::NotFound(format!(
+                "missing middle frame blob for series {study}/{series}"
+            ))
+        })?;
+        (frame, mid.sop_instance_uid.clone())
     };
+    let mut req = req;
+    req.sop_instance_uid = Some(source_sop_uid);
 
     let render_input = RenderFrameInput {
         rows: blob.rows,

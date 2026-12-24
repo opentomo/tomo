@@ -183,6 +183,13 @@ fn sop_class_uid_for_modality(modality: &str) -> &'static str {
     }
 }
 
+fn is_multiframe_sop_class(sop_class_uid: &str) -> bool {
+    !matches!(
+        sop_class_uid,
+        uids::CT_IMAGE_STORAGE | uids::MR_IMAGE_STORAGE | uids::SECONDARY_CAPTURE_IMAGE_STORAGE
+    )
+}
+
 fn default_label(tool: MeasurementToolKind) -> &'static str {
     match tool {
         MeasurementToolKind::Length => "Linear Measurement",
@@ -382,13 +389,15 @@ pub fn build_tid1500_measurement_sr(
             let mut ref_item = InMemDicomObject::new_empty();
             put_str(&mut ref_item, tags::REFERENCED_SOP_CLASS_UID, VR::UI, ref_sop_class);
             put_str(&mut ref_item, tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, sop);
-            if let Some(frame_num) = m.frame_number.filter(|&n| n >= 1) {
-                put_str(
-                    &mut ref_item,
-                    TAG_REFERENCED_FRAME_NUMBER,
-                    VR::IS,
-                    &frame_num.to_string(),
-                );
+            if is_multiframe_sop_class(ref_sop_class) {
+                if let Some(frame_num) = m.frame_number.filter(|&n| n >= 1) {
+                    put_str(
+                        &mut ref_item,
+                        TAG_REFERENCED_FRAME_NUMBER,
+                        VR::IS,
+                        &frame_num.to_string(),
+                    );
+                }
             }
             let mut img_node = InMemDicomObject::new_empty();
             put_str(&mut img_node, tags::RELATIONSHIP_TYPE, VR::CS, "CONTAINS");
@@ -445,6 +454,8 @@ pub fn build_tid1500_measurement_sr(
     put_str(&mut sr, tags::SPECIFIC_CHARACTER_SET, VR::CS, "ISO_IR 192");
     put_str(&mut sr, tags::PATIENT_ID, VR::LO, &parent.patient_id);
     put_str(&mut sr, tags::PATIENT_NAME, VR::PN, &parent.patient_name);
+    put_str(&mut sr, tags::PATIENT_BIRTH_DATE, VR::DA, "");
+    put_str(&mut sr, tags::PATIENT_SEX, VR::CS, "");
     put_str(
         &mut sr,
         tags::ACCESSION_NUMBER,
@@ -452,6 +463,32 @@ pub fn build_tid1500_measurement_sr(
         &parent.accession_number,
     );
     put_str(&mut sr, tags::STUDY_DATE, VR::DA, &parent.study_date);
+    put_str(
+        &mut sr,
+        tags::STUDY_TIME,
+        VR::TM,
+        parent.study_time.as_deref().unwrap_or(""),
+    );
+    put_str(&mut sr, tags::REFERRING_PHYSICIAN_NAME, VR::PN, "");
+    put_str(&mut sr, tags::STUDY_ID, VR::SH, "");
+    put_str(&mut sr, tags::MANUFACTURER, VR::LO, "Tomo");
+    put_str(&mut sr, tags::CONTENT_DATE, VR::DA, &parent.study_date);
+    put_str(
+        &mut sr,
+        tags::CONTENT_TIME,
+        VR::TM,
+        parent.study_time.as_deref().unwrap_or("120000"),
+    );
+    sr.put_element(DataElement::new(
+        tags::PERFORMED_PROCEDURE_CODE_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::new(vec![], Length::UNDEFINED),
+    ));
+    sr.put_element(DataElement::new(
+        tags::REFERENCED_PERFORMED_PROCEDURE_STEP_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::new(vec![], Length::UNDEFINED),
+    ));
     put_str(
         &mut sr,
         tags::STUDY_DESCRIPTION,

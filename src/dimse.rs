@@ -2027,6 +2027,7 @@ async fn handle_c_find<W: AsyncWrite + Unpin>(
             }
             for (pid, (pname, study_cnt)) in by_patient {
                 let mut obj = InMemDicomObject::new_empty();
+                put_dimse_str(&mut obj, tags::SPECIFIC_CHARACTER_SET, VR::CS, "ISO_IR 192");
                 put_dimse_str(&mut obj, tags::QUERY_RETRIEVE_LEVEL, VR::CS, "PATIENT");
                 put_dimse_str(&mut obj, tags::RETRIEVE_AE_TITLE, VR::AE, local_ae);
                 put_dimse_str(&mut obj, tags::PATIENT_ID, VR::LO, &pid);
@@ -2052,6 +2053,7 @@ async fn handle_c_find<W: AsyncWrite + Unpin>(
             for st in studies {
                 let instance_total: i32 = st.series.iter().map(|sr| sr.instance_count.max(0)).sum();
                 let mut obj = InMemDicomObject::new_empty();
+                put_dimse_str(&mut obj, tags::SPECIFIC_CHARACTER_SET, VR::CS, "ISO_IR 192");
                 put_dimse_str(&mut obj, tags::QUERY_RETRIEVE_LEVEL, VR::CS, "STUDY");
                 put_dimse_str(&mut obj, tags::RETRIEVE_AE_TITLE, VR::AE, local_ae);
                 put_dimse_str(
@@ -2114,6 +2116,7 @@ async fn handle_c_find<W: AsyncWrite + Unpin>(
                 .map_err(|e| DimseError::Protocol(e.to_string()))?;
             for ser in filter_series(rows, &q) {
                 let mut obj = InMemDicomObject::new_empty();
+                put_dimse_str(&mut obj, tags::SPECIFIC_CHARACTER_SET, VR::CS, "ISO_IR 192");
                 put_dimse_str(&mut obj, tags::QUERY_RETRIEVE_LEVEL, VR::CS, "SERIES");
                 put_dimse_str(&mut obj, tags::RETRIEVE_AE_TITLE, VR::AE, local_ae);
                 put_dimse_str(
@@ -2166,6 +2169,7 @@ async fn handle_c_find<W: AsyncWrite + Unpin>(
                 .map_err(|e| DimseError::Protocol(e.to_string()))?;
             for inst in filter_instances(rows, &q) {
                 let mut obj = InMemDicomObject::new_empty();
+                put_dimse_str(&mut obj, tags::SPECIFIC_CHARACTER_SET, VR::CS, "ISO_IR 192");
                 put_dimse_str(&mut obj, tags::QUERY_RETRIEVE_LEVEL, VR::CS, "IMAGE");
                 put_dimse_str(&mut obj, tags::RETRIEVE_AE_TITLE, VR::AE, local_ae);
                 put_dimse_str(

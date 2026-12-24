@@ -1463,14 +1463,24 @@ fn pbt_deid_preserves_ct_seg_cross_references_and_strips_phi(tc: TestCase) {
         .element_opt(tags::INSTITUTION_NAME)
         .unwrap()
         .is_none());
-    assert!(ct_file
-        .element_opt(tags::REFERRING_PHYSICIAN_NAME)
-        .unwrap()
-        .is_none());
-    assert!(ct_file
-        .element_opt(tags::PATIENT_BIRTH_DATE)
-        .unwrap()
-        .is_none());
+    assert_eq!(
+        ct_file
+            .element(tags::REFERRING_PHYSICIAN_NAME)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim(),
+        ""
+    );
+    assert_eq!(
+        ct_file
+            .element(tags::PATIENT_BIRTH_DATE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim(),
+        ""
+    );
     assert!(ct_file.element_opt(Tag(0x0019, 0x1001)).unwrap().is_none());
     assert!(seg_file.element_opt(Tag(0x0029, 0x0010)).unwrap().is_none());
     assert_eq!(

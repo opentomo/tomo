@@ -324,16 +324,46 @@ pub fn build_secondary_capture_part10(
 
     put_if_nonempty(&mut obj, tags::PATIENT_ID, VR::LO, &parent.patient_id);
     put_if_nonempty(&mut obj, tags::PATIENT_NAME, VR::PN, &parent.patient_name);
-    put_if_nonempty(
-        &mut obj,
+    obj.put_element(DataElement::new(
+        tags::PATIENT_BIRTH_DATE,
+        VR::DA,
+        PrimitiveValue::from(""),
+    ));
+    obj.put_element(DataElement::new(
+        tags::PATIENT_SEX,
+        VR::CS,
+        PrimitiveValue::from(""),
+    ));
+    obj.put_element(DataElement::new(
         tags::ACCESSION_NUMBER,
         VR::SH,
-        &parent.accession_number,
-    );
-    put_if_nonempty(&mut obj, tags::STUDY_DATE, VR::DA, &parent.study_date);
-    if let Some(ref st) = parent.study_time {
-        put_if_nonempty(&mut obj, tags::STUDY_TIME, VR::TM, st);
-    }
+        PrimitiveValue::from(parent.accession_number.as_str()),
+    ));
+    obj.put_element(DataElement::new(
+        tags::STUDY_DATE,
+        VR::DA,
+        PrimitiveValue::from(parent.study_date.as_str()),
+    ));
+    obj.put_element(DataElement::new(
+        tags::STUDY_TIME,
+        VR::TM,
+        PrimitiveValue::from(parent.study_time.as_deref().unwrap_or("")),
+    ));
+    obj.put_element(DataElement::new(
+        tags::REFERRING_PHYSICIAN_NAME,
+        VR::PN,
+        PrimitiveValue::from(""),
+    ));
+    obj.put_element(DataElement::new(
+        tags::STUDY_ID,
+        VR::SH,
+        PrimitiveValue::from(""),
+    ));
+    obj.put_element(DataElement::new(
+        tags::MANUFACTURER,
+        VR::LO,
+        PrimitiveValue::from("Tomo"),
+    ));
     put_if_nonempty(
         &mut obj,
         tags::STUDY_DESCRIPTION,
@@ -386,12 +416,64 @@ pub fn build_secondary_capture_part10(
         VR::IS,
         PrimitiveValue::from("1"),
     ));
+    obj.put_element(DataElement::new(
+        tags::PATIENT_ORIENTATION,
+        VR::CS,
+        PrimitiveValue::from(""),
+    ));
+
+    let ref_sop_class = match parent.modality.trim().to_ascii_uppercase().as_str() {
+        "MR" => uids::MR_IMAGE_STORAGE,
+        "SC" => uids::SECONDARY_CAPTURE_IMAGE_STORAGE,
+        _ => uids::CT_IMAGE_STORAGE,
+    };
+    let src_sop_uid = req
+        .sop_instance_uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let candidate = format!("{}.1", parent.series_instance_uid);
+            if candidate.len() <= 64 {
+                candidate
+            } else {
+                generate_sc_uid(
+                    "src-sop",
+                    &parent.study_instance_uid,
+                    &parent.series_instance_uid,
+                    seed,
+                )
+            }
+        });
+
+    let mut src_img_item = InMemDicomObject::new_empty();
+    src_img_item.put_element(DataElement::new(
+        tags::REFERENCED_SOP_CLASS_UID,
+        VR::UI,
+        PrimitiveValue::from(ref_sop_class),
+    ));
+    src_img_item.put_element(DataElement::new(
+        tags::REFERENCED_SOP_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(src_sop_uid.as_str()),
+    ));
+    obj.put_element(DataElement::new(
+        tags::SOURCE_IMAGE_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::from(vec![src_img_item.clone()]),
+    ));
 
     let mut ref_series_item = InMemDicomObject::new_empty();
     ref_series_item.put_element(DataElement::new(
         tags::SERIES_INSTANCE_UID,
         VR::UI,
         PrimitiveValue::from(parent.series_instance_uid.as_str()),
+    ));
+    ref_series_item.put_element(DataElement::new(
+        tags::REFERENCED_INSTANCE_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::from(vec![src_img_item]),
     ));
     obj.put_element(DataElement::new(
         tags::REFERENCED_SERIES_SEQUENCE,
