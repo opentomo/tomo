@@ -296,6 +296,8 @@ pub fn generate_phantom_dicom_files(out_dir: &Path) -> Result<Vec<PathBuf>, Phan
         put_str(&mut obj, tags::KVP, VR::DS, "120");
         put_str(&mut obj, tags::MODALITY, VR::CS, "CT");
         put_str(&mut obj, tags::BODY_PART_EXAMINED, VR::CS, "CHEST");
+        put_str(&mut obj, tags::PATIENT_POSITION, VR::CS, "HFS");
+        put_str(&mut obj, tags::ACQUISITION_NUMBER, VR::IS, "1");
         put_str(&mut obj, Tag(0x0008, 0x0080), VR::LO, "Tomo Clinical Research Hospital");
         put_str(&mut obj, Tag(0x0008, 0x1010), VR::SH, "CT-THORAX-01");
         put_str(&mut obj, Tag(0x0018, 0x1000), VR::LO, "SN-FORCE-9042");
@@ -396,6 +398,11 @@ pub fn generate_phantom_dicom_files(out_dir: &Path) -> Result<Vec<PathBuf>, Phan
         put_str(&mut sr, tags::INSTANCE_NUMBER, VR::IS, "1");
         sr.put_element(DataElement::new(
             tags::PERFORMED_PROCEDURE_CODE_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::new(vec![], Length::UNDEFINED),
+        ));
+        sr.put_element(DataElement::new(
+            tags::REFERENCED_PERFORMED_PROCEDURE_STEP_SEQUENCE,
             VR::SQ,
             DataSetSequence::new(vec![], Length::UNDEFINED),
         ));
@@ -511,7 +518,76 @@ pub fn generate_phantom_dicom_files(out_dir: &Path) -> Result<Vec<PathBuf>, Phan
         put_u16(&mut seg, tags::BITS_STORED, 1);
         put_u16(&mut seg, tags::HIGH_BIT, 0);
         put_u16(&mut seg, tags::PIXEL_REPRESENTATION, 0);
+        put_str(&mut seg, tags::LOSSY_IMAGE_COMPRESSION, VR::CS, "00");
         put_str(&mut seg, tags::NUMBER_OF_FRAMES, VR::IS, &CT_SEG_FRAMES.to_string());
+
+        let dim_org_uid = format!("{CT_SEG_SERIES_UID}.99");
+        let mut dim_org_item = InMemDicomObject::new_empty();
+        put_str(
+            &mut dim_org_item,
+            tags::DIMENSION_ORGANIZATION_UID,
+            VR::UI,
+            &dim_org_uid,
+        );
+        seg.put_element(DataElement::new(
+            tags::DIMENSION_ORGANIZATION_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::new(vec![dim_org_item], Length::UNDEFINED),
+        ));
+
+        let mut dim_idx_seg = InMemDicomObject::new_empty();
+        put_str(
+            &mut dim_idx_seg,
+            tags::DIMENSION_ORGANIZATION_UID,
+            VR::UI,
+            &dim_org_uid,
+        );
+        dim_idx_seg.put_element(DataElement::new(
+            tags::DIMENSION_INDEX_POINTER,
+            VR::AT,
+            PrimitiveValue::from(tags::REFERENCED_SEGMENT_NUMBER),
+        ));
+        dim_idx_seg.put_element(DataElement::new(
+            tags::FUNCTIONAL_GROUP_POINTER,
+            VR::AT,
+            PrimitiveValue::from(tags::SEGMENT_IDENTIFICATION_SEQUENCE),
+        ));
+        put_str(
+            &mut dim_idx_seg,
+            tags::DIMENSION_DESCRIPTION_LABEL,
+            VR::LO,
+            "Segment Number",
+        );
+
+        let mut dim_idx_pos = InMemDicomObject::new_empty();
+        put_str(
+            &mut dim_idx_pos,
+            tags::DIMENSION_ORGANIZATION_UID,
+            VR::UI,
+            &dim_org_uid,
+        );
+        dim_idx_pos.put_element(DataElement::new(
+            tags::DIMENSION_INDEX_POINTER,
+            VR::AT,
+            PrimitiveValue::from(tags::IMAGE_POSITION_PATIENT),
+        ));
+        dim_idx_pos.put_element(DataElement::new(
+            tags::FUNCTIONAL_GROUP_POINTER,
+            VR::AT,
+            PrimitiveValue::from(tags::PLANE_POSITION_SEQUENCE),
+        ));
+        put_str(
+            &mut dim_idx_pos,
+            tags::DIMENSION_DESCRIPTION_LABEL,
+            VR::LO,
+            "Image Position Patient",
+        );
+
+        seg.put_element(DataElement::new(
+            tags::DIMENSION_INDEX_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::new(vec![dim_idx_seg, dim_idx_pos], Length::UNDEFINED),
+        ));
 
         let mut ref_inst_items = Vec::new();
         for z_idx in 17..=27 {
@@ -667,6 +743,17 @@ pub fn generate_phantom_dicom_files(out_dir: &Path) -> Result<Vec<PathBuf>, Phan
             }
 
             let mut fg = InMemDicomObject::new_empty();
+            let mut frame_content = InMemDicomObject::new_empty();
+            frame_content.put_element(DataElement::new(
+                tags::DIMENSION_INDEX_VALUES,
+                VR::UL,
+                PrimitiveValue::U32(vec![u32::from(target_region), (z_idx - 17 + 1) as u32].into()),
+            ));
+            fg.put_element(DataElement::new(
+                tags::FRAME_CONTENT_SEQUENCE,
+                VR::SQ,
+                DataSetSequence::new(vec![frame_content], Length::UNDEFINED),
+            ));
             let mut plane_pos = InMemDicomObject::new_empty();
             put_str(
                 &mut plane_pos,
@@ -791,6 +878,7 @@ pub fn generate_phantom_dicom_files(out_dir: &Path) -> Result<Vec<PathBuf>, Phan
         put_str(&mut obj, tags::MAGNETIC_FIELD_STRENGTH, VR::DS, "3.0");
         put_str(&mut obj, tags::MODALITY, VR::CS, "MR");
         put_str(&mut obj, tags::BODY_PART_EXAMINED, VR::CS, "BRAIN");
+        put_str(&mut obj, tags::PATIENT_POSITION, VR::CS, "HFS");
         put_str(&mut obj, Tag(0x0008, 0x0080), VR::LO, "Tomo Neuro Imaging Center");
         put_str(&mut obj, Tag(0x0008, 0x1010), VR::SH, "MR-NEURO-3T");
         put_str(&mut obj, Tag(0x0018, 0x1000), VR::LO, "SN-SIGNA-3017");

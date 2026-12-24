@@ -183,6 +183,13 @@ fn sop_class_uid_for_modality(modality: &str) -> &'static str {
     }
 }
 
+fn is_multiframe_sop_class(sop_class_uid: &str) -> bool {
+    !matches!(
+        sop_class_uid,
+        uids::CT_IMAGE_STORAGE | uids::MR_IMAGE_STORAGE | uids::SECONDARY_CAPTURE_IMAGE_STORAGE
+    )
+}
+
 fn default_label(tool: MeasurementToolKind) -> &'static str {
     match tool {
         MeasurementToolKind::Length => "Linear Measurement",
@@ -382,13 +389,15 @@ pub fn build_tid1500_measurement_sr(
             let mut ref_item = InMemDicomObject::new_empty();
             put_str(&mut ref_item, tags::REFERENCED_SOP_CLASS_UID, VR::UI, ref_sop_class);
             put_str(&mut ref_item, tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, sop);
-            if let Some(frame_num) = m.frame_number.filter(|&n| n >= 1) {
-                put_str(
-                    &mut ref_item,
-                    TAG_REFERENCED_FRAME_NUMBER,
-                    VR::IS,
-                    &frame_num.to_string(),
-                );
+            if is_multiframe_sop_class(ref_sop_class) {
+                if let Some(frame_num) = m.frame_number.filter(|&n| n >= 1) {
+                    put_str(
+                        &mut ref_item,
+                        TAG_REFERENCED_FRAME_NUMBER,
+                        VR::IS,
+                        &frame_num.to_string(),
+                    );
+                }
             }
             let mut img_node = InMemDicomObject::new_empty();
             put_str(&mut img_node, tags::RELATIONSHIP_TYPE, VR::CS, "CONTAINS");
@@ -472,6 +481,11 @@ pub fn build_tid1500_measurement_sr(
     );
     sr.put_element(DataElement::new(
         tags::PERFORMED_PROCEDURE_CODE_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::new(vec![], Length::UNDEFINED),
+    ));
+    sr.put_element(DataElement::new(
+        tags::REFERENCED_PERFORMED_PROCEDURE_STEP_SEQUENCE,
         VR::SQ,
         DataSetSequence::new(vec![], Length::UNDEFINED),
     ));

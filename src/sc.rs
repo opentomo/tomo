@@ -416,12 +416,64 @@ pub fn build_secondary_capture_part10(
         VR::IS,
         PrimitiveValue::from("1"),
     ));
+    obj.put_element(DataElement::new(
+        tags::PATIENT_ORIENTATION,
+        VR::CS,
+        PrimitiveValue::from(""),
+    ));
+
+    let ref_sop_class = match parent.modality.trim().to_ascii_uppercase().as_str() {
+        "MR" => uids::MR_IMAGE_STORAGE,
+        "SC" => uids::SECONDARY_CAPTURE_IMAGE_STORAGE,
+        _ => uids::CT_IMAGE_STORAGE,
+    };
+    let src_sop_uid = req
+        .sop_instance_uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            let candidate = format!("{}.1", parent.series_instance_uid);
+            if candidate.len() <= 64 {
+                candidate
+            } else {
+                generate_sc_uid(
+                    "src-sop",
+                    &parent.study_instance_uid,
+                    &parent.series_instance_uid,
+                    seed,
+                )
+            }
+        });
+
+    let mut src_img_item = InMemDicomObject::new_empty();
+    src_img_item.put_element(DataElement::new(
+        tags::REFERENCED_SOP_CLASS_UID,
+        VR::UI,
+        PrimitiveValue::from(ref_sop_class),
+    ));
+    src_img_item.put_element(DataElement::new(
+        tags::REFERENCED_SOP_INSTANCE_UID,
+        VR::UI,
+        PrimitiveValue::from(src_sop_uid.as_str()),
+    ));
+    obj.put_element(DataElement::new(
+        tags::SOURCE_IMAGE_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::from(vec![src_img_item.clone()]),
+    ));
 
     let mut ref_series_item = InMemDicomObject::new_empty();
     ref_series_item.put_element(DataElement::new(
         tags::SERIES_INSTANCE_UID,
         VR::UI,
         PrimitiveValue::from(parent.series_instance_uid.as_str()),
+    ));
+    ref_series_item.put_element(DataElement::new(
+        tags::REFERENCED_INSTANCE_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::from(vec![src_img_item]),
     ));
     obj.put_element(DataElement::new(
         tags::REFERENCED_SERIES_SEQUENCE,

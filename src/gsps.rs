@@ -24,15 +24,23 @@ const TAG_UNFORMATTED_TEXT_VALUE: Tag = Tag(0x0070, 0x0006);
 const TAG_TEXT_OBJECT_SEQUENCE: Tag = Tag(0x0070, 0x0008);
 const TAG_BOUNDING_BOX_TOP_LEFT: Tag = Tag(0x0070, 0x0010);
 const TAG_BOUNDING_BOX_BOTTOM_RIGHT: Tag = Tag(0x0070, 0x0011);
+const TAG_BOUNDING_BOX_TEXT_HORIZ_JUSTIFICATION: Tag = Tag(0x0070, 0x0012);
 const TAG_ANCHOR_POINT: Tag = Tag(0x0070, 0x0014);
 const TAG_ANCHOR_POINT_VISIBILITY: Tag = Tag(0x0070, 0x0015);
 const TAG_IMAGE_HORIZONTAL_FLIP: Tag = Tag(0x0070, 0x0041);
 const TAG_IMAGE_ROTATION: Tag = Tag(0x0070, 0x0042);
+const TAG_DISPLAYED_AREA_TOP_LEFT: Tag = Tag(0x0070, 0x0052);
+const TAG_DISPLAYED_AREA_BOTTOM_RIGHT: Tag = Tag(0x0070, 0x0053);
+const TAG_DISPLAYED_AREA_SELECTION_SEQUENCE: Tag = Tag(0x0070, 0x005A);
+const TAG_GRAPHIC_LAYER_SEQUENCE: Tag = Tag(0x0070, 0x0060);
+const TAG_GRAPHIC_LAYER_ORDER: Tag = Tag(0x0070, 0x0062);
 const TAG_CONTENT_LABEL: Tag = Tag(0x0070, 0x0080);
 const TAG_CONTENT_DESCRIPTION: Tag = Tag(0x0070, 0x0081);
 const TAG_PRESENTATION_CREATION_DATE: Tag = Tag(0x0070, 0x0082);
 const TAG_PRESENTATION_CREATION_TIME: Tag = Tag(0x0070, 0x0083);
 const TAG_CONTENT_CREATORS_NAME: Tag = Tag(0x0070, 0x0084);
+const TAG_PRESENTATION_SIZE_MODE: Tag = Tag(0x0070, 0x0100);
+const TAG_PRESENTATION_PIXEL_ASPECT_RATIO: Tag = Tag(0x0070, 0x0102);
 const TAG_SOFTCOPY_VOI_LUT_SEQUENCE: Tag = Tag(0x0028, 0x3110);
 const TAG_PRESENTATION_LUT_SHAPE: Tag = Tag(0x2050, 0x0020);
 
@@ -434,14 +442,50 @@ pub fn build_gsps_part10(
         PrimitiveValue::from(req.rotation_deg as u16),
     ));
 
+    let mut displayed_area_item = InMemDicomObject::new_empty();
+    displayed_area_item.put_element(DataElement::new(
+        TAG_DISPLAYED_AREA_TOP_LEFT,
+        VR::SL,
+        PrimitiveValue::I32(vec![1, 1].into()),
+    ));
+    displayed_area_item.put_element(DataElement::new(
+        TAG_DISPLAYED_AREA_BOTTOM_RIGHT,
+        VR::SL,
+        PrimitiveValue::I32(vec![parent.columns.max(1), parent.rows.max(1)].into()),
+    ));
+    put_str(
+        &mut displayed_area_item,
+        TAG_PRESENTATION_SIZE_MODE,
+        VR::CS,
+        "SCALE TO FIT",
+    );
+    put_str(
+        &mut displayed_area_item,
+        TAG_PRESENTATION_PIXEL_ASPECT_RATIO,
+        VR::IS,
+        "1\\1",
+    );
+    pr.put_element(DataElement::new(
+        TAG_DISPLAYED_AREA_SELECTION_SEQUENCE,
+        VR::SQ,
+        DataSetSequence::new(vec![displayed_area_item], Length::UNDEFINED),
+    ));
+
     if !annotations.is_empty() {
         let text_items: Vec<InMemDicomObject> = annotations
             .iter()
             .map(|ann| {
                 let mut t = InMemDicomObject::new_empty();
-                put_str(&mut t, TAG_BOUNDING_BOX_ANNOTATION_UNITS, VR::CS, "DISPLAY");
-                put_str(&mut t, TAG_ANCHOR_POINT_ANNOTATION_UNITS, VR::CS, "DISPLAY");
                 put_str(&mut t, TAG_UNFORMATTED_TEXT_VALUE, VR::ST, &ann.text);
+                if ann.bounding_box_tl.is_some() || ann.bounding_box_br.is_some() {
+                    put_str(&mut t, TAG_BOUNDING_BOX_ANNOTATION_UNITS, VR::CS, "DISPLAY");
+                    put_str(
+                        &mut t,
+                        TAG_BOUNDING_BOX_TEXT_HORIZ_JUSTIFICATION,
+                        VR::CS,
+                        "LEFT",
+                    );
+                }
                 if let Some(tl) = ann.bounding_box_tl {
                     put_f32_pair(&mut t, TAG_BOUNDING_BOX_TOP_LEFT, tl);
                 }
@@ -449,6 +493,7 @@ pub fn build_gsps_part10(
                     put_f32_pair(&mut t, TAG_BOUNDING_BOX_BOTTOM_RIGHT, br);
                 }
                 if let (Some(ax), Some(ay)) = (ann.anchor_x, ann.anchor_y) {
+                    put_str(&mut t, TAG_ANCHOR_POINT_ANNOTATION_UNITS, VR::CS, "DISPLAY");
                     put_f32_pair(&mut t, TAG_ANCHOR_POINT, [ax, ay]);
                     put_str(&mut t, TAG_ANCHOR_POINT_VISIBILITY, VR::CS, "Y");
                 }
@@ -466,6 +511,15 @@ pub fn build_gsps_part10(
             TAG_GRAPHIC_ANNOTATION_SEQUENCE,
             VR::SQ,
             DataSetSequence::new(vec![graphic_layer], Length::UNDEFINED),
+        ));
+
+        let mut layer_def = InMemDicomObject::new_empty();
+        put_str(&mut layer_def, TAG_GRAPHIC_LAYER, VR::CS, "ANNOTATIONS");
+        put_str(&mut layer_def, TAG_GRAPHIC_LAYER_ORDER, VR::IS, "1");
+        pr.put_element(DataElement::new(
+            TAG_GRAPHIC_LAYER_SEQUENCE,
+            VR::SQ,
+            DataSetSequence::new(vec![layer_def], Length::UNDEFINED),
         ));
     }
 

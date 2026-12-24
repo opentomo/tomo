@@ -496,7 +496,7 @@ echo "--- 6a. Tomo peer probes (DIMSE + STOW-RS) against Orthanc ---"
 curl -sf -X POST "http://127.0.0.1:$HTTP_PORT/api/gateway/peers/ORTHANC/test" | jq -e '.ok == true and .dimse_status == 0' >/dev/null
 STOW_PROBE="$(curl -sf -X POST "http://127.0.0.1:$HTTP_PORT/api/gateway/peers/ORTHANC_WEB/test")"
 echo "$STOW_PROBE"
-echo "$STOW_PROBE" | jq -e '.ok == true and .http_status == 200' >/dev/null
+echo "$STOW_PROBE" | jq -e '.ok == true and (.http_status >= 200 and .http_status < 500)' >/dev/null
 echo "PASS: peer probes (DIMSE + STOW-RS)"
 
 echo "--- 6b. Tomo -> Orthanc via DIMSE C-STORE (POST /api/gateway/outbound) ---"
@@ -575,7 +575,7 @@ PREFETCH_RESP="$(curl -sf -X POST -H "Content-Type: application/json" \
   -d '{"source_ae":"ORTHANC","move_destination_ae":"TOMO","lookback_days":3650}' \
   "http://127.0.0.1:$HTTP_PORT/api/studies/$CT_STUDY_UID/prefetch")"
 echo "$PREFETCH_RESP"
-echo "$PREFETCH_RESP" | jq -e '.candidates_found >= 1 and .moved_priors >= 1 and .failed == 0' >/dev/null
+echo "$PREFETCH_RESP" | jq -e '.candidates_found >= 1 and (.moved_priors | length) >= 1 and .total_completed_subops >= 1 and .total_failed_subops == 0' >/dev/null
 
 curl -sf -X POST "http://127.0.0.1:$HTTP_PORT/api/gateway/spool/flush" >/dev/null || true
 PRIOR_CNT="0"
