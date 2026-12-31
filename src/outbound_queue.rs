@@ -336,7 +336,7 @@ impl OutboundQueue {
         .await
         .map_err(|e| OutboundQueueError::Invalid(format!("outbound persist task failed: {e}")))??;
 
-        let (existing_opt, depth) = {
+        let existing_opt = {
             let mut guard = self.inner.lock().await;
             if let Some(ref key) = record.idempotency_key {
                 if let Some(existing) = guard
@@ -348,7 +348,7 @@ impl OutboundQueue {
                     })
                     .cloned()
                 {
-                    (Some(existing), count_active(&guard.jobs))
+                    Some(existing)
                 } else {
                     if let Some(tok) = params
                         .bearer_token
@@ -359,7 +359,10 @@ impl OutboundQueue {
                     }
                     guard.jobs.insert(job_id.clone(), record.clone());
                     self.prune_delivered_history(&mut guard.jobs);
-                    (None, count_active(&guard.jobs))
+                    if let Some(ref m) = self.metrics {
+                        m.set_outbound_retry_queue_depth(count_active(&guard.jobs));
+                    }
+                    None
                 }
             } else {
                 if let Some(tok) = params
@@ -371,7 +374,10 @@ impl OutboundQueue {
                 }
                 guard.jobs.insert(job_id.clone(), record.clone());
                 self.prune_delivered_history(&mut guard.jobs);
-                (None, count_active(&guard.jobs))
+                if let Some(ref m) = self.metrics {
+                    m.set_outbound_retry_queue_depth(count_active(&guard.jobs));
+                }
+                None
             }
         };
         if let Some(existing) = existing_opt {
@@ -383,9 +389,6 @@ impl OutboundQueue {
             })
             .await;
             return Ok((existing, true));
-        }
-        if let Some(ref m) = self.metrics {
-            m.set_outbound_retry_queue_depth(depth);
         }
 
         Ok((record, false))
@@ -438,7 +441,7 @@ impl OutboundQueue {
     pub async fn retry_job(&self, job_id: &str) -> Result<OutboundJobRecord, OutboundQueueError> {
         let clean_id = validate_job_id(job_id)?;
         let now = now_ms();
-        let (updated, depth) = {
+        let updated = {
             let mut guard = self.inner.lock().await;
             let Some(job) = guard.jobs.get_mut(&clean_id) else {
                 return Err(OutboundQueueError::NotFound(format!(
@@ -458,11 +461,11 @@ impl OutboundQueue {
             let snapshot = job.clone();
             persist_job_record(&self.config.queue_dir, &snapshot)?;
             let depth = count_active(&guard.jobs);
-            (snapshot, depth)
+            if let Some(ref m) = self.metrics {
+                m.set_outbound_retry_queue_depth(depth);
+            }
+            snapshot
         };
-        if let Some(ref m) = self.metrics {
-            m.set_outbound_retry_queue_depth(depth);
-        }
         Ok(updated)
     }
 
@@ -563,7 +566,7 @@ impl OutboundQueue {
 
     async fn apply_delivery_outcome(&self, job_id: &str, outcome: Result<(), String>) {
         let now = now_ms();
-        let (metric_label, cleanup_payload, depth) = {
+        let cleanup_payload = {
             let mut guard = self.inner.lock().await;
             guard.in_flight.remove(job_id);
             let Some(job) = guard.jobs.get_mut(job_id) else {
@@ -601,16 +604,17 @@ impl OutboundQueue {
                 guard.ephemeral_tokens.remove(job_id);
             }
             self.prune_delivered_history(&mut guard.jobs);
-            (label, cleanup, count_active(&guard.jobs))
+            let depth = count_active(&guard.jobs);
+            if let Some(ref m) = self.metrics {
+                m.record_outbound_delivery(label);
+                m.set_outbound_retry_queue_depth(depth);
+            }
+            cleanup
         };
 
         if cleanup_payload {
             let pdir = payload_dir_for(&self.config.queue_dir, job_id);
             let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(pdir)).await;
-        }
-        if let Some(ref m) = self.metrics {
-            m.record_outbound_delivery(metric_label);
-            m.set_outbound_retry_queue_depth(depth);
         }
     }
 
