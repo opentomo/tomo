@@ -22,6 +22,7 @@ import {
   createWebhookTarget,
   deleteSeries,
   deleteGatewayPeer,
+  deleteGatewayPeerPolicy,
   deleteSavedSqlQuery,
   deleteStudy,
   deleteWebhookTarget,
@@ -29,7 +30,9 @@ import {
   downloadSeriesZip,
   downloadStudyZip,
   fetchAuditLog,
+  fetchGatewayPeerPolicy,
   fetchGatewayStatus,
+  fetchOutboundQueueStatus,
   flushGatewaySpool,
   fetchDatasetVersions,
   fetchFhirTasks,
@@ -51,11 +54,14 @@ import {
   parseTagListInput,
   prefetchStudyPriors,
   previewDeidPolicy,
+  queryGatewayMwl,
   reembedDatasets,
   registerGatewayPeer,
+  replaceGatewayCallingAes,
   resetApiClientConfig,
   resolveApiOrigin,
   resolveApiUrl,
+  retryOutboundJob,
   routeStudyToPacs,
   runLakehouseSql,
   runRetentionPolicy,
@@ -71,6 +77,7 @@ import {
   testWebhookTarget,
   updateSeriesTags,
   uploadDicomFiles,
+  upsertGatewayPeerPolicy,
 } from '../api/client';
 import { clampCineFps, nextCineSliceIndex } from '../cornerstone/cine';
 import { computeCohortAnalytics } from '../cornerstone/cohortCharts';
@@ -2312,6 +2319,139 @@ describe('DICOM Lance API helpers', () => {
       ApiForbiddenError,
     );
     await expect(deleteGatewayPeer('X')).rejects.toBeInstanceOf(ApiForbiddenError);
+  });
+
+  it('supports calling-AE allowlist, peer egress policy, outbound queue, and MWL query APIs', async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    configureApiClient({
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        calls.push({
+          url,
+          method,
+          body: typeof init?.body === 'string' ? init.body : undefined,
+        });
+        if (url === '/api/gateway/calling-aes' && method === 'PUT') {
+          return new Response(
+            JSON.stringify({
+              static_calling_aes: [],
+              runtime_calling_aes: ['CT_01', 'MR_02'],
+              allowed_calling_aes: ['CT_01', 'MR_02'],
+              enforced: true,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === '/api/gateway/peers/PACS/policy') {
+          if (method === 'DELETE') {
+            return new Response(JSON.stringify({ deleted: true, ae_title: 'PACS' }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              ae_title: 'PACS',
+              configured: true,
+              policy: {
+                target_transfer_syntax: '1.2.840.10008.1.2.5',
+                tag_overrides: { '00080080': 'HOSP' },
+                strip_tags: ['00081010'],
+                strip_private_tags: true,
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === '/api/gateway/outbound/status') {
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              queue_dir: '/data/outbound',
+              pending: 1,
+              retrying: 0,
+              delivered: 2,
+              dead_letter: 1,
+              recent_jobs: [
+                {
+                  job_id: 'job-1',
+                  study_uid_sha256: 'abc123',
+                  destination_ae: 'PACS',
+                  destination_endpoint: '10.0.0.5:104',
+                  transport: 'dimse_c_store',
+                  state: 'dead_letter',
+                  attempts: 5,
+                  max_attempts: 5,
+                  instance_count: 10,
+                  payload_bytes: 1024,
+                  next_attempt_at_ms: 0,
+                  created_at_ms: 1,
+                  updated_at_ms: 2,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === '/api/gateway/outbound/job-1/retry' && method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              job_id: 'job-1',
+              study_uid_sha256: 'abc123',
+              destination_ae: 'PACS',
+              destination_endpoint: '10.0.0.5:104',
+              transport: 'dimse_c_store',
+              state: 'pending',
+              attempts: 0,
+              max_attempts: 5,
+              instance_count: 10,
+              payload_bytes: 1024,
+              next_attempt_at_ms: 0,
+              created_at_ms: 1,
+              updated_at_ms: 3,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url === '/api/gateway/mwl/query' && method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              source_ae: 'RIS_MWL',
+              count: 1,
+              items: [{ patient_id: 'PAT-1', modality: 'CT', accession_number: 'ACC-9' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    const aes = await replaceGatewayCallingAes(['CT_01', 'MR_02']);
+    expect(aes.enforced).toBe(true);
+    expect(aes.allowed_calling_aes).toEqual(['CT_01', 'MR_02']);
+
+    const saved = await upsertGatewayPeerPolicy('PACS', {
+      target_transfer_syntax: '1.2.840.10008.1.2.5',
+      tag_overrides: { '00080080': 'HOSP' },
+      strip_tags: ['00081010'],
+      strip_private_tags: true,
+    });
+    expect(saved.configured).toBe(true);
+    const loaded = await fetchGatewayPeerPolicy('PACS');
+    expect(loaded.policy.strip_private_tags).toBe(true);
+    const deleted = await deleteGatewayPeerPolicy('PACS');
+    expect(deleted.deleted).toBe(true);
+
+    const out = await fetchOutboundQueueStatus();
+    expect(out.dead_letter).toBe(1);
+    const retried = await retryOutboundJob('job-1');
+    expect(retried.state).toBe('pending');
+
+    const mwl = await queryGatewayMwl({ source_ae: 'RIS_MWL', modality: 'CT' });
+    expect(mwl.count).toBe(1);
+    expect(mwl.items[0].accession_number).toBe('ACC-9');
   });
 
   afterEach(() => {

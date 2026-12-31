@@ -343,6 +343,7 @@ struct ResendHistory {
 }
 
 const MAX_RECENT_ASSEMBLIES: usize = 50;
+const MAX_RECENT_REPLAY_SUMMARIES: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpoolInflightStudySnapshot {
@@ -440,6 +441,7 @@ struct SpoolState {
     hash_to_study_uid: BTreeMap<String, String>,
     history_order: VecDeque<String>,
     recent_assemblies: VecDeque<SpoolRecentAssembly>,
+    recent_summaries: VecDeque<AssembledStudySummary>,
 }
 
 impl SpoolState {
@@ -890,6 +892,29 @@ impl StudySpooler {
     /// Subscribes to zero-PHI [`AssembledStudySummary`] events emitted directly upon study flush.
     pub fn subscribe_assembled(&self) -> tokio::sync::broadcast::Receiver<AssembledStudySummary> {
         self.assembled_tx.subscribe()
+    }
+
+    /// Returns buffered assembled study summaries with `assembled_at_micros > since_micros`,
+    /// ordered oldest-to-newest for resumable gRPC streaming replay.
+    pub async fn assembled_summaries_since(&self, since_micros: i64) -> Vec<AssembledStudySummary> {
+        let st = self.state.lock().await;
+        let mut out: Vec<AssembledStudySummary> = st
+            .recent_summaries
+            .iter()
+            .filter(|s| s.assembled_at_micros > since_micros)
+            .cloned()
+            .collect();
+        out.sort_by_key(|s| (s.assembled_at_micros, s.receive_count));
+        out
+    }
+
+    /// Returns `true` when inflight spool bytes have reached or exceeded the configured cap.
+    pub async fn is_backpressure_saturated(&self) -> bool {
+        let max_bytes = self.config.max_inflight_bytes as u64;
+        if max_bytes == 0 {
+            return false;
+        }
+        self.inflight_bytes.load(Ordering::Acquire) >= max_bytes
     }
 
     /// Loads a persisted `StudyManifest` by raw `StudyInstanceUID` or 64-hex `study_uid_sha256`.
@@ -1696,6 +1721,10 @@ impl StudySpooler {
                 assembled_at_micros: summary.assembled_at_micros,
             });
             st.recent_assemblies.truncate(MAX_RECENT_ASSEMBLIES);
+            st.recent_summaries.push_back(summary.clone());
+            while st.recent_summaries.len() > MAX_RECENT_REPLAY_SUMMARIES {
+                st.recent_summaries.pop_front();
+            }
         }
 
         let _ = self.assembled_tx.send(summary.clone());

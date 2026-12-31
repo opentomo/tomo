@@ -32,6 +32,11 @@ spec:
               containerPort: {{ .Values.dimse.port }}
               protocol: TCP
             {{- end }}
+            {{- if .Values.grpc.enabled }}
+            - name: grpc
+              containerPort: {{ .Values.grpc.port }}
+              protocol: TCP
+            {{- end }}
           env:
             - name: HOST
               value: "0.0.0.0"
@@ -59,6 +64,10 @@ spec:
               value: {{ .Values.seedOnStart | quote }}
             - name: ALLOW_DIRECTORY_INGEST
               value: {{ .Values.allowDirectoryIngest | quote }}
+            {{- if .Values.security.blockPrivateOutbound }}
+            - name: BLOCK_PRIVATE_OUTBOUND
+              value: "true"
+            {{- end }}
             - name: DEIDENTIFY
               value: {{ .Values.deidentify.enabled | quote }}
             {{- if .Values.deidentify.profile }}
@@ -183,6 +192,10 @@ spec:
             - name: SPOOL_DIR
               value: {{ .Values.dimse.spool.dir | quote }}
             {{- end }}
+            {{- if .Values.dimse.spool.stagingUri }}
+            - name: STAGING_URI
+              value: {{ .Values.dimse.spool.stagingUri | quote }}
+            {{- end }}
             - name: SPOOL_GRACE_MS
               value: {{ .Values.dimse.spool.graceMs | quote }}
             - name: SPOOL_IDLE_MS
@@ -215,6 +228,21 @@ spec:
             {{- if .Values.dimse.tls.outboundKeyFile }}
             - name: DIMSE_TLS_OUTBOUND_KEY
               value: {{ printf "%s/%s" (.Values.dimse.tls.mountPath | trimSuffix "/") .Values.dimse.tls.outboundKeyFile | quote }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.grpc.enabled }}
+            - name: GATEWAY_GRPC_PORT
+              value: {{ .Values.grpc.port | quote }}
+            {{- if .Values.grpc.tls.enabled }}
+            {{- $grpcTlsSecret := required "grpc.tls.existingSecret is required when grpc.tls.enabled=true" .Values.grpc.tls.existingSecret }}
+            - name: GATEWAY_GRPC_TLS_CERT
+              value: {{ printf "%s/%s" (.Values.grpc.tls.mountPath | trimSuffix "/") .Values.grpc.tls.certFile | quote }}
+            - name: GATEWAY_GRPC_TLS_KEY
+              value: {{ printf "%s/%s" (.Values.grpc.tls.mountPath | trimSuffix "/") .Values.grpc.tls.keyFile | quote }}
+            {{- if .Values.grpc.tls.clientCaFile }}
+            - name: GATEWAY_GRPC_TLS_CLIENT_CA
+              value: {{ printf "%s/%s" (.Values.grpc.tls.mountPath | trimSuffix "/") .Values.grpc.tls.clientCaFile | quote }}
             {{- end }}
             {{- end }}
             {{- end }}
@@ -293,7 +321,7 @@ spec:
             {{- toYaml .Values.resources | nindent 12 }}
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: http
             initialDelaySeconds: 5
             periodSeconds: 10
@@ -313,6 +341,11 @@ spec:
               mountPath: {{ .Values.dimse.tls.mountPath | quote }}
               readOnly: true
             {{- end }}
+            {{- if and .Values.grpc.enabled .Values.grpc.tls.enabled }}
+            - name: grpc-tls
+              mountPath: {{ .Values.grpc.tls.mountPath | quote }}
+              readOnly: true
+            {{- end }}
       volumes:
         - name: data
           {{- if .Values.persistence.enabled }}
@@ -325,5 +358,11 @@ spec:
         - name: dimse-tls
           secret:
             secretName: {{ .Values.dimse.tls.existingSecret | quote }}
+            defaultMode: 0400
+        {{- end }}
+        {{- if and .Values.grpc.enabled .Values.grpc.tls.enabled }}
+        - name: grpc-tls
+          secret:
+            secretName: {{ .Values.grpc.tls.existingSecret | quote }}
             defaultMode: 0400
         {{- end }}

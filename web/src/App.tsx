@@ -23,6 +23,7 @@ import {
   type DeidProfile,
   deleteSeries,
   deleteGatewayPeer,
+  deleteGatewayPeerPolicy,
   deleteSavedSqlQuery,
   deleteStudy,
   deleteWebhookTarget,
@@ -33,9 +34,11 @@ import {
   downloadStudyZip,
   fetchAuditLog,
   fetchDatasetVersions,
+  fetchGatewayPeerPolicy,
   fetchGatewayStatus,
   fetchInferenceModels,
   fetchJobs,
+  fetchOutboundQueueStatus,
   fetchSavedSqlQueries,
   fetchStats,
   fetchWebhooks,
@@ -49,13 +52,19 @@ import {
   type InferenceRunResponse,
   ingestDirectory,
   type JobRecord,
+  type MwlQueryResponse,
+  type OutboundQueueStatus,
   parseTagListInput,
+  type PeerEgressPolicy,
   prefetchStudyPriors,
   type PrefetchExecutionReport,
   previewDeidPolicy,
+  queryGatewayMwl,
   reembedDatasets,
   registerGatewayPeer,
+  replaceGatewayCallingAes,
   type RetentionReport,
+  retryOutboundJob,
   routeStudyToPacs,
   runLakehouseSql,
   runRetentionPolicy,
@@ -78,6 +87,7 @@ import {
   testWebhookTarget,
   transitionWorkitemState,
   uploadDicomFiles,
+  upsertGatewayPeerPolicy,
   type UpsPriority,
   type UpsState,
   type UpsWorkitem,
@@ -391,6 +401,24 @@ export function App() {
   const [gatewayNewPeerEndpoint, setGatewayNewPeerEndpoint] = useState('');
   const [gatewayPeerSaving, setGatewayPeerSaving] = useState(false);
   const [gatewayPeerDeleting, setGatewayPeerDeleting] = useState<Record<string, boolean>>({});
+  const [outboundStatus, setOutboundStatus] = useState<OutboundQueueStatus | null>(null);
+  const [outboundRetrying, setOutboundRetrying] = useState<Record<string, boolean>>({});
+  const [callingAesInput, setCallingAesInput] = useState('');
+  const [callingAesSaving, setCallingAesSaving] = useState(false);
+  const [editingPolicyAe, setEditingPolicyAe] = useState<string | null>(null);
+  const [policyTransferSyntax, setPolicyTransferSyntax] = useState('');
+  const [policyStripPrivate, setPolicyStripPrivate] = useState(false);
+  const [policyStripTagsInput, setPolicyStripTagsInput] = useState('');
+  const [policyTagOverridesInput, setPolicyTagOverridesInput] = useState('');
+  const [policyConfigured, setPolicyConfigured] = useState(false);
+  const [policyBusy, setPolicyBusy] = useState(false);
+  const [mwlSourceAe, setMwlSourceAe] = useState('');
+  const [mwlModality, setMwlModality] = useState('');
+  const [mwlDate, setMwlDate] = useState('');
+  const [mwlAccession, setMwlAccession] = useState('');
+  const [mwlPatientId, setMwlPatientId] = useState('');
+  const [mwlBusy, setMwlBusy] = useState(false);
+  const [mwlResult, setMwlResult] = useState<MwlQueryResponse | null>(null);
 
   const loadGatewayStatus = useCallback(async () => {
     setGatewayLoading(true);
@@ -398,6 +426,17 @@ export function App() {
     try {
       const next = await fetchGatewayStatus();
       setGatewayStatus(next);
+      setCallingAesInput(next.dimse_allowed_calling_aes.join(', '));
+      setMwlSourceAe((prev) => {
+        if (prev && next.peers.some((p) => p.ae_title === prev && p.supports_prefetch)) {
+          return prev;
+        }
+        const firstDimse = next.peers.find((p) => p.supports_prefetch);
+        return firstDimse ? firstDimse.ae_title : '';
+      });
+      void fetchOutboundQueueStatus()
+        .then(setOutboundStatus)
+        .catch(() => setOutboundStatus(null));
     } catch (err) {
       if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
         setGatewayError(err.message);
@@ -408,6 +447,180 @@ export function App() {
       setGatewayLoading(false);
     }
   }, []);
+
+  const handleSaveCallingAes = useCallback(
+    async (e: FormEvent<HTMLFormElement>) => {
+      e.preventDefault();
+      setGatewayError(null);
+      setGatewayActionStatus(null);
+      setCallingAesSaving(true);
+      try {
+        const list = callingAesInput
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const res = await replaceGatewayCallingAes(list);
+        setGatewayActionStatus(
+          res.enforced
+            ? `Updated calling-AE allowlist (${res.allowed_calling_aes.join(', ')}).`
+            : 'Cleared runtime calling-AE allowlist (any calling AE permitted).',
+        );
+        await loadGatewayStatus();
+      } catch (err) {
+        setGatewayError(
+          err instanceof Error ? err.message : 'Failed updating calling-AE allowlist.',
+        );
+      } finally {
+        setCallingAesSaving(false);
+      }
+    },
+    [callingAesInput, loadGatewayStatus],
+  );
+
+  const handleOpenPolicyEditor = useCallback(async (aeTitle: string) => {
+    setGatewayError(null);
+    setGatewayActionStatus(null);
+    setEditingPolicyAe(aeTitle);
+    setPolicyBusy(true);
+    try {
+      const resp = await fetchGatewayPeerPolicy(aeTitle);
+      setPolicyConfigured(resp.configured);
+      setPolicyTransferSyntax(resp.policy.target_transfer_syntax ?? '');
+      setPolicyStripPrivate(Boolean(resp.policy.strip_private_tags));
+      setPolicyStripTagsInput((resp.policy.strip_tags ?? []).join(', '));
+      setPolicyTagOverridesInput(
+        Object.entries(resp.policy.tag_overrides ?? {})
+          .map(([k, v]) => `${k}=${v}`)
+          .join('\n'),
+      );
+    } catch (err) {
+      setGatewayError(
+        err instanceof Error ? err.message : `Failed loading policy for ${aeTitle}.`,
+      );
+    } finally {
+      setPolicyBusy(false);
+    }
+  }, []);
+
+  const handleSavePeerPolicy = useCallback(
+    async (e: FormEvent<HTMLFormElement>) => {
+      e.preventDefault();
+      if (!editingPolicyAe) return;
+      setGatewayError(null);
+      setGatewayActionStatus(null);
+      const tagOverrides: Record<string, string> = {};
+      for (const rawLine of policyTagOverridesInput.split('\n')) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        const eqIdx = line.indexOf('=');
+        if (eqIdx <= 0) {
+          setGatewayError(`Invalid tag override "${line}": expected GGGGEEEE=VALUE.`);
+          return;
+        }
+        tagOverrides[line.slice(0, eqIdx).trim()] = line.slice(eqIdx + 1).trim();
+      }
+      const stripTags = policyStripTagsInput
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const payload: PeerEgressPolicy = {
+        target_transfer_syntax: policyTransferSyntax.trim() || null,
+        tag_overrides: tagOverrides,
+        strip_tags: stripTags,
+        strip_private_tags: policyStripPrivate,
+      };
+      setPolicyBusy(true);
+      try {
+        await upsertGatewayPeerPolicy(editingPolicyAe, payload);
+        setPolicyConfigured(true);
+        setGatewayActionStatus(`Saved egress policy for ${editingPolicyAe}.`);
+        await loadGatewayStatus();
+      } catch (err) {
+        setGatewayError(
+          err instanceof Error ? err.message : `Failed saving policy for ${editingPolicyAe}.`,
+        );
+      } finally {
+        setPolicyBusy(false);
+      }
+    },
+    [
+      editingPolicyAe,
+      policyStripPrivate,
+      policyStripTagsInput,
+      policyTagOverridesInput,
+      policyTransferSyntax,
+      loadGatewayStatus,
+    ],
+  );
+
+  const handleDeletePeerPolicy = useCallback(async () => {
+    if (!editingPolicyAe) return;
+    setGatewayError(null);
+    setGatewayActionStatus(null);
+    setPolicyBusy(true);
+    try {
+      await deleteGatewayPeerPolicy(editingPolicyAe);
+      setGatewayActionStatus(`Removed egress policy for ${editingPolicyAe}.`);
+      setEditingPolicyAe(null);
+      await loadGatewayStatus();
+    } catch (err) {
+      setGatewayError(
+        err instanceof Error ? err.message : `Failed removing policy for ${editingPolicyAe}.`,
+      );
+    } finally {
+      setPolicyBusy(false);
+    }
+  }, [editingPolicyAe, loadGatewayStatus]);
+
+  const handleRetryOutboundJob = useCallback(
+    async (jobId: string) => {
+      setGatewayError(null);
+      setGatewayActionStatus(null);
+      setOutboundRetrying((prev) => ({ ...prev, [jobId]: true }));
+      try {
+        await retryOutboundJob(jobId);
+        setGatewayActionStatus(`Queued retry for outbound job ${jobId}.`);
+        await loadGatewayStatus();
+      } catch (err) {
+        setGatewayError(
+          err instanceof Error ? err.message : `Failed retrying outbound job ${jobId}.`,
+        );
+      } finally {
+        setOutboundRetrying((prev) => ({ ...prev, [jobId]: false }));
+      }
+    },
+    [loadGatewayStatus],
+  );
+
+  const handleQueryMwl = useCallback(
+    async (e: FormEvent<HTMLFormElement>) => {
+      e.preventDefault();
+      if (!mwlSourceAe.trim()) {
+        setGatewayError('Select a DIMSE peer to query MWL.');
+        return;
+      }
+      setGatewayError(null);
+      setGatewayActionStatus(null);
+      setMwlBusy(true);
+      try {
+        const res = await queryGatewayMwl({
+          source_ae: mwlSourceAe.trim(),
+          modality: mwlModality.trim() || undefined,
+          scheduled_date: mwlDate.trim() || undefined,
+          accession_number: mwlAccession.trim() || undefined,
+          patient_id: mwlPatientId.trim() || undefined,
+          limit: 50,
+        });
+        setMwlResult(res);
+        setGatewayActionStatus(`MWL query against ${res.source_ae}: ${res.count} item(s).`);
+      } catch (err) {
+        setGatewayError(err instanceof Error ? err.message : 'MWL query failed.');
+      } finally {
+        setMwlBusy(false);
+      }
+    },
+    [mwlAccession, mwlDate, mwlModality, mwlPatientId, mwlSourceAe],
+  );
 
   const handleTestGatewayPeer = useCallback(async (aeTitle: string) => {
     setGatewayError(null);
@@ -622,7 +835,11 @@ export function App() {
     let refreshTimer: number | null = null;
     void subscribeServerEvents(
       (ev) => {
-        if (ev.event === 'gateway.peers_updated') {
+        if (
+          ev.event === 'gateway.peers_updated' ||
+          ev.event === 'gateway.calling_aes_updated' ||
+          ev.event === 'gateway.peer_policy_updated'
+        ) {
           if (gatewayDialogRef.current?.open) {
             void loadGatewayStatus();
           }
@@ -6697,6 +6914,33 @@ export function App() {
                       {gatewayPeerSaving ? 'Saving...' : 'Add Peer'}
                     </button>
                   </form>
+                  <form
+                    className="gateway-peer-form"
+                    onSubmit={(e) => void handleSaveCallingAes(e)}
+                    aria-label="Update allowed calling AE titles"
+                  >
+                    <div className="gateway-peer-field gateway-peer-field-endpoint">
+                      <label htmlFor="gateway-calling-aes">
+                        Allowed Calling AEs (comma-separated)
+                      </label>
+                      <input
+                        id="gateway-calling-aes"
+                        type="text"
+                        value={callingAesInput}
+                        onChange={(e) => setCallingAesInput(e.target.value)}
+                        placeholder="CT_01, MR_02 (empty allows any)"
+                        disabled={!canAdmin || callingAesSaving}
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      className="btn gateway-action-btn"
+                      disabled={!canAdmin || callingAesSaving}
+                      title={!canAdmin ? 'Requires admin role' : 'Save runtime calling-AE allowlist'}
+                    >
+                      {callingAesSaving ? 'Saving...' : 'Save Calling AEs'}
+                    </button>
+                  </form>
                   {gatewayStatus.peers.length === 0 ? (
                     <p className="study-meta">
                       No outbound DIMSE or STOW-RS peers configured (<code>--dimse-move-dest</code>).
@@ -6773,6 +7017,18 @@ export function App() {
                                           : `Fail · ${probe.latency_ms}ms`}
                                       </span>
                                     )}
+                                    <button
+                                      type="button"
+                                      className={
+                                        peer.has_egress_policy
+                                          ? 'btn gateway-action-btn gateway-policy-active'
+                                          : 'btn gateway-action-btn'
+                                      }
+                                      aria-label={`Edit policy for ${peer.ae_title}`}
+                                      onClick={() => void handleOpenPolicyEditor(peer.ae_title)}
+                                    >
+                                      {peer.has_egress_policy ? 'Policy (On)' : 'Policy'}
+                                    </button>
                                     {peer.removable && (
                                       <button
                                         type="button"
@@ -6802,7 +7058,334 @@ export function App() {
                       </table>
                     </div>
                   )}
+                  {editingPolicyAe && (
+                    <section
+                      className="gateway-panel-card"
+                      aria-label={`Egress policy editor for ${editingPolicyAe}`}
+                    >
+                      <div className="gateway-panel-header">
+                        <h3 className="acq-inspector-title">
+                          Egress Policy: {editingPolicyAe}
+                        </h3>
+                        <button
+                          type="button"
+                          className="btn gateway-action-btn"
+                          onClick={() => setEditingPolicyAe(null)}
+                        >
+                          Close Policy
+                        </button>
+                      </div>
+                      <form
+                        className="gateway-policy-form"
+                        onSubmit={(e) => void handleSavePeerPolicy(e)}
+                      >
+                        <div className="gateway-peer-field">
+                          <label htmlFor="gateway-policy-ts">Target Transfer Syntax</label>
+                          <select
+                            id="gateway-policy-ts"
+                            value={policyTransferSyntax}
+                            onChange={(e) => setPolicyTransferSyntax(e.target.value)}
+                            disabled={!canAdmin || policyBusy}
+                          >
+                            <option value="">Keep original</option>
+                            <option value="1.2.840.10008.1.2.1">Explicit VR Little Endian</option>
+                            <option value="1.2.840.10008.1.2">Implicit VR Little Endian</option>
+                            <option value="1.2.840.10008.1.2.1.99">Deflated Explicit VR LE</option>
+                            <option value="1.2.840.10008.1.2.5">RLE Lossless</option>
+                          </select>
+                        </div>
+                        <div className="gateway-peer-field">
+                          <label htmlFor="gateway-policy-strip-tags">
+                            Strip Tags (comma-separated hex)
+                          </label>
+                          <input
+                            id="gateway-policy-strip-tags"
+                            type="text"
+                            value={policyStripTagsInput}
+                            onChange={(e) => setPolicyStripTagsInput(e.target.value)}
+                            placeholder="00081010, 00101040"
+                            disabled={!canAdmin || policyBusy}
+                          />
+                        </div>
+                        <div className="gateway-peer-field gateway-policy-field-full">
+                          <label htmlFor="gateway-policy-overrides">
+                            Tag Overrides (one GGGGEEEE=VALUE per line)
+                          </label>
+                          <textarea
+                            id="gateway-policy-overrides"
+                            rows={2}
+                            value={policyTagOverridesInput}
+                            onChange={(e) => setPolicyTagOverridesInput(e.target.value)}
+                            placeholder="00080080=ARCHIVE HOSPITAL"
+                            disabled={!canAdmin || policyBusy}
+                          />
+                        </div>
+                        <div className="gateway-policy-field-full">
+                          <label className="gateway-policy-checkbox" htmlFor="gateway-policy-strip-private">
+                            <input
+                              id="gateway-policy-strip-private"
+                              type="checkbox"
+                              checked={policyStripPrivate}
+                              onChange={(e) => setPolicyStripPrivate(e.target.checked)}
+                              disabled={!canAdmin || policyBusy}
+                            />
+                            Strip odd-group private tags on egress
+                          </label>
+                        </div>
+                        <div className="gateway-policy-actions gateway-policy-field-full">
+                          <button
+                            type="submit"
+                            className="btn btn-primary gateway-action-btn"
+                            disabled={!canAdmin || policyBusy}
+                          >
+                            {policyBusy ? 'Saving...' : 'Save Policy'}
+                          </button>
+                          {policyConfigured && (
+                            <button
+                              type="button"
+                              className="btn gateway-action-btn gateway-remove-btn"
+                              disabled={!canAdmin || policyBusy}
+                              onClick={() => void handleDeletePeerPolicy()}
+                            >
+                              Remove Policy
+                            </button>
+                          )}
+                        </div>
+                      </form>
+                    </section>
+                  )}
                 </div>
+
+                {outboundStatus && (
+                  <section className="gateway-section" aria-label="Outbound Writeback Queue">
+                    <h3 className="acq-inspector-title">Outbound Writeback Queue</h3>
+                    {!outboundStatus.enabled ? (
+                      <p className="study-meta">Outbound writeback queue is disabled.</p>
+                    ) : (
+                      <>
+                        <div className="analytics-kpis">
+                          <div className="analytics-kpi-card">
+                            <span className="analytics-kpi-label">Pending</span>
+                            <strong className="analytics-kpi-value">{outboundStatus.pending}</strong>
+                          </div>
+                          <div className="analytics-kpi-card">
+                            <span className="analytics-kpi-label">Retrying</span>
+                            <strong className="analytics-kpi-value">{outboundStatus.retrying}</strong>
+                          </div>
+                          <div className="analytics-kpi-card">
+                            <span className="analytics-kpi-label">Delivered</span>
+                            <strong className="analytics-kpi-value">{outboundStatus.delivered}</strong>
+                          </div>
+                          <div className="analytics-kpi-card">
+                            <span className="analytics-kpi-label">Dead Letter</span>
+                            <strong className="analytics-kpi-value">{outboundStatus.dead_letter}</strong>
+                          </div>
+                        </div>
+                        {outboundStatus.recent_jobs.length === 0 ? (
+                          <p className="study-meta">No outbound writeback jobs recorded.</p>
+                        ) : (
+                          <div
+                            tabIndex={0}
+                            role="region"
+                            aria-labelledby="gateway-outbound-caption"
+                            className="sql-table-wrap responsive-table-wrap scroller"
+                          >
+                            <table className="sql-table">
+                              <caption id="gateway-outbound-caption">
+                                Recent Outbound Writeback Jobs (Zero-PHI)
+                              </caption>
+                              <thead>
+                                <tr>
+                                  <th scope="col">Job ID</th>
+                                  <th scope="col">Study Hash</th>
+                                  <th scope="col">Dest AE</th>
+                                  <th scope="col">Transport</th>
+                                  <th scope="col">State</th>
+                                  <th scope="col">Attempts</th>
+                                  <th scope="col">Action</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {outboundStatus.recent_jobs.map((job) => (
+                                  <tr key={job.job_id}>
+                                    <th scope="row">
+                                      <code>{job.job_id.slice(0, 14)}</code>
+                                    </th>
+                                    <td>
+                                      <code>{job.study_uid_sha256.slice(0, 12)}</code>
+                                    </td>
+                                    <td>{job.destination_ae}</td>
+                                    <td>{job.transport === 'stow_rs' ? 'STOW-RS' : 'C-STORE'}</td>
+                                    <td>
+                                      <span
+                                        className={
+                                          job.state === 'dead_letter'
+                                            ? 'gateway-state-badge gateway-state-dead-letter'
+                                            : job.state === 'delivered'
+                                              ? 'gateway-state-badge gateway-state-delivered'
+                                              : 'gateway-state-badge'
+                                        }
+                                        title={job.last_error ?? undefined}
+                                      >
+                                        {job.state}
+                                      </span>
+                                    </td>
+                                    <td>
+                                      {job.attempts} / {job.max_attempts}
+                                    </td>
+                                    <td>
+                                      {job.state === 'dead_letter' ? (
+                                        <button
+                                          type="button"
+                                          className="btn gateway-action-btn"
+                                          disabled={!canAdmin || Boolean(outboundRetrying[job.job_id])}
+                                          aria-label={`Retry outbound job ${job.job_id}`}
+                                          onClick={() => void handleRetryOutboundJob(job.job_id)}
+                                        >
+                                          {outboundRetrying[job.job_id] ? 'Retrying...' : 'Retry'}
+                                        </button>
+                                      ) : (
+                                        '—'
+                                      )}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </section>
+                )}
+
+                <section className="gateway-section" aria-label="Modality Worklist Query">
+                  <h3 className="acq-inspector-title">Modality Worklist (MWL) Query</h3>
+                  {gatewayStatus.peers.filter((p) => p.supports_prefetch).length === 0 ? (
+                    <p className="study-meta">
+                      Register a DIMSE peer to execute Modality Worklist C-FIND queries.
+                    </p>
+                  ) : (
+                    <>
+                      <form
+                        className="gateway-mwl-form"
+                        onSubmit={(e) => void handleQueryMwl(e)}
+                      >
+                        <div className="gateway-peer-field">
+                          <label htmlFor="gateway-mwl-source">Source AE</label>
+                          <select
+                            id="gateway-mwl-source"
+                            value={mwlSourceAe}
+                            onChange={(e) => setMwlSourceAe(e.target.value)}
+                            disabled={mwlBusy}
+                          >
+                            {gatewayStatus.peers
+                              .filter((p) => p.supports_prefetch)
+                              .map((p) => (
+                                <option key={p.ae_title} value={p.ae_title}>
+                                  {p.ae_title}
+                                </option>
+                              ))}
+                          </select>
+                        </div>
+                        <div className="gateway-peer-field">
+                          <label htmlFor="gateway-mwl-modality">Modality</label>
+                          <input
+                            id="gateway-mwl-modality"
+                            type="text"
+                            value={mwlModality}
+                            onChange={(e) => setMwlModality(e.target.value)}
+                            placeholder="CT"
+                            disabled={mwlBusy}
+                          />
+                        </div>
+                        <div className="gateway-peer-field">
+                          <label htmlFor="gateway-mwl-date">Date (YYYYMMDD)</label>
+                          <input
+                            id="gateway-mwl-date"
+                            type="text"
+                            value={mwlDate}
+                            onChange={(e) => setMwlDate(e.target.value)}
+                            placeholder="20261230"
+                            disabled={mwlBusy}
+                          />
+                        </div>
+                        <div className="gateway-peer-field">
+                          <label htmlFor="gateway-mwl-accession">Accession #</label>
+                          <input
+                            id="gateway-mwl-accession"
+                            type="text"
+                            value={mwlAccession}
+                            onChange={(e) => setMwlAccession(e.target.value)}
+                            placeholder="ACC-123"
+                            disabled={mwlBusy}
+                          />
+                        </div>
+                        <div className="gateway-peer-field">
+                          <label htmlFor="gateway-mwl-patient">Patient ID</label>
+                          <input
+                            id="gateway-mwl-patient"
+                            type="text"
+                            value={mwlPatientId}
+                            onChange={(e) => setMwlPatientId(e.target.value)}
+                            placeholder="PAT-001"
+                            disabled={mwlBusy}
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          className="btn btn-primary gateway-action-btn"
+                          disabled={mwlBusy}
+                        >
+                          {mwlBusy ? 'Querying...' : 'Query MWL'}
+                        </button>
+                      </form>
+                      {mwlResult && mwlResult.items.length > 0 && (
+                        <div
+                          tabIndex={0}
+                          role="region"
+                          aria-labelledby="gateway-mwl-caption"
+                          className="sql-table-wrap responsive-table-wrap scroller"
+                        >
+                          <table className="sql-table">
+                            <caption id="gateway-mwl-caption">
+                              MWL Results from {mwlResult.source_ae} ({mwlResult.count})
+                            </caption>
+                            <thead>
+                              <tr>
+                                <th scope="col">Patient ID</th>
+                                <th scope="col">Accession</th>
+                                <th scope="col">Modality</th>
+                                <th scope="col">Scheduled</th>
+                                <th scope="col">Station AE</th>
+                                <th scope="col">Procedure</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {mwlResult.items.map((item, idx) => (
+                                <tr key={`${item.accession_number ?? ''}-${item.study_uid_sha256 ?? idx}`}>
+                                  <th scope="row">{item.patient_id ?? '—'}</th>
+                                  <td>{item.accession_number ?? '—'}</td>
+                                  <td>{item.modality ?? '—'}</td>
+                                  <td>
+                                    {item.scheduled_start_date ?? '—'}{' '}
+                                    {item.scheduled_start_time ?? ''}
+                                  </td>
+                                  <td>{item.scheduled_station_ae ?? '—'}</td>
+                                  <td>
+                                    {item.requested_procedure_description ??
+                                      item.scheduled_procedure_step_description ??
+                                      '—'}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </section>
 
                 {gatewayStatus.spool.inflight_studies.length > 0 && (
                   <div className="gateway-section">

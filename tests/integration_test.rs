@@ -14512,3 +14512,303 @@ async fn gateway_mwl_query_validates_peer_and_rejects_stow_targets() {
         .unwrap();
     assert_eq!(stow_resp.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn gateway_polish_readyz_body_limits_and_ssrf_guardrails() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(dir.path()));
+    let metrics = Arc::new(AppMetrics::new());
+    let jobs = Arc::new(tomo::jobs::JobManager::new());
+    let audit = Arc::new(tomo::audit::AuditSink::noop());
+    let webhooks = Arc::new(tomo::webhooks::WebhookDispatcher::noop());
+
+    // 1. /readyz works unauthenticated even when auth is enabled, metadata URLs always blocked.
+    let cfg_permissive = ServerConfig {
+        api_token: Some("admin-tok".to_string()),
+        block_private_outbound: false,
+        ..ServerConfig::default()
+    };
+    let app = tomo::api::build_router_with_metrics_jobs_audit_and_webhooks(
+        Arc::clone(&store),
+        None,
+        cfg_permissive,
+        Arc::clone(&metrics),
+        Arc::clone(&jobs),
+        Arc::clone(&audit),
+        Arc::clone(&webhooks),
+    );
+
+    let ready_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready_resp.status(), StatusCode::OK);
+    let ready_body = axum::body::to_bytes(ready_resp.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let ready_json: serde_json::Value = serde_json::from_slice(&ready_body).unwrap();
+    assert_eq!(ready_json["status"], "ready");
+    assert_eq!(ready_json["store_ok"], true);
+    assert_eq!(ready_json["spool_ok"], true);
+
+    // Cloud metadata webhook URL is always rejected.
+    let meta_hook = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/webhooks")
+                .header("authorization", "Bearer admin-tok")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "url": "http://169.254.169.254/latest/meta-data",
+                        "events": ["study.ingested"],
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta_hook.status(), StatusCode::BAD_REQUEST);
+
+    // Cloud metadata STOW-RS peer is always rejected.
+    let meta_peer = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/gateway/peers")
+                .header("authorization", "Bearer admin-tok")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "ae_title": "IMDS_PEER",
+                        "endpoint": "http://169.254.169.254/dicomweb/studies",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta_peer.status(), StatusCode::BAD_REQUEST);
+
+    // Scoped 8 MiB body limit rejects oversized JSON control-plane request.
+    let oversized_body = vec![b'a'; 9 * 1024 * 1024];
+    let big_sql = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/sql")
+                .header("authorization", "Bearer admin-tok")
+                .header("content-type", "application/json")
+                .body(Body::from(oversized_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(big_sql.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 2. When block_private_outbound is enabled, loopback and RFC1918 targets are rejected.
+    let cfg_hardened = ServerConfig {
+        api_token: Some("admin-tok".to_string()),
+        block_private_outbound: true,
+        ..ServerConfig::default()
+    };
+    let hardened_app = tomo::api::build_router_with_metrics_jobs_audit_and_webhooks(
+        store, None, cfg_hardened, metrics, jobs, audit, webhooks,
+    );
+
+    let local_hook = hardened_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/webhooks")
+                .header("authorization", "Bearer admin-tok")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "url": "http://127.0.0.1:9999/hook",
+                        "events": ["study.ingested"],
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(local_hook.status(), StatusCode::BAD_REQUEST);
+
+    let private_peer = hardened_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/gateway/peers")
+                .header("authorization", "Bearer admin-tok")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "ae_title": "PRIV_STOW",
+                        "endpoint": "https://10.0.0.5/dicomweb/studies",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(private_peer.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn grpc_gateway_enforces_oidc_jwt_roles_and_tenant_claim() {
+    use jsonwebtoken::{Algorithm as JwtAlg, EncodingKey, Header as JwtHeader};
+    use tomo::grpc::pb::gateway_service_client::GatewayServiceClient;
+    use tomo::grpc::pb::{GetStatusRequest, UpsertPeerRequest};
+    use tonic::Code;
+
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(dir.path()));
+    let metrics = Arc::new(AppMetrics::new());
+    let jobs = Arc::new(tomo::jobs::JobManager::new());
+    let audit = Arc::new(tomo::audit::AuditSink::noop());
+    let webhooks = Arc::new(tomo::webhooks::WebhookDispatcher::noop());
+
+    let jwks_doc = serde_json::json!({
+        "keys": [{
+            "kty": "RSA",
+            "use": "sig",
+            "alg": "RS256",
+            "kid": "k1",
+            "n": TEST_RSA_N_K1,
+            "e": "AQAB"
+        }]
+    });
+    let jwks: jsonwebtoken::jwk::JwkSet = serde_json::from_value(jwks_doc).unwrap();
+    let oidc_cfg = OidcConfig {
+        issuer: "https://idp.example.org".to_string(),
+        audience: Some("tomo-api".to_string()),
+        jwks_url: None,
+        role_claim: "roles".to_string(),
+        default_role: None,
+        jwks_cache_ttl_secs: 300,
+        tenant_claim: Some("tenant_slug".to_string()),
+        expected_tenant: Some("east-clinic".to_string()),
+    };
+    let verifier = Arc::new(tomo::auth::OidcVerifier::with_static_jwks(
+        oidc_cfg.clone(),
+        jwks,
+    ));
+
+    let cfg = ServerConfig {
+        oidc: Some(oidc_cfg),
+        ..ServerConfig::default()
+    };
+    let mut state = tomo::api::build_app_state_with_gateway_services(
+        store, cfg, metrics, jobs, audit, webhooks, None,
+    );
+    state.oidc_verifier = Some(verifier);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let server = tokio::spawn(async move {
+        let _ = tomo::grpc::serve_gateway_grpc(addr, state, shutdown_rx).await;
+    });
+
+    let endpoint = format!("http://{addr}");
+    let mut client = None;
+    for _ in 0..40 {
+        if let Ok(c) = GatewayServiceClient::connect(endpoint.clone()).await {
+            client = Some(c);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let mut client = client.expect("connect to gRPC gateway server");
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let rsa_key = EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_PEM_K1.as_bytes()).unwrap();
+    let mut header = JwtHeader::new(JwtAlg::RS256);
+    header.kid = Some("k1".to_string());
+
+    let mint = |roles: Vec<&str>, tenant: Option<&str>| {
+        let mut claims = serde_json::json!({
+            "iss": "https://idp.example.org",
+            "aud": "tomo-api",
+            "sub": "grpc-user-1",
+            "exp": now + 600,
+            "roles": roles,
+        });
+        if let Some(t) = tenant {
+            claims["tenant_slug"] = serde_json::Value::String(t.to_string());
+        }
+        jsonwebtoken::encode(&header, &claims, &rsa_key).unwrap()
+    };
+
+    fn bearer_req<T>(msg: T, token: &str) -> tonic::Request<T> {
+        let mut req = tonic::Request::new(msg);
+        req.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        req
+    }
+
+    // Valid reader JWT succeeds on GetStatus and is denied on admin UpsertPeer.
+    let reader_jwt = mint(vec!["tomo:read"], Some("east-clinic"));
+    let ok = client.get_status(bearer_req(GetStatusRequest {}, &reader_jwt)).await;
+    assert!(ok.is_ok(), "expected reader JWT to succeed on GetStatus");
+
+    let denied = client
+        .upsert_peer(bearer_req(
+            UpsertPeerRequest {
+                ae_title: "PARTNER".to_string(),
+                endpoint: "10.0.0.9:104".to_string(),
+            },
+            &reader_jwt,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), Code::PermissionDenied);
+
+    // Missing role -> PermissionDenied.
+    let no_role_jwt = mint(vec![], Some("east-clinic"));
+    let err = client
+        .get_status(bearer_req(GetStatusRequest {}, &no_role_jwt))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+
+    // Tenant mismatch -> PermissionDenied.
+    let wrong_tenant_jwt = mint(vec!["tomo:read"], Some("west-clinic"));
+    let err = client
+        .get_status(bearer_req(GetStatusRequest {}, &wrong_tenant_jwt))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+
+    // Invalid token -> Unauthenticated.
+    let err = client
+        .get_status(bearer_req(GetStatusRequest {}, "not-a-valid-jwt"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::Unauthenticated);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server.await;
+}

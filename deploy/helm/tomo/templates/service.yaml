@@ -19,3 +19,9 @@ spec:
       targetPort: dimse
       protocol: TCP
     {{- end }}
+    {{- if .Values.grpc.enabled }}
+    - name: grpc
+      port: {{ .Values.service.grpcPort }}
+      targetPort: grpc
+      protocol: TCP
+    {{- end }}

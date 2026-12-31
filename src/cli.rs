@@ -210,6 +210,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --seed-on-start            Seed built-in CT/SR/SEG + MR phantoms on boot\n  \
                        --dimse-port <PORT>        Enable DIMSE SCP TCP listener (e.g. 11112)\n  \
                        --gateway-grpc-port <PORT> Enable gRPC/Protobuf GatewayService listener (e.g. 50051)\n  \
+                       --gateway-grpc-tls-cert <P> PEM certificate chain for gRPC TLS server\n  \
+                       --gateway-grpc-tls-key <P>  PEM private key for gRPC TLS server\n  \
+                       --gateway-grpc-tls-client-ca <P> Optional PEM client CA for gRPC mTLS\n  \
+                       --block-private-outbound   Block cleartext/loopback/RFC1918 outbound HTTP & STOW-RS targets\n  \
                        --dimse-ae-title <AE[,AE]> Local DIMSE AE Title, or comma-separated Called AEs (default: TOMO)\n  \
                        --dimse-allowed-calling-ae <AE[,AE]> Allowlisted Calling AE Titles (repeatable)\n  \
                        --ingest-mode <MODE>       DIMSE ingest mode: lance, header_only, staging, or both\n  \
@@ -468,6 +472,22 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut gateway_grpc_port: Option<u16> = std::env::var("GATEWAY_GRPC_PORT")
         .ok()
         .and_then(|v| v.trim().parse().ok());
+    let mut gateway_grpc_tls_cert = std::env::var("GATEWAY_GRPC_TLS_CERT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut gateway_grpc_tls_key = std::env::var("GATEWAY_GRPC_TLS_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut gateway_grpc_tls_client_ca = std::env::var("GATEWAY_GRPC_TLS_CLIENT_CA")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut block_private_outbound = parse_bool_env("BLOCK_PRIVATE_OUTBOUND").unwrap_or(false);
     let mut spool_grace_ms: u64 = std::env::var("SPOOL_GRACE_MS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -895,6 +915,33 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     gateway_grpc_port = Some(v.trim().parse()?);
                 }
             }
+            "--gateway-grpc-tls-cert" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        gateway_grpc_tls_cert = Some(PathBuf::from(trimmed));
+                    }
+                }
+            }
+            "--gateway-grpc-tls-key" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        gateway_grpc_tls_key = Some(PathBuf::from(trimmed));
+                    }
+                }
+            }
+            "--gateway-grpc-tls-client-ca" => {
+                if let Some(v) = args.next() {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        gateway_grpc_tls_client_ca = Some(PathBuf::from(trimmed));
+                    }
+                }
+            }
+            "--block-private-outbound" => {
+                block_private_outbound = true;
+            }
             "--spool-grace-ms" => {
                 if let Some(v) = args.next() {
                     spool_grace_ms = v.parse()?;
@@ -1224,6 +1271,35 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    let gateway_grpc_tls = match (
+        gateway_grpc_tls_cert,
+        gateway_grpc_tls_key,
+        gateway_grpc_tls_client_ca,
+    ) {
+        (Some(cert_path), Some(key_path), client_ca_path) => {
+            let cfg = DimseTlsConfig {
+                cert_path,
+                key_path,
+                client_ca_path,
+            };
+            let _ = crate::dimse::build_tls_acceptor_with_alpn(&cfg, vec![b"h2".to_vec()])?;
+            Some(cfg)
+        }
+        (None, None, None) => None,
+        (None, None, Some(_)) => {
+            return Err(
+                "--gateway-grpc-tls-client-ca requires --gateway-grpc-tls-cert and --gateway-grpc-tls-key"
+                    .into(),
+            );
+        }
+        _ => {
+            return Err(
+                "--gateway-grpc-tls-cert and --gateway-grpc-tls-key must be specified together"
+                    .into(),
+            );
+        }
+    };
+
     let dimse_outbound_tls = match (
         dimse_tls_outbound_ca,
         dimse_tls_outbound_cert,
@@ -1356,6 +1432,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         dimse_tls_enabled: dimse_tls.is_some(),
         dimse_mtls_enabled: dimse_tls.as_ref().is_some_and(|t| t.client_ca_path.is_some()),
         dimse_outbound_tls: dimse_outbound_tls.clone(),
+        gateway_grpc_tls,
+        block_private_outbound,
         dimse_allowed_calling_aes: calling_ae_registry.list_all(),
         calling_ae_registry: Some(Arc::clone(&calling_ae_registry)),
         dimse_move_destinations: dimse_move_dests.clone(),
