@@ -13078,6 +13078,8 @@ fn test_cli_deid_offline_ps315_deterministic_and_phi_free() {
         allow_default_salt: false,
         dry_run: false,
         json: true,
+        mask_pixel_rects: Vec::new(),
+        auto_mask_burned_in_banner_pct: None,
     });
     assert!(report_a.ok, "expected deid success: {report_a:?}");
     assert_eq!(report_a.files_discovered, 3);
@@ -13157,6 +13159,8 @@ fn test_cli_deid_offline_ps315_deterministic_and_phi_free() {
         allow_default_salt: false,
         dry_run: false,
         json: true,
+        mask_pixel_rects: Vec::new(),
+        auto_mask_burned_in_banner_pct: None,
     });
     assert!(report_b.ok);
     let mut rel_b = Vec::new();
@@ -13175,6 +13179,8 @@ fn test_cli_deid_offline_ps315_deterministic_and_phi_free() {
         allow_default_salt: false,
         dry_run: false,
         json: true,
+        mask_pixel_rects: Vec::new(),
+        auto_mask_burned_in_banner_pct: None,
     });
     assert!(report_c.ok);
     let mut rel_c = Vec::new();

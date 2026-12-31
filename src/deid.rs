@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use dicom_core::header::Header;
+use dicom_core::value::DataSetSequence;
 use dicom_core::{DataElement, DicomValue, PrimitiveValue, Tag, VR};
 use dicom_dictionary_std::tags;
 use dicom_object::{DefaultDicomObject, InMemDicomObject};
@@ -115,6 +116,53 @@ impl DeidDateStrategy {
     }
 }
 
+/// Pixel rectangle (`x, y, width, height` in pixels, origin top-left) for opt-in burned-in PHI redaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PixelMaskRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl PixelMaskRect {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        parse_pixel_mask_rect(raw)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.width == 0 || self.height == 0 {
+            return Err(format!(
+                "invalid pixel mask rect ({},{},{},{}): width and height must be > 0",
+                self.x, self.y, self.width, self.height
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Parses `"x,y,width,height"` into a validated [`PixelMaskRect`].
+pub fn parse_pixel_mask_rect(raw: &str) -> Result<PixelMaskRect, String> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(format!(
+            "invalid pixel mask rect {raw:?}; expected \"x,y,width,height\""
+        ));
+    }
+    let parse_u32 = |s: &str, label: &str| {
+        s.parse::<u32>()
+            .map_err(|e| format!("invalid {label} in pixel mask rect {raw:?}: {e}"))
+    };
+    let rect = PixelMaskRect {
+        x: parse_u32(parts[0], "x")?,
+        y: parse_u32(parts[1], "y")?,
+        width: parse_u32(parts[2], "width")?,
+        height: parse_u32(parts[3], "height")?,
+    };
+    rect.validate()?;
+    Ok(rect)
+}
+
 /// JSON policy file schema loaded via `--deid-policy` / `DEID_POLICY`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeidPolicyFile {
@@ -130,6 +178,12 @@ pub struct DeidPolicyFile {
     pub remove_tags: Vec<String>,
     #[serde(default)]
     pub retain_safe_private_creators: Vec<String>,
+    #[serde(default)]
+    pub scrub_overlays_and_curves: Option<bool>,
+    #[serde(default)]
+    pub mask_pixel_rects: Vec<PixelMaskRect>,
+    #[serde(default)]
+    pub auto_mask_burned_in_banner_pct: Option<u8>,
 }
 
 impl DeidPolicyFile {
@@ -171,6 +225,23 @@ impl DeidPolicyFile {
                 cfg.retain_safe_private_creators.push(trimmed);
             }
         }
+        if let Some(scrub) = self.scrub_overlays_and_curves {
+            cfg.scrub_overlays_and_curves = scrub;
+        }
+        for rect in self.mask_pixel_rects {
+            rect.validate()?;
+            if !cfg.mask_pixel_rects.contains(&rect) {
+                cfg.mask_pixel_rects.push(rect);
+            }
+        }
+        if let Some(pct) = self.auto_mask_burned_in_banner_pct {
+            if !(1..=50).contains(&pct) {
+                return Err(format!(
+                    "invalid auto_mask_burned_in_banner_pct {pct}; expected 1..=50"
+                ));
+            }
+            cfg.auto_mask_burned_in_banner_pct = Some(pct);
+        }
         Ok(())
     }
 }
@@ -207,35 +278,131 @@ const PHI_ZERO_LENGTH_TAGS: &[(Tag, VR)] = &[
     (Tag(0x0008, 0x0030), VR::TM), // StudyTime
     (Tag(0x0008, 0x0090), VR::PN), // ReferringPhysicianName
     (Tag(0x0020, 0x0010), VR::SH), // StudyID
+    (Tag(0x0070, 0x0084), VR::PN), // ContentCreatorName
 ];
 
-/// PS3.15 Basic Profile direct PHI & observer tags removed during de-identification.
+/// PS3.15 Table E.1-1 Basic Profile direct PHI & observer tags removed during de-identification.
+/// Deliberately excludes Type 1/2 mandatory IOD attributes (`StudyDescription`, `SeriesDescription`,
+/// `ProtocolName`, `ReferencedPerformedProcedureStepSequence`, `BurnedInAnnotation`, etc.).
 const PHI_REMOVE_TAGS: &[Tag] = &[
     // Patient identifiers & demographics
     Tag(0x0010, 0x0032), // PatientBirthTime
+    Tag(0x0010, 0x0050), // PatientInsurancePlanCodeSequence
+    Tag(0x0010, 0x0101), // PatientPrimaryLanguageCodeSequence
     Tag(0x0010, 0x1010), // PatientAge
     Tag(0x0010, 0x1020), // PatientSize
     Tag(0x0010, 0x1030), // PatientWeight
     Tag(0x0010, 0x1040), // PatientAddress
+    Tag(0x0010, 0x1005), // PatientBirthName
+    Tag(0x0010, 0x1060), // PatientMothersBirthName
+    Tag(0x0010, 0x1080), // MilitaryRank
+    Tag(0x0010, 0x1081), // BranchOfService
+    Tag(0x0010, 0x1090), // MedicalRecordLocator
+    Tag(0x0010, 0x2000), // MedicalAlerts
+    Tag(0x0010, 0x2110), // Allergies
+    Tag(0x0010, 0x2150), // CountryOfResidence
+    Tag(0x0010, 0x2152), // RegionOfResidence
     Tag(0x0010, 0x2154), // PatientTelephoneNumbers
+    Tag(0x0010, 0x2155), // PatientTelecomInformation
+    Tag(0x0010, 0x2180), // Occupation
+    Tag(0x0010, 0x21A0), // SmokingStatus
+    Tag(0x0010, 0x21B0), // AdditionalPatientHistory
+    Tag(0x0010, 0x21C0), // PregnancyStatus
+    Tag(0x0010, 0x21D0), // LastMenstrualDate
+    Tag(0x0010, 0x21F0), // PatientReligiousPreference
+    Tag(0x0010, 0x2203), // PatientSexNeutered
+    Tag(0x0010, 0x2297), // ResponsiblePerson
+    Tag(0x0010, 0x2299), // ResponsibleOrganization
     Tag(0x0010, 0x1000), // OtherPatientIDs
     Tag(0x0010, 0x1001), // OtherPatientNames
     Tag(0x0010, 0x1002), // OtherPatientIDsSequence
     Tag(0x0010, 0x0021), // IssuerOfPatientID
     Tag(0x0010, 0x2160), // EthnicGroup
     Tag(0x0010, 0x4000), // PatientComments
-    // Institution, staff & device identifiers
+    // Institution, staff, order, admission, visit & comments
+    Tag(0x0008, 0x0051), // IssuerOfAccessionNumberSequence
     Tag(0x0008, 0x0080), // InstitutionName
     Tag(0x0008, 0x0081), // InstitutionAddress
+    Tag(0x0008, 0x0082), // InstitutionCodeSequence
     Tag(0x0008, 0x1040), // InstitutionalDepartmentName
     Tag(0x0008, 0x1010), // StationName
     Tag(0x0008, 0x0092), // ReferringPhysicianAddress
     Tag(0x0008, 0x0094), // ReferringPhysicianTelephoneNumbers
+    Tag(0x0008, 0x0096), // ReferringPhysicianIdentificationSequence
+    Tag(0x0008, 0x1048), // PhysiciansOfRecord
+    Tag(0x0008, 0x1049), // PhysiciansOfRecordIdentificationSequence
     Tag(0x0008, 0x1050), // PerformingPhysicianName
+    Tag(0x0008, 0x1052), // PerformingPhysicianIdentificationSequence
     Tag(0x0008, 0x1060), // NameOfPhysiciansReadingStudy
+    Tag(0x0008, 0x1062), // PhysiciansReadingStudyIdentificationSequence
     Tag(0x0008, 0x1070), // OperatorsName
+    Tag(0x0008, 0x1072), // OperatorIdentificationSequence
+    Tag(0x0008, 0x1080), // AdmittingDiagnosesDescription
+    Tag(0x0008, 0x1084), // AdmittingDiagnosesCodeSequence
+    Tag(0x0008, 0x4000), // IdentifyingComments
+    Tag(0x0020, 0x4000), // ImageComments
     Tag(0x0032, 0x1032), // RequestingPhysician
+    Tag(0x0032, 0x1033), // RequestingService
+    Tag(0x0032, 0x1070), // RequestedContrastAgent
+    Tag(0x0032, 0x4000), // StudyComments
+    Tag(0x0038, 0x0010), // AdmissionID
+    Tag(0x0038, 0x0011), // IssuerOfAdmissionID
+    Tag(0x0038, 0x0014), // IssuerOfAdmissionIDSequence
+    Tag(0x0038, 0x0020), // AdmittingDate
+    Tag(0x0038, 0x0021), // AdmittingTime
+    Tag(0x0038, 0x0300), // CurrentPatientLocation
+    Tag(0x0038, 0x0400), // PatientsInstitutionResidence
+    Tag(0x0038, 0x0500), // PatientState
+    Tag(0x0038, 0x4000), // VisitComments
+    // Device & procedure step identifiers
     Tag(0x0018, 0x1000), // DeviceSerialNumber
+    Tag(0x0018, 0x1004), // PlateID
+    Tag(0x0018, 0x1007), // CassetteID
+    Tag(0x0018, 0x1008), // GantryID
+    Tag(0x0018, 0x1009), // UniqueDeviceIdentifier
+    Tag(0x0018, 0x1400), // AcquisitionDeviceProcessingDescription
+    Tag(0x0040, 0x0001), // ScheduledStationAETitle
+    Tag(0x0040, 0x0002), // ScheduledProcedureStepStartDate
+    Tag(0x0040, 0x0003), // ScheduledProcedureStepStartTime
+    Tag(0x0040, 0x0006), // ScheduledPerformingPhysicianName
+    Tag(0x0040, 0x0007), // ScheduledProcedureStepDescription
+    Tag(0x0040, 0x0009), // ScheduledProcedureStepID
+    Tag(0x0040, 0x000B), // ScheduledPerformingPhysicianIdentificationSequence
+    Tag(0x0040, 0x0010), // ScheduledStationName
+    Tag(0x0040, 0x0011), // ScheduledProcedureStepLocation
+    Tag(0x0040, 0x0241), // PerformedStationAETitle
+    Tag(0x0040, 0x0242), // PerformedStationName
+    Tag(0x0040, 0x0243), // PerformedLocation
+    Tag(0x0040, 0x0244), // PerformedProcedureStepStartDate
+    Tag(0x0040, 0x0245), // PerformedProcedureStepStartTime
+    Tag(0x0040, 0x0250), // PerformedProcedureStepEndDate
+    Tag(0x0040, 0x0251), // PerformedProcedureStepEndTime
+    Tag(0x0040, 0x0253), // PerformedProcedureStepID
+    Tag(0x0040, 0x0254), // PerformedProcedureStepDescription
+    Tag(0x0040, 0x0275), // RequestAttributesSequence
+    Tag(0x0040, 0x0280), // CommentsOnThePerformedProcedureStep
+    Tag(0x0040, 0x1001), // RequestedProcedureID
+    Tag(0x0040, 0x1004), // PatientTransportArrangements
+    Tag(0x0040, 0x1010), // NamesOfIntendedRecipientsOfResults
+    Tag(0x0040, 0x1101), // PersonIdentificationCodeSequence
+    Tag(0x0040, 0x1102), // PersonsAddress
+    Tag(0x0040, 0x1103), // PersonsTelephoneNumbers
+    Tag(0x0040, 0x1400), // RequestedProcedureComments
+    Tag(0x0040, 0x2008), // OrderEnteredBy
+    Tag(0x0040, 0x2009), // OrderEntererLocation
+    Tag(0x0040, 0x2010), // OrderCallbackPhoneNumber
+    Tag(0x0040, 0x2016), // PlacerOrderNumberImagingServiceRequest
+    Tag(0x0040, 0x2017), // FillerOrderNumberImagingServiceRequest
+    Tag(0x0040, 0x2400), // ImagingServiceRequestComments
+    Tag(0x0040, 0x3001), // ConfidentialityConstraintOnPatientDataDescription
+    Tag(0x0040, 0x4025), // ScheduledStationNameCodeSequence
+    Tag(0x0040, 0x4027), // ScheduledStationGeographicLocationCodeSequence
+    Tag(0x0040, 0x4028), // PerformedStationNameCodeSequence
+    Tag(0x0040, 0x4030), // PerformedStationGeographicLocationCodeSequence
+    Tag(0x0040, 0x4035), // ScheduledHumanPerformersSequence
+    Tag(0x0040, 0x4036), // HumanPerformerOrganization
+    Tag(0x0040, 0x4037), // HumanPerformerName
+    Tag(0x0070, 0x0086), // ContentCreatorIdentificationCodeSequence
     // Exact times & study/acquisition timestamps
     Tag(0x0008, 0x0031), // SeriesTime
     Tag(0x0008, 0x0032), // AcquisitionTime
@@ -256,7 +423,7 @@ const DATE_GENERALIZE_TAGS: &[Tag] = &[
     Tag(0x0008, 0x0023), // ContentDate
 ];
 
-/// UID tags remapped deterministically so multi-series CT/SR/SEG references remain consistent.
+/// UID tags remapped deterministically so multi-series CT/SR/SEG/RT references remain consistent.
 /// Deliberately excludes SOPClassUID (0008,0016), ReferencedSOPClassUID (0008,1150),
 /// and TransferSyntaxUID (0002,0010).
 const UID_REMAP_TAGS: &[Tag] = &[
@@ -265,13 +432,46 @@ const UID_REMAP_TAGS: &[Tag] = &[
     Tag(0x0008, 0x0018), // SOPInstanceUID
     Tag(0x0020, 0x0052), // FrameOfReferenceUID
     Tag(0x0008, 0x1155), // ReferencedSOPInstanceUID
+    Tag(0x0008, 0x1195), // TransactionUID
     Tag(0x0020, 0x9164), // DimensionOrganizationUID
     Tag(0x0020, 0x9161), // ConcatenationUID
     Tag(0x0008, 0x3010), // IrradiationEventUID
     Tag(0x0020, 0x0200), // SynchronizationFrameOfReferenceUID
+    Tag(0x0040, 0xDB0D), // TemplateExtensionOrganizationUID
     Tag(0x0062, 0x0021), // TrackingUID
     Tag(0x0040, 0xA124), // UID (SR reference)
+    Tag(0x0070, 0x031A), // FiducialUID
+    Tag(0x0088, 0x0140), // StorageMediaFileSetUID
+    Tag(0x3006, 0x0024), // ReferencedFrameOfReferenceUID
+    Tag(0x3006, 0x00C2), // RelatedFrameOfReferenceUID
+    Tag(0x300A, 0x0013), // DoseReferenceUID
 ];
+
+/// Returns `true` for even repeating DICOM Curve (`50xx,xxxx`) or Overlay (`60xx,xxxx`) tags.
+fn is_overlay_or_curve_tag(tag: Tag) -> bool {
+    (tag.0 & 1 == 0) && matches!(tag.0 & 0xFF00, 0x5000 | 0x6000)
+}
+
+/// Builds a single CID 7050 Code Sequence item for `DeidentificationMethodCodeSequence (0012,0064)`.
+fn cid7050_item(code_value: &str, code_meaning: &str) -> InMemDicomObject {
+    let mut item = InMemDicomObject::new_empty();
+    item.put_element(DataElement::new(
+        Tag(0x0008, 0x0100),
+        VR::SH,
+        PrimitiveValue::from(code_value),
+    ));
+    item.put_element(DataElement::new(
+        Tag(0x0008, 0x0102),
+        VR::SH,
+        PrimitiveValue::from("DCM"),
+    ));
+    item.put_element(DataElement::new(
+        Tag(0x0008, 0x0104),
+        VR::LO,
+        PrimitiveValue::from(code_meaning),
+    ));
+    item
+}
 
 /// Converts proleptic Gregorian `(year, month, day)` to days since `1970-01-01` (Howard Hinnant algorithm).
 fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
@@ -340,6 +540,13 @@ pub fn shift_dicom_date(raw: &str, delta_days: i32) -> Option<String> {
 }
 
 /// Configuration for deterministic DICOM PS3.15 de-identification on ingest, export, and preview.
+///
+/// Every de-identification and pixel-redaction behavior is strictly optional:
+/// - `enabled` defaults to `false` (no tags, overlays, or pixels are modified unless opted in).
+/// - `mask_pixel_rects` defaults to empty and `auto_mask_burned_in_banner_pct` defaults to `None`
+///   (no pixel data is ever altered unless explicitly configured).
+/// - `scrub_overlays_and_curves` defaults to `true` (active only when `enabled == true`) and can
+///   be disabled via policy or config.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeidConfig {
     pub enabled: bool,
@@ -351,6 +558,9 @@ pub struct DeidConfig {
     pub keep_tags: Vec<Tag>,
     pub remove_tags: Vec<Tag>,
     pub retain_safe_private_creators: Vec<String>,
+    pub scrub_overlays_and_curves: bool,
+    pub mask_pixel_rects: Vec<PixelMaskRect>,
+    pub auto_mask_burned_in_banner_pct: Option<u8>,
 }
 
 impl Default for DeidConfig {
@@ -365,6 +575,9 @@ impl Default for DeidConfig {
             keep_tags: Vec::new(),
             remove_tags: Vec::new(),
             retain_safe_private_creators: Vec::new(),
+            scrub_overlays_and_curves: true,
+            mask_pixel_rects: Vec::new(),
+            auto_mask_burned_in_banner_pct: None,
         }
     }
 }
@@ -394,6 +607,8 @@ pub struct DeidPreviewReport {
     pub removed_count: usize,
     pub modified_count: usize,
     pub retained_count: usize,
+    pub burned_in_annotation_warning: bool,
+    pub pixel_redaction_configured: bool,
     pub entries: Vec<DeidPreviewTagEntry>,
 }
 
@@ -646,7 +861,13 @@ impl DeidConfig {
                 continue;
             }
 
-            // 2. Replace PS3.15 Table E.1-1 Action Z (Type 2) tags with zero-length values
+            // 2. Scrub repeating Curve (50xx,xxxx) & Overlay (60xx,xxxx) groups when enabled
+            if self.scrub_overlays_and_curves && is_overlay_or_curve_tag(tag) {
+                ds.remove_element(tag);
+                continue;
+            }
+
+            // 3. Replace PS3.15 Table E.1-1 Action Z (Type 2) tags with zero-length values
             if let Some(&(_, vr)) = PHI_ZERO_LENGTH_TAGS.iter().find(|(t, _)| *t == tag) {
                 ds.put_element(DataElement::new(tag, vr, PrimitiveValue::from("")));
                 continue;
@@ -707,6 +928,14 @@ impl DeidConfig {
         }
 
         if is_root {
+            let pixels_were_masked = if !self.mask_pixel_rects.is_empty()
+                || self.auto_mask_burned_in_banner_pct.is_some()
+            {
+                self.mask_pixel_data_in_dataset(ds)
+            } else {
+                false
+            };
+
             let anon_pid = self.pseudonymize_patient_id(patient_key);
             let anon_name = self.pseudonymize_patient_name(patient_key);
             let anon_acc = orig_acc
@@ -752,6 +981,13 @@ impl DeidConfig {
                     ));
                 }
             }
+            if pixels_were_masked {
+                ds.put_element(DataElement::new(
+                    Tag(0x0028, 0x0301), // BurnedInAnnotation
+                    VR::CS,
+                    PrimitiveValue::from("NO"),
+                ));
+            }
             ds.put_element(DataElement::new(
                 tags::PATIENT_IDENTITY_REMOVED,
                 VR::CS,
@@ -762,7 +998,235 @@ impl DeidConfig {
                 VR::LO,
                 PrimitiveValue::from(self.profile.method_label()),
             ));
+            let mut method_codes = vec![cid7050_item(
+                "113100",
+                "Basic Application Confidentiality Profile",
+            )];
+            if pixels_were_masked {
+                method_codes.push(cid7050_item("113101", "Clean Pixel Data Option"));
+            }
+            match self.effective_date_strategy() {
+                DeidDateStrategy::Retain => {
+                    method_codes.push(cid7050_item(
+                        "113106",
+                        "Retain Longitudinal Temporal Information Full Dates Option",
+                    ));
+                }
+                DeidDateStrategy::ShiftLongitudinal => {
+                    method_codes.push(cid7050_item(
+                        "113107",
+                        "Retain Longitudinal Temporal Information Modified Dates Option",
+                    ));
+                }
+                DeidDateStrategy::GeneralizeYear | DeidDateStrategy::Strip => {}
+            }
+            if self.should_retain_safe_private() {
+                method_codes.push(cid7050_item("113111", "Retain Safe Private Option"));
+            }
+            ds.put_element(DataElement::new(
+                Tag(0x0012, 0x0064), // DeidentificationMethodCodeSequence
+                VR::SQ,
+                DataSetSequence::from(method_codes),
+            ));
         }
+    }
+
+    /// Opt-in redaction of uncompressed native `PixelData (7FE0,0010)` across all frames.
+    ///
+    /// Returns `true` only when uncompressed pixel data was actually modified.
+    /// Encapsulated pixel data (`PixelSequence`) is never re-encoded here; a warning is logged
+    /// and `false` is returned.
+    fn mask_pixel_data_in_dataset(&self, ds: &mut InMemDicomObject) -> bool {
+        let rows = opt_u32(ds, tags::ROWS).unwrap_or(0);
+        let cols = opt_u32(ds, tags::COLUMNS).unwrap_or(0);
+        if rows == 0 || cols == 0 {
+            return false;
+        }
+        let samples_per_pixel = opt_u32(ds, tags::SAMPLES_PER_PIXEL).unwrap_or(1);
+        let bits_allocated = opt_u32(ds, tags::BITS_ALLOCATED).unwrap_or(8);
+        let planar_cfg = opt_u32(ds, tags::PLANAR_CONFIGURATION).unwrap_or(0);
+        if !matches!(bits_allocated, 8 | 16) || !matches!(samples_per_pixel, 1 | 3) {
+            tracing::warn!(
+                bits_allocated,
+                samples_per_pixel,
+                "skipping opt-in pixel PHI masking for unsupported pixel format"
+            );
+            return false;
+        }
+
+        let mut rects: Vec<PixelMaskRect> = self.mask_pixel_rects.clone();
+        if let Some(pct) = self.auto_mask_burned_in_banner_pct {
+            let burned_in_explicit_no = opt_clean_str(ds, Tag(0x0028, 0x0301))
+                .is_some_and(|v| v.eq_ignore_ascii_case("NO"));
+            if !burned_in_explicit_no && (1..=50).contains(&pct) {
+                let banner_h = ((u64::from(rows) * u64::from(pct)) / 100).max(1) as u32;
+                let banner_h = banner_h.min(rows);
+                rects.push(PixelMaskRect {
+                    x: 0,
+                    y: 0,
+                    width: cols,
+                    height: banner_h,
+                });
+                rects.push(PixelMaskRect {
+                    x: 0,
+                    y: rows.saturating_sub(banner_h),
+                    width: cols,
+                    height: banner_h,
+                });
+            }
+        }
+        if rects.is_empty() {
+            return false;
+        }
+
+        let clipped_rects: Vec<(u32, u32, u32, u32)> = rects
+            .iter()
+            .filter_map(|r| {
+                let x0 = r.x.min(cols);
+                let y0 = r.y.min(rows);
+                let x1 = r.x.saturating_add(r.width).min(cols);
+                let y1 = r.y.saturating_add(r.height).min(rows);
+                if x1 > x0 && y1 > y0 {
+                    Some((x0, y0, x1, y1))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if clipped_rects.is_empty() {
+            return false;
+        }
+
+        let declared_frames = opt_u32(ds, tags::NUMBER_OF_FRAMES).unwrap_or(1).max(1) as usize;
+        let Some(orig_vr) = ds.element_opt(tags::PIXEL_DATA).ok().flatten().map(|e| e.vr()) else {
+            return false;
+        };
+        let is_encapsulated = ds
+            .element_opt(tags::PIXEL_DATA)
+            .ok()
+            .flatten()
+            .is_some_and(|e| matches!(e.value(), DicomValue::PixelSequence(_)));
+        if is_encapsulated {
+            tracing::warn!(
+                "skipping opt-in pixel PHI masking on encapsulated PixelData; transcode to uncompressed Explicit VR LE first"
+            );
+            return false;
+        }
+
+        let Ok(elem) = ds.element(tags::PIXEL_DATA) else {
+            return false;
+        };
+        let DicomValue::Primitive(prim) = elem.value() else {
+            return false;
+        };
+
+        let plane_pixels = (rows as usize).saturating_mul(cols as usize);
+        let spp = samples_per_pixel as usize;
+        let cols_usize = cols as usize;
+        let frame_samples = plane_pixels.saturating_mul(spp);
+        if frame_samples == 0 {
+            return false;
+        }
+
+        let updated_prim = match (bits_allocated, prim) {
+            (8, PrimitiveValue::U8(src)) => {
+                let actual_frames = (src.len() / frame_samples).min(declared_frames);
+                if actual_frames == 0 {
+                    return false;
+                }
+                let mut buf = src.to_vec();
+                for f in 0..actual_frames {
+                    let frame_off = f * frame_samples;
+                    for &(x0, y0, x1, y1) in &clipped_rects {
+                        for y in (y0 as usize)..(y1 as usize) {
+                            for x in (x0 as usize)..(x1 as usize) {
+                                let p_idx = y * cols_usize + x;
+                                if spp == 1 || planar_cfg == 0 {
+                                    let base = frame_off + p_idx * spp;
+                                    for c in 0..spp {
+                                        buf[base + c] = 0;
+                                    }
+                                } else {
+                                    for c in 0..spp {
+                                        buf[frame_off + c * plane_pixels + p_idx] = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                PrimitiveValue::U8(buf.into())
+            }
+            (16, PrimitiveValue::U16(src)) => {
+                let actual_frames = (src.len() / frame_samples).min(declared_frames);
+                if actual_frames == 0 {
+                    return false;
+                }
+                let mut buf = src.to_vec();
+                for f in 0..actual_frames {
+                    let frame_off = f * frame_samples;
+                    for &(x0, y0, x1, y1) in &clipped_rects {
+                        for y in (y0 as usize)..(y1 as usize) {
+                            for x in (x0 as usize)..(x1 as usize) {
+                                let p_idx = y * cols_usize + x;
+                                if spp == 1 || planar_cfg == 0 {
+                                    let base = frame_off + p_idx * spp;
+                                    for c in 0..spp {
+                                        buf[base + c] = 0;
+                                    }
+                                } else {
+                                    for c in 0..spp {
+                                        buf[frame_off + c * plane_pixels + p_idx] = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                PrimitiveValue::U16(buf.into())
+            }
+            (16, PrimitiveValue::U8(src)) => {
+                let frame_bytes = frame_samples.saturating_mul(2);
+                let actual_frames = (src.len() / frame_bytes).min(declared_frames);
+                if actual_frames == 0 {
+                    return false;
+                }
+                let mut buf = src.to_vec();
+                for f in 0..actual_frames {
+                    let frame_off = f * frame_bytes;
+                    for &(x0, y0, x1, y1) in &clipped_rects {
+                        for y in (y0 as usize)..(y1 as usize) {
+                            for x in (x0 as usize)..(x1 as usize) {
+                                let p_idx = y * cols_usize + x;
+                                if spp == 1 || planar_cfg == 0 {
+                                    let base = frame_off + p_idx * spp * 2;
+                                    for b in 0..(spp * 2) {
+                                        buf[base + b] = 0;
+                                    }
+                                } else {
+                                    for c in 0..spp {
+                                        let base = frame_off + (c * plane_pixels + p_idx) * 2;
+                                        buf[base] = 0;
+                                        buf[base + 1] = 0;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                PrimitiveValue::U8(buf.into())
+            }
+            _ => {
+                tracing::warn!(
+                    bits_allocated,
+                    "skipping opt-in pixel PHI masking for unexpected PixelData value representation"
+                );
+                return false;
+            }
+        };
+
+        ds.put_element(DataElement::new(tags::PIXEL_DATA, orig_vr, updated_prim));
+        true
     }
 
     /// Simulates de-identification over a PS3.18 DICOM+JSON object and returns a per-tag dry-run diff.
@@ -843,6 +1307,12 @@ impl DeidConfig {
             });
         }
 
+        let burned_in_annotation_warning = before_map
+            .get("00280301")
+            .is_some_and(|v| v.eq_ignore_ascii_case("YES"));
+        let pixel_redaction_configured =
+            !self.mask_pixel_rects.is_empty() || self.auto_mask_burned_in_banner_pct.is_some();
+
         Ok(DeidPreviewReport {
             profile: self.profile,
             date_strategy: self.effective_date_strategy(),
@@ -851,6 +1321,8 @@ impl DeidConfig {
             removed_count,
             modified_count,
             retained_count,
+            burned_in_annotation_warning,
+            pixel_redaction_configured,
             entries,
         })
     }
@@ -898,6 +1370,13 @@ fn extract_dicom_json_display_value(entry: &serde_json::Value) -> String {
     parts.join("\\")
 }
 
+fn opt_u32(obj: &InMemDicomObject, tag: Tag) -> Option<u32> {
+    let elem = obj.element_opt(tag).ok().flatten()?;
+    elem.to_int::<u32>()
+        .ok()
+        .or_else(|| elem.to_str().ok()?.trim().parse::<u32>().ok())
+}
+
 fn opt_clean_str(obj: &InMemDicomObject, tag: Tag) -> Option<String> {
     let elem = obj.element_opt(tag).ok().flatten()?;
     let s = elem.to_str().ok()?;
@@ -942,5 +1421,335 @@ mod tests {
         );
         assert_eq!(parse_dicom_tag_hex("0010,0040").unwrap(), Tag(0x0010, 0x0040));
         assert!(parse_dicom_tag_hex("0010").is_err());
+    }
+
+    #[test]
+    fn deid_disabled_by_default_leaves_all_tags_overlays_and_pixels_untouched() {
+        let cfg = DeidConfig::default();
+        assert!(!cfg.enabled);
+        assert!(cfg.mask_pixel_rects.is_empty());
+        assert!(cfg.auto_mask_burned_in_banner_pct.is_none());
+
+        let mut ds = InMemDicomObject::new_empty();
+        ds.put_element(DataElement::new(
+            tags::PATIENT_NAME,
+            VR::PN,
+            PrimitiveValue::from("DOE^JANE"),
+        ));
+        ds.put_element(DataElement::new(
+            Tag(0x0010, 0x2000),
+            VR::LO,
+            PrimitiveValue::from("Latex allergy"),
+        ));
+        ds.put_element(DataElement::new(
+            Tag(0x6000, 0x3000),
+            VR::OB,
+            PrimitiveValue::U8(vec![0xFFu8; 4].into()),
+        ));
+        ds.put_element(DataElement::new(tags::ROWS, VR::US, PrimitiveValue::from(2u16)));
+        ds.put_element(DataElement::new(
+            tags::COLUMNS,
+            VR::US,
+            PrimitiveValue::from(2u16),
+        ));
+        ds.put_element(DataElement::new(
+            tags::SAMPLES_PER_PIXEL,
+            VR::US,
+            PrimitiveValue::from(1u16),
+        ));
+        ds.put_element(DataElement::new(
+            tags::BITS_ALLOCATED,
+            VR::US,
+            PrimitiveValue::from(8u16),
+        ));
+        ds.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OB,
+            PrimitiveValue::U8(vec![10, 20, 30, 40].into()),
+        ));
+
+        cfg.deidentify_dataset(&mut ds, true);
+
+        assert_eq!(
+            opt_clean_str(&ds, tags::PATIENT_NAME).as_deref(),
+            Some("DOE^JANE")
+        );
+        assert_eq!(
+            opt_clean_str(&ds, Tag(0x0010, 0x2000)).as_deref(),
+            Some("Latex allergy")
+        );
+        assert!(ds.element_opt(Tag(0x6000, 0x3000)).unwrap().is_some());
+        assert!(ds.element_opt(Tag(0x0012, 0x0064)).unwrap().is_none());
+        let px = ds.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap();
+        assert_eq!(&*px, &[10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn ps315_extended_tags_overlays_curves_and_cid7050_code_sequence() {
+        let mut ds = InMemDicomObject::new_empty();
+        ds.put_element(DataElement::new(
+            tags::PATIENT_ID,
+            VR::LO,
+            PrimitiveValue::from("PAT-99"),
+        ));
+        ds.put_element(DataElement::new(
+            tags::STUDY_DATE,
+            VR::DA,
+            PrimitiveValue::from("20250615"),
+        ));
+        ds.put_element(DataElement::new(
+            Tag(0x0070, 0x0084), // ContentCreatorName (Action Z)
+            VR::PN,
+            PrimitiveValue::from("DR^CREATOR"),
+        ));
+        // Expanded PHI_REMOVE_TAGS
+        for (tag, vr, val) in [
+            (Tag(0x0010, 0x2150), VR::LO, "USA"),
+            (Tag(0x0010, 0x2180), VR::SH, "Engineer"),
+            (Tag(0x0038, 0x0010), VR::LO, "ADM-123"),
+            (Tag(0x0040, 0x0241), VR::AE, "CT_SCANNER_1"),
+            (Tag(0x0040, 0x2016), VR::LO, "PLACER-77"),
+            (Tag(0x0018, 0x1009), VR::UT, "UDI-9999"),
+        ] {
+            ds.put_element(DataElement::new(tag, vr, PrimitiveValue::from(val)));
+        }
+        // Expanded UID_REMAP_TAGS
+        let orig_tx_uid = "1.2.3.4.5.999";
+        let orig_ref_for_uid = "1.2.3.4.5.888";
+        ds.put_element(DataElement::new(
+            Tag(0x0008, 0x1195),
+            VR::UI,
+            PrimitiveValue::from(orig_tx_uid),
+        ));
+        ds.put_element(DataElement::new(
+            Tag(0x3006, 0x0024),
+            VR::UI,
+            PrimitiveValue::from(orig_ref_for_uid),
+        ));
+        // Curve (5000,3000) & Overlay (6002,3000)
+        ds.put_element(DataElement::new(
+            Tag(0x5000, 0x3000),
+            VR::OW,
+            PrimitiveValue::U8(vec![1, 2, 3, 4].into()),
+        ));
+        ds.put_element(DataElement::new(
+            Tag(0x6002, 0x3000),
+            VR::OB,
+            PrimitiveValue::U8(vec![0xAA; 4].into()),
+        ));
+        // Mandatory Type 1/2 attributes must be retained
+        ds.put_element(DataElement::new(
+            tags::STUDY_DESCRIPTION,
+            VR::LO,
+            PrimitiveValue::from("CT CHEST"),
+        ));
+
+        let cfg = DeidConfig::enabled_with_salt("test-salt")
+            .with_profile(DeidProfile::RetainLongitudinalDates);
+        let mut scrubbed = ds.clone();
+        cfg.deidentify_dataset(&mut scrubbed, true);
+
+        // Action Z replaced with empty string, not removed
+        let creator = scrubbed.element(Tag(0x0070, 0x0084)).unwrap();
+        assert_eq!(creator.to_str().unwrap().trim(), "");
+        // Removed tags gone
+        for tag in [
+            Tag(0x0010, 0x2150),
+            Tag(0x0010, 0x2180),
+            Tag(0x0038, 0x0010),
+            Tag(0x0040, 0x0241),
+            Tag(0x0040, 0x2016),
+            Tag(0x0018, 0x1009),
+            Tag(0x5000, 0x3000),
+            Tag(0x6002, 0x3000),
+        ] {
+            assert!(
+                scrubbed.element_opt(tag).unwrap().is_none(),
+                "expected tag {tag:?} to be removed"
+            );
+        }
+        // Remapped UIDs changed deterministically
+        assert_ne!(
+            opt_clean_str(&scrubbed, Tag(0x0008, 0x1195)).as_deref(),
+            Some(orig_tx_uid)
+        );
+        assert_ne!(
+            opt_clean_str(&scrubbed, Tag(0x3006, 0x0024)).as_deref(),
+            Some(orig_ref_for_uid)
+        );
+        assert_eq!(
+            opt_clean_str(&scrubbed, tags::STUDY_DESCRIPTION).as_deref(),
+            Some("CT CHEST")
+        );
+        // CID 7050 sequence contains 113100 and 113107 (and NOT 113101 since no pixels were masked)
+        let DicomValue::Sequence(seq) = scrubbed.element(Tag(0x0012, 0x0064)).unwrap().value()
+        else {
+            panic!("expected DeidentificationMethodCodeSequence");
+        };
+        let codes: Vec<String> = seq
+            .items()
+            .iter()
+            .filter_map(|it| opt_clean_str(it, Tag(0x0008, 0x0100)))
+            .collect();
+        assert!(codes.contains(&"113100".to_string()));
+        assert!(codes.contains(&"113107".to_string()));
+        assert!(!codes.contains(&"113101".to_string()));
+
+        // Disabling scrub_overlays_and_curves retains 50xx/60xx groups
+        let mut keep_overlays_cfg = DeidConfig::enabled_with_salt("test-salt");
+        keep_overlays_cfg.scrub_overlays_and_curves = false;
+        let mut kept = ds;
+        keep_overlays_cfg.deidentify_dataset(&mut kept, true);
+        assert!(kept.element_opt(Tag(0x5000, 0x3000)).unwrap().is_some());
+        assert!(kept.element_opt(Tag(0x6002, 0x3000)).unwrap().is_some());
+    }
+
+    #[test]
+    fn opt_in_pixel_redaction_masks_explicit_rects_and_burned_in_banners_and_skips_when_disabled() {
+        let build_rgb_ds = |burned_in: &str| {
+            let mut ds = InMemDicomObject::new_empty();
+            ds.put_element(DataElement::new(
+                tags::PATIENT_ID,
+                VR::LO,
+                PrimitiveValue::from("PAT-PX"),
+            ));
+            ds.put_element(DataElement::new(
+                tags::ROWS,
+                VR::US,
+                PrimitiveValue::from(10u16),
+            ));
+            ds.put_element(DataElement::new(
+                tags::COLUMNS,
+                VR::US,
+                PrimitiveValue::from(10u16),
+            ));
+            ds.put_element(DataElement::new(
+                tags::SAMPLES_PER_PIXEL,
+                VR::US,
+                PrimitiveValue::from(3u16),
+            ));
+            ds.put_element(DataElement::new(
+                tags::BITS_ALLOCATED,
+                VR::US,
+                PrimitiveValue::from(8u16),
+            ));
+            ds.put_element(DataElement::new(
+                tags::PLANAR_CONFIGURATION,
+                VR::US,
+                PrimitiveValue::from(0u16),
+            ));
+            ds.put_element(DataElement::new(
+                Tag(0x0028, 0x0301),
+                VR::CS,
+                PrimitiveValue::from(burned_in),
+            ));
+            ds.put_element(DataElement::new(
+                tags::PIXEL_DATA,
+                VR::OB,
+                PrimitiveValue::U8(vec![200u8; 10 * 10 * 3].into()),
+            ));
+            ds
+        };
+
+        // Default deid leaves pixels untouched even with BurnedInAnnotation=YES
+        let mut ds_no_mask = build_rgb_ds("YES");
+        DeidConfig::enabled_with_salt("px-salt").deidentify_dataset(&mut ds_no_mask, true);
+        let bytes = ds_no_mask.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap();
+        assert!(bytes.iter().all(|&b| b == 200));
+        assert_eq!(
+            opt_clean_str(&ds_no_mask, Tag(0x0028, 0x0301)).as_deref(),
+            Some("YES")
+        );
+
+        // Explicit rect + banner pct masks only target regions and emits 113101 + BurnedInAnnotation=NO
+        let mut cfg = DeidConfig::enabled_with_salt("px-salt");
+        cfg.mask_pixel_rects.push(PixelMaskRect {
+            x: 4,
+            y: 4,
+            width: 2,
+            height: 2,
+        });
+        cfg.auto_mask_burned_in_banner_pct = Some(10); // top row 0 & bottom row 9
+        let mut ds_masked = build_rgb_ds("YES");
+        cfg.deidentify_dataset(&mut ds_masked, true);
+        let out = ds_masked.element(tags::PIXEL_DATA).unwrap().to_bytes().unwrap();
+        // Top banner row 0 zeroed
+        assert_eq!(&out[0..30], &[0u8; 30]);
+        // Center rect (4,4) zeroed
+        let idx_4_4 = (4 * 10 + 4) * 3;
+        assert_eq!(&out[idx_4_4..idx_4_4 + 3], &[0u8; 3]);
+        // Unmasked pixel (2,2) untouched
+        let idx_2_2 = (2 * 10 + 2) * 3;
+        assert_eq!(&out[idx_2_2..idx_2_2 + 3], &[200u8; 3]);
+        // Bottom banner row 9 zeroed
+        let row_9 = 9 * 10 * 3;
+        assert_eq!(&out[row_9..row_9 + 30], &[0u8; 30]);
+        assert_eq!(
+            opt_clean_str(&ds_masked, Tag(0x0028, 0x0301)).as_deref(),
+            Some("NO")
+        );
+        let DicomValue::Sequence(seq) = ds_masked.element(Tag(0x0012, 0x0064)).unwrap().value()
+        else {
+            panic!("expected CID 7050 sequence");
+        };
+        let codes: Vec<String> = seq
+            .items()
+            .iter()
+            .filter_map(|it| opt_clean_str(it, Tag(0x0008, 0x0100)))
+            .collect();
+        assert!(codes.contains(&"113101".to_string()));
+
+        // U8-backed 16-bit multi-frame dataset also masks across frames
+        let mut ds_u16_bytes = InMemDicomObject::new_empty();
+        ds_u16_bytes.put_element(DataElement::new(tags::ROWS, VR::US, PrimitiveValue::from(4u16)));
+        ds_u16_bytes.put_element(DataElement::new(
+            tags::COLUMNS,
+            VR::US,
+            PrimitiveValue::from(4u16),
+        ));
+        ds_u16_bytes.put_element(DataElement::new(
+            tags::SAMPLES_PER_PIXEL,
+            VR::US,
+            PrimitiveValue::from(1u16),
+        ));
+        ds_u16_bytes.put_element(DataElement::new(
+            tags::BITS_ALLOCATED,
+            VR::US,
+            PrimitiveValue::from(16u16),
+        ));
+        ds_u16_bytes.put_element(DataElement::new(
+            tags::NUMBER_OF_FRAMES,
+            VR::IS,
+            PrimitiveValue::from("2"),
+        ));
+        ds_u16_bytes.put_element(DataElement::new(
+            tags::PIXEL_DATA,
+            VR::OW,
+            PrimitiveValue::U8(vec![0xABu8; 2 * 4 * 4 * 2].into()),
+        ));
+        let mut rect_cfg = DeidConfig::enabled_with_salt("px-salt");
+        rect_cfg.mask_pixel_rects.push(PixelMaskRect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1,
+        });
+        rect_cfg.deidentify_dataset(&mut ds_u16_bytes, true);
+        let u16_out = ds_u16_bytes
+            .element(tags::PIXEL_DATA)
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+        assert_eq!(&u16_out[0..4], &[0u8; 4]);
+        assert_eq!(&u16_out[4..6], &[0xAB, 0xAB]);
+        let frame2_off = 4 * 4 * 2;
+        assert_eq!(&u16_out[frame2_off..frame2_off + 4], &[0u8; 4]);
+        assert_eq!(&u16_out[frame2_off + 4..frame2_off + 6], &[0xAB, 0xAB]);
+
+        // Policy validation rejects zero width/height and out-of-range banner pct
+        assert!(parse_pixel_mask_rect("0,0,0,10").is_err());
+        assert!(parse_pixel_mask_rect("1,2,3").is_err());
+        let bad_pct = DeidPolicyFile::from_json_str(r#"{"auto_mask_burned_in_banner_pct": 80}"#).unwrap();
+        assert!(bad_pct.apply_to_config(&mut DeidConfig::default()).is_err());
     }
 }

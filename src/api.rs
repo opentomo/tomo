@@ -38,7 +38,7 @@ use crate::codecs::{
     negotiate_wado_accept, transcode_frame_bytes_for_wado_with_rep, validate_wado_transcode_params,
     NegotiatedTransferSyntax, SUPPORTED_WADO_TRANSFER_SYNTAXES,
 };
-use crate::deid::{DeidConfig, DeidDateStrategy, DeidPolicyFile, DeidProfile};
+use crate::deid::{DeidConfig, DeidDateStrategy, DeidPolicyFile, DeidProfile, PixelMaskRect};
 use crate::dicom_ingest::{
     decode_query_image_to_frame, parse_dicom_instances, parse_dicom_instances_with_deid,
     IngestError, MAX_QUERY_IMAGE_BYTES,
@@ -2404,6 +2404,12 @@ struct DeidPreviewRequest {
     remove_tags: Vec<String>,
     #[serde(default)]
     retain_safe_private_creators: Vec<String>,
+    #[serde(default)]
+    scrub_overlays_and_curves: Option<bool>,
+    #[serde(default)]
+    mask_pixel_rects: Vec<PixelMaskRect>,
+    #[serde(default)]
+    auto_mask_burned_in_banner_pct: Option<u8>,
 }
 
 async fn preview_deid(
@@ -2421,6 +2427,9 @@ async fn preview_deid(
         keep_tags: req.keep_tags,
         remove_tags: req.remove_tags,
         retain_safe_private_creators: req.retain_safe_private_creators,
+        scrub_overlays_and_curves: req.scrub_overlays_and_curves,
+        mask_pixel_rects: req.mask_pixel_rects,
+        auto_mask_burned_in_banner_pct: req.auto_mask_burned_in_banner_pct,
     };
     policy.apply_to_config(&mut cfg).map_err(ApiError::BadRequest)?;
 
