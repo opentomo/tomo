@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -334,6 +335,8 @@ pub fn validate_webhook_events(events: &[String]) -> Result<Vec<String>, Webhook
 #[derive(Debug)]
 pub struct WebhookDispatcher {
     targets: Arc<RwLock<Vec<WebhookTargetConfig>>>,
+    static_ids: BTreeSet<String>,
+    persist_path: Option<PathBuf>,
     deliveries: Arc<RwLock<VecDeque<WebhookDeliveryRecord>>>,
     next_id: AtomicU64,
     tx: Option<mpsc::Sender<WebhookDispatchItem>>,
@@ -344,6 +347,8 @@ impl WebhookDispatcher {
     pub fn noop() -> Self {
         Self {
             targets: Arc::new(RwLock::new(Vec::new())),
+            static_ids: BTreeSet::new(),
+            persist_path: None,
             deliveries: Arc::new(RwLock::new(VecDeque::new())),
             next_id: AtomicU64::new(1),
             tx: None,
@@ -352,7 +357,62 @@ impl WebhookDispatcher {
     }
 
     pub fn new(initial_targets: Vec<WebhookTargetConfig>, metrics: Arc<AppMetrics>) -> Self {
-        let targets = Arc::new(RwLock::new(initial_targets));
+        Self::new_with_persistence(initial_targets, None, metrics)
+            .expect("in-memory webhook dispatcher initialization should not fail")
+    }
+
+    /// Creates a webhook dispatcher that optionally loads and atomically persists runtime
+    /// targets (excluding static CLI/env targets) to `persist_path` with `0o600` permissions on Unix.
+    pub fn new_with_persistence(
+        initial_targets: Vec<WebhookTargetConfig>,
+        persist_path: Option<PathBuf>,
+        metrics: Arc<AppMetrics>,
+    ) -> Result<Self, WebhookError> {
+        let mut static_ids = BTreeSet::new();
+        let mut combined = Vec::new();
+        let mut max_numeric_id: u64 = 0;
+
+        for t in initial_targets {
+            static_ids.insert(t.id.clone());
+            if let Some(n) = parse_numeric_webhook_id(&t.id) {
+                max_numeric_id = max_numeric_id.max(n);
+            }
+            combined.push(t);
+        }
+
+        if let Some(path) = persist_path.as_deref() {
+            if path.exists() {
+                let raw = std::fs::read_to_string(path).map_err(|e| {
+                    WebhookError::InvalidConfig(format!(
+                        "failed reading persisted webhooks {}: {e}",
+                        path.display()
+                    ))
+                })?;
+                if !raw.trim().is_empty() {
+                    let loaded: Vec<WebhookTargetConfig> =
+                        serde_json::from_str(&raw).map_err(|e| {
+                            WebhookError::InvalidConfig(format!(
+                                "invalid JSON in persisted webhooks {}: {e}",
+                                path.display()
+                            ))
+                        })?;
+                    for mut t in loaded {
+                        t.url = validate_webhook_url(&t.url)?;
+                        t.events = validate_webhook_events(&t.events)?;
+                        t.max_retries = t.max_retries.min(MAX_WEBHOOK_RETRIES);
+                        t.timeout_ms = t.timeout_ms.clamp(500, MAX_WEBHOOK_TIMEOUT_MS);
+                        if let Some(n) = parse_numeric_webhook_id(&t.id) {
+                            max_numeric_id = max_numeric_id.max(n);
+                        }
+                        if !combined.iter().any(|existing| existing.id == t.id) {
+                            combined.push(t);
+                        }
+                    }
+                }
+            }
+        }
+
+        let targets = Arc::new(RwLock::new(combined));
         let deliveries = Arc::new(RwLock::new(VecDeque::with_capacity(MAX_WEBHOOK_DELIVERIES)));
         let http = reqwest::Client::builder()
             .timeout(Duration::from_millis(MAX_WEBHOOK_TIMEOUT_MS))
@@ -378,13 +438,52 @@ impl WebhookDispatcher {
             None
         };
 
-        Self {
+        Ok(Self {
             targets,
+            static_ids,
+            persist_path,
             deliveries,
-            next_id: AtomicU64::new(1),
+            next_id: AtomicU64::new(max_numeric_id + 1),
             tx,
             http,
+        })
+    }
+
+    fn persist_runtime_locked(&self, all_targets: &[WebhookTargetConfig]) -> Result<(), WebhookError> {
+        let Some(path) = self.persist_path.as_deref() else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    WebhookError::InvalidConfig(format!(
+                        "failed creating webhook persistence directory {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
         }
+        let runtime_targets: Vec<&WebhookTargetConfig> = all_targets
+            .iter()
+            .filter(|t| !self.static_ids.contains(&t.id))
+            .collect();
+        let serialized = serde_json::to_vec_pretty(&runtime_targets).map_err(|e| {
+            WebhookError::InvalidConfig(format!("failed serializing runtime webhooks: {e}"))
+        })?;
+        let tmp_path = path.with_extension("json.tmp");
+        write_private_file(&tmp_path, &serialized).map_err(|e| {
+            WebhookError::InvalidConfig(format!(
+                "failed writing temporary webhook file {}: {e}",
+                tmp_path.display()
+            ))
+        })?;
+        std::fs::rename(&tmp_path, path).map_err(|e| {
+            WebhookError::InvalidConfig(format!(
+                "failed replacing webhook file {}: {e}",
+                path.display()
+            ))
+        })?;
+        Ok(())
     }
 
     pub fn configured_count(&self) -> usize {
@@ -440,7 +539,10 @@ impl WebhookDispatcher {
         if guard.len() >= MAX_WEBHOOK_TARGETS {
             return Err(WebhookError::TooManyTargets);
         }
-        guard.push(cfg);
+        let mut next = guard.clone();
+        next.push(cfg);
+        self.persist_runtime_locked(&next)?;
+        *guard = next;
         Ok(pub_view)
     }
 
@@ -452,7 +554,10 @@ impl WebhookDispatcher {
         let Some(pos) = guard.iter().position(|t| t.id == id) else {
             return Err(WebhookError::NotFound(format!("webhook not found: {id}")));
         };
-        let removed = guard.remove(pos);
+        let mut next = guard.clone();
+        let removed = next.remove(pos);
+        self.persist_runtime_locked(&next)?;
+        *guard = next;
         Ok(PublicWebhookTarget::from(&removed))
     }
 
@@ -641,6 +746,24 @@ async fn deliver_with_retries(
     }
 }
 
+fn parse_numeric_webhook_id(id: &str) -> Option<u64> {
+    id.strip_prefix("wh-").and_then(|s| s.parse::<u64>().ok())
+}
+
+fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -731,6 +854,93 @@ mod tests {
         assert!(
             validate_outbound_http_target("stows://pacs.example.org/dicomweb/studies", true)
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn runtime_webhooks_persist_reload_and_advance_ids() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("webhooks.json");
+        let metrics = Arc::new(AppMetrics::new());
+        let static_target = WebhookTargetConfig {
+            id: "wh-static-1".to_string(),
+            url: "https://static.example.org/hook".to_string(),
+            secret: None,
+            events: vec!["study.ingested".to_string()],
+            max_retries: 2,
+            timeout_ms: 3000,
+        };
+
+        let d1 = WebhookDispatcher::new_with_persistence(
+            vec![static_target.clone()],
+            Some(path.clone()),
+            Arc::clone(&metrics),
+        )
+        .unwrap();
+        let w1 = d1
+            .add_target(
+                "https://rt1.example.org/hook",
+                Some("sec-1".to_string()),
+                vec!["study.assembled".to_string()],
+                Some(3),
+                Some(4000),
+            )
+            .unwrap();
+        let w2 = d1
+            .add_target(
+                "https://rt2.example.org/hook",
+                None,
+                vec!["sr.created".to_string()],
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(w1.id, "wh-0001");
+        assert_eq!(w2.id, "wh-0002");
+
+        // Static targets are not written into runtime webhooks.json.
+        let persisted_raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!persisted_raw.contains("wh-static-1"));
+        assert!(persisted_raw.contains("rt1.example.org"));
+        assert!(persisted_raw.contains("rt2.example.org"));
+
+        // Reloading restores runtime targets and avoids ID collisions.
+        let d2 = WebhookDispatcher::new_with_persistence(
+            vec![static_target.clone()],
+            Some(path.clone()),
+            Arc::clone(&metrics),
+        )
+        .unwrap();
+        assert_eq!(d2.configured_count(), 3);
+        let w3 = d2
+            .add_target(
+                "https://rt3.example.org/hook",
+                None,
+                vec!["sc.created".to_string()],
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(w3.id, "wh-0003");
+
+        // Removing a target persists across reload (static + w2 + w3 remain = 3).
+        d2.remove_target(&w1.id).unwrap();
+        let d3 = WebhookDispatcher::new_with_persistence(
+            vec![static_target],
+            Some(path.clone()),
+            Arc::clone(&metrics),
+        )
+        .unwrap();
+        assert_eq!(d3.configured_count(), 3);
+        assert!(d3
+            .list_targets_public()
+            .iter()
+            .all(|t| t.id != w1.id));
+
+        // Corrupt JSON is rejected cleanly.
+        std::fs::write(&path, "{not-valid-json").unwrap();
+        assert!(
+            WebhookDispatcher::new_with_persistence(Vec::new(), Some(path), metrics).is_err()
         );
     }
 }

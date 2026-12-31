@@ -3,8 +3,8 @@ use std::io::Cursor;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use dicom_core::{DataElement, PrimitiveValue, Tag, VR};
@@ -3572,6 +3572,106 @@ pub fn build_dimse_tls_acceptor(tls: &DimseTlsConfig) -> Result<TlsAcceptor, Dim
     build_tls_acceptor_with_alpn(tls, Vec::new())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TlsFilesFingerprint {
+    cert: Option<(Option<SystemTime>, u64)>,
+    key: Option<(Option<SystemTime>, u64)>,
+    client_ca: Option<(Option<SystemTime>, u64)>,
+}
+
+fn file_fingerprint(path: &Path) -> Option<(Option<SystemTime>, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+impl TlsFilesFingerprint {
+    fn from_config(cfg: &DimseTlsConfig) -> Self {
+        Self {
+            cert: file_fingerprint(&cfg.cert_path),
+            key: file_fingerprint(&cfg.key_path),
+            client_ca: cfg.client_ca_path.as_deref().and_then(file_fingerprint),
+        }
+    }
+}
+
+struct CachedTlsAcceptor {
+    acceptor: TlsAcceptor,
+    last_checked: Instant,
+    fingerprint: TlsFilesFingerprint,
+}
+
+/// Thread-safe hot-reloading TLS acceptor shared by DIMSE SCP and gRPC TLS listeners.
+///
+/// Periodically inspects certificate/key/CA file metadata (mtime + size) and atomically swaps
+/// in a rebuilt `TlsAcceptor` on change. If a reload fails (e.g., partial atomic secret rotation),
+/// the previous valid acceptor is retained and a warning is logged.
+pub struct ReloadableTlsAcceptor {
+    config: DimseTlsConfig,
+    alpn_protocols: Vec<Vec<u8>>,
+    check_interval: Duration,
+    cached: RwLock<CachedTlsAcceptor>,
+}
+
+impl ReloadableTlsAcceptor {
+    pub fn new(config: DimseTlsConfig, alpn_protocols: Vec<Vec<u8>>) -> Result<Self, DimseError> {
+        let acceptor = build_tls_acceptor_with_alpn(&config, alpn_protocols.clone())?;
+        let fingerprint = TlsFilesFingerprint::from_config(&config);
+        Ok(Self {
+            config,
+            alpn_protocols,
+            check_interval: Duration::from_secs(5),
+            cached: RwLock::new(CachedTlsAcceptor {
+                acceptor,
+                last_checked: Instant::now(),
+                fingerprint,
+            }),
+        })
+    }
+
+    pub fn with_check_interval(mut self, interval: Duration) -> Self {
+        self.check_interval = interval;
+        self
+    }
+
+    pub fn current(&self) -> TlsAcceptor {
+        if let Ok(guard) = self.cached.read() {
+            if guard.last_checked.elapsed() < self.check_interval {
+                return guard.acceptor.clone();
+            }
+        }
+        let Ok(mut guard) = self.cached.write() else {
+            panic!("reloadable TLS acceptor lock poisoned");
+        };
+        if guard.last_checked.elapsed() < self.check_interval {
+            return guard.acceptor.clone();
+        }
+        guard.last_checked = Instant::now();
+        let next_fp = TlsFilesFingerprint::from_config(&self.config);
+        if next_fp == guard.fingerprint {
+            return guard.acceptor.clone();
+        }
+        match build_tls_acceptor_with_alpn(&self.config, self.alpn_protocols.clone()) {
+            Ok(next_acceptor) => {
+                tracing::info!(
+                    cert = %self.config.cert_path.display(),
+                    "reloaded TLS certificate/key bundle from disk"
+                );
+                guard.acceptor = next_acceptor.clone();
+                guard.fingerprint = next_fp;
+                next_acceptor
+            }
+            Err(err) => {
+                tracing::warn!(
+                    cert = %self.config.cert_path.display(),
+                    %err,
+                    "TLS certificate reload failed; retaining previous valid acceptor"
+                );
+                guard.acceptor.clone()
+            }
+        }
+    }
+}
+
 /// Builds a rustls `TlsConnector` for outbound DIMSE-TLS SCU connections (including integration tests).
 pub fn build_dimse_tls_connector(tls: &DimseTlsClientConfig) -> Result<TlsConnector, DimseError> {
     let mut roots = RootCertStore::empty();
@@ -3653,11 +3753,12 @@ pub async fn serve_dimse_scp_with_audit_and_shutdown(
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), DimseError> {
     let _ = validate_ae_title(&config.ae_title)?;
-    let tls_acceptor = config
+    let tls_reloader = config
         .tls
         .as_ref()
-        .map(build_dimse_tls_acceptor)
-        .transpose()?;
+        .map(|tls| ReloadableTlsAcceptor::new(tls.clone(), Vec::new()))
+        .transpose()?
+        .map(Arc::new);
     let max_permits = config.max_concurrent_associations.max(1);
     let semaphore = Arc::new(Semaphore::new(max_permits));
     let config_arc = Arc::new(config);
@@ -3678,7 +3779,7 @@ pub async fn serve_dimse_scp_with_audit_and_shutdown(
                 let cfg_cloned = (*config_arc).clone();
                 let metrics_cloned = Arc::clone(&metrics);
                 let audit_cloned = Arc::clone(&audit);
-                let tls_cloned = tls_acceptor.clone();
+                let tls_cloned = tls_reloader.as_ref().map(|r| r.current());
 
                 tokio::spawn(async move {
                     let _permit = permit;
@@ -5039,5 +5140,76 @@ mod tests {
         );
 
         scp_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reloadable_tls_acceptor_swaps_cert_and_retains_on_corrupt_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let openssl = |args: &[&str]| {
+            let out = std::process::Command::new("openssl")
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .expect("openssl CLI available");
+            assert!(
+                out.status.success(),
+                "openssl {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        openssl(&[
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+            "-subj", "/CN=cert-v1",
+            "-keyout", "v1.key", "-out", "v1.crt",
+        ]);
+        openssl(&[
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+            "-subj", "/CN=cert-v2",
+            "-keyout", "v2.key", "-out", "v2.crt",
+        ]);
+
+        let active_cert = dir.path().join("tls.crt");
+        let active_key = dir.path().join("tls.key");
+        let v1_cert_bytes = std::fs::read(dir.path().join("v1.crt")).unwrap();
+        let v2_cert_bytes = std::fs::read(dir.path().join("v2.crt")).unwrap();
+        std::fs::copy(dir.path().join("v1.crt"), &active_cert).unwrap();
+        std::fs::copy(dir.path().join("v1.key"), &active_key).unwrap();
+
+        let reloader = ReloadableTlsAcceptor::new(
+            DimseTlsConfig {
+                cert_path: active_cert.clone(),
+                key_path: active_key.clone(),
+                client_ca_path: None,
+            },
+            Vec::new(),
+        )
+        .unwrap()
+        .with_check_interval(Duration::ZERO);
+
+        let a1 = reloader.current();
+        assert!(std::sync::Arc::ptr_eq(a1.config(), reloader.current().config()));
+
+        // Replace cert/key with v2 (ensure mtime or size differs) and verify reload swaps acceptor.
+        std::thread::sleep(Duration::from_millis(20));
+        assert_ne!(v1_cert_bytes, v2_cert_bytes);
+        std::fs::copy(dir.path().join("v2.crt"), &active_cert).unwrap();
+        std::fs::copy(dir.path().join("v2.key"), &active_key).unwrap();
+
+        let a2 = reloader.current();
+        assert!(
+            !std::sync::Arc::ptr_eq(a1.config(), a2.config()),
+            "expected acceptor config Arc to swap after cert/key rotation"
+        );
+
+        // Corrupt cert file on disk -> reload must retain last valid acceptor (a2).
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&active_cert, "not-a-valid-pem").unwrap();
+        let a3 = reloader.current();
+        assert!(
+            std::sync::Arc::ptr_eq(a2.config(), a3.config()),
+            "expected previous valid acceptor to be retained on corrupt PEM"
+        );
     }
 }

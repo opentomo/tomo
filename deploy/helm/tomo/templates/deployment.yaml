@@ -85,6 +85,10 @@ spec:
             {{- if .Values.audit.enabled }}
             - name: AUDIT_LOG_PATH
               value: {{ .Values.audit.path | quote }}
+            {{- if gt (int64 .Values.audit.maxBytes) 0 }}
+            - name: AUDIT_MAX_BYTES
+              value: {{ .Values.audit.maxBytes | quote }}
+            {{- end }}
             {{- end }}
             {{- if .Values.audit.stdoutJson }}
             - name: AUDIT_STDOUT_JSON

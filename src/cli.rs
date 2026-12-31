@@ -364,6 +364,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let mut audit_max_bytes: Option<u64> = std::env::var("AUDIT_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0);
     let mut audit_stdout_json = parse_bool_env("AUDIT_STDOUT_JSON").unwrap_or(false);
     let mut otlp_endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
         .ok()
@@ -738,6 +742,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(v) = args.next() {
                     let trimmed = v.trim().to_string();
                     audit_log_path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+                }
+            }
+            "--audit-max-bytes" => {
+                if let Some(v) = args.next() {
+                    let parsed: u64 = v.trim().parse()?;
+                    audit_max_bytes = (parsed > 0).then_some(parsed);
                 }
             }
             "--audit-stdout-json" => {
@@ -1484,13 +1494,21 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let metrics = Arc::new(AppMetrics::new());
     let jobs = Arc::new(crate::jobs::JobManager::new());
     let audit = match &server_config.audit_log_path {
-        Some(path) => Arc::new(AuditSink::open(path)?.with_stdout_json(audit_stdout_json)),
+        Some(path) => Arc::new(
+            AuditSink::open(path)?
+                .with_stdout_json(audit_stdout_json)
+                .with_max_bytes(audit_max_bytes),
+        ),
         None => Arc::new(AuditSink::noop().with_stdout_json(audit_stdout_json)),
     };
-    let webhooks = Arc::new(WebhookDispatcher::new(
-        server_config.webhooks.clone(),
-        Arc::clone(&metrics),
-    ));
+    let webhooks = Arc::new(
+        WebhookDispatcher::new_with_persistence(
+            server_config.webhooks.clone(),
+            state_dir.as_deref().map(|p| p.join("webhooks.json")),
+            Arc::clone(&metrics),
+        )
+        .map_err(|e| format!("failed to initialize runtime webhook registry: {e}"))?,
+    );
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
     let sig_tx = shutdown_tx.clone();
@@ -1779,6 +1797,12 @@ pub struct DoctorRuntimeStateSummary {
     pub worklist_open_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worklist_error: Option<String>,
+    #[serde(default)]
+    pub webhooks_status: String,
+    #[serde(default)]
+    pub webhooks_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhooks_error: Option<String>,
     pub spool_status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spool_dir: Option<String>,
@@ -1859,6 +1883,9 @@ pub async fn build_doctor_report(opts: &DoctorOptions) -> DoctorReport {
                     worklist_status: "not_present".to_string(),
                     worklist_open_count: 0,
                     worklist_error: None,
+                    webhooks_status: "not_present".to_string(),
+                    webhooks_count: 0,
+                    webhooks_error: None,
                     spool_status: "not_present".to_string(),
                     spool_dir: opts.spool_dir.as_ref().map(|p| p.display().to_string()),
                     spool_wal_exists: false,
@@ -2064,6 +2091,24 @@ pub async fn build_doctor_report(opts: &DoctorOptions) -> DoctorReport {
         _ => ("not_present".to_string(), 0, None),
     };
 
+    let (webhooks_status, webhooks_count, webhooks_error) = match local_root
+        .as_ref()
+        .map(|r| r.join("webhooks.json"))
+    {
+        Some(p) if p.exists() => match WebhookDispatcher::new_with_persistence(
+            Vec::new(),
+            Some(p),
+            Arc::new(AppMetrics::new()),
+        ) {
+            Ok(wd) => ("ok".to_string(), wd.configured_count(), None),
+            Err(err) => {
+                ok = false;
+                ("error".to_string(), 0, Some(err.to_string()))
+            }
+        },
+        _ => ("not_present".to_string(), 0, None),
+    };
+
     let spool_candidate = opts
         .spool_dir
         .clone()
@@ -2109,6 +2154,9 @@ pub async fn build_doctor_report(opts: &DoctorOptions) -> DoctorReport {
             worklist_status,
             worklist_open_count,
             worklist_error,
+            webhooks_status,
+            webhooks_count,
+            webhooks_error,
             spool_status,
             spool_dir: spool_dir_out,
             spool_wal_exists,
