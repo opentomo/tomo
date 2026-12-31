@@ -1,4 +1,5 @@
 replicaCount: 1
+readOnlyReplica: false
 
 image:
   repository: ghcr.io/opentomo/tomo
@@ -110,6 +111,7 @@ storage:
   warehouseUri: ""
   tenantSlug: ""
   registerLanceNamespace: false
+  datasetCacheTtlMs: 0
 
 grpc:
   enabled: false

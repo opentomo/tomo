@@ -3,6 +3,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use arrow_array::builder::{FixedSizeListBuilder, Float32Builder, StringBuilder};
 use arrow_array::cast::AsArray;
@@ -962,15 +963,30 @@ fn is_not_found(err: &lance::Error) -> bool {
 }
 
 #[derive(Clone)]
+struct CachedDatasetHandle {
+    dataset: Arc<Dataset>,
+    checked_at: Instant,
+}
+
+impl CachedDatasetHandle {
+    fn new(dataset: Arc<Dataset>) -> Self {
+        Self {
+            dataset,
+            checked_at: Instant::now(),
+        }
+    }
+}
+
 pub struct DicomLanceStore {
     root: StorageRoot,
     embedder: Arc<dyn Embedder>,
     storage_options: HashMap<String, String>,
     direct_table_layout: bool,
     namespace_registration: Option<Arc<NamespaceRegistration>>,
+    cache_ttl: Option<Duration>,
     write_lock: Arc<Mutex<()>>,
-    series_cache: Arc<RwLock<Option<Arc<Dataset>>>>,
-    frames_cache: Arc<RwLock<Option<Arc<Dataset>>>>,
+    series_cache: Arc<RwLock<Option<CachedDatasetHandle>>>,
+    frames_cache: Arc<RwLock<Option<CachedDatasetHandle>>>,
     series_cache_hits: Arc<AtomicU64>,
     frames_cache_hits: Arc<AtomicU64>,
 }
@@ -991,6 +1007,7 @@ impl DicomLanceStore {
             storage_options: HashMap::new(),
             direct_table_layout: false,
             namespace_registration: None,
+            cache_ttl: None,
             write_lock: Arc::new(Mutex::new(())),
             series_cache: Arc::new(RwLock::new(None)),
             frames_cache: Arc::new(RwLock::new(None)),
@@ -1021,6 +1038,13 @@ impl DicomLanceStore {
 
     pub fn with_embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
         self.embedder = embedder;
+        self
+    }
+
+    /// Configures a manifest refresh TTL for cached Lance `Dataset` handles so
+    /// read-only replicas automatically observe commits written by another process.
+    pub fn with_cache_ttl(mut self, ttl: Option<Duration>) -> Self {
+        self.cache_ttl = ttl.filter(|d| !d.is_zero());
         self
     }
 
@@ -1137,26 +1161,47 @@ impl DicomLanceStore {
     async fn get_cached_dataset(
         &self,
         uri: &str,
-        cache: &RwLock<Option<Arc<Dataset>>>,
+        cache: &RwLock<Option<CachedDatasetHandle>>,
         hits: &AtomicU64,
     ) -> Result<Option<Arc<Dataset>>, StoreError> {
+        let mut stale_version: Option<u64> = None;
         {
             let guard = cache.read().await;
-            if let Some(ds) = guard.as_ref() {
-                hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(Some(Arc::clone(ds)));
+            if let Some(entry) = guard.as_ref() {
+                let fresh = self
+                    .cache_ttl
+                    .is_none_or(|ttl| entry.checked_at.elapsed() < ttl);
+                if fresh {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Some(Arc::clone(&entry.dataset)));
+                }
+                stale_version = Some(entry.dataset.version().version);
             }
         }
 
         let Some(ds) = self.open_opt(uri).await? else {
+            if stale_version.is_some() {
+                *cache.write().await = None;
+            }
             return Ok(None);
         };
+        let new_version = ds.version().version;
         let arc = Arc::new(ds);
         let mut guard = cache.write().await;
-        if let Some(existing) = guard.as_ref() {
-            return Ok(Some(Arc::clone(existing)));
+        if let Some(existing) = guard.as_mut() {
+            if stale_version.is_none()
+                && self
+                    .cache_ttl
+                    .is_none_or(|ttl| existing.checked_at.elapsed() < ttl)
+            {
+                return Ok(Some(Arc::clone(&existing.dataset)));
+            }
+            if existing.dataset.version().version == new_version {
+                existing.checked_at = Instant::now();
+                return Ok(Some(Arc::clone(&existing.dataset)));
+            }
         }
-        *guard = Some(Arc::clone(&arc));
+        *guard = Some(CachedDatasetHandle::new(Arc::clone(&arc)));
         Ok(Some(arc))
     }
 
@@ -1481,7 +1526,7 @@ impl DicomLanceStore {
                 .await?;
             Self::ensure_frames_indexes(&mut frames_ds, false).await?;
             let arc_frames = Arc::new(frames_ds);
-            *self.frames_cache.write().await = Some(Arc::clone(&arc_frames));
+            *self.frames_cache.write().await = Some(CachedDatasetHandle::new(Arc::clone(&arc_frames)));
             Some(arc_frames)
         } else {
             self.open_opt(&self.frames_uri()).await?.map(Arc::new)
@@ -1554,7 +1599,7 @@ impl DicomLanceStore {
             )
             .await?;
         Self::ensure_series_indexes(&mut series_ds, false).await?;
-        *self.series_cache.write().await = Some(Arc::new(series_ds));
+        *self.series_cache.write().await = Some(CachedDatasetHandle::new(Arc::new(series_ds)));
 
         let mut study_set = HashSet::new();
         for s in &series_records {
@@ -4653,7 +4698,7 @@ impl DicomLanceStore {
 
         Self::rewrite_cohort_tags_column(&mut ds, by_key).await?;
 
-        *self.series_cache.write().await = Some(Arc::new(ds));
+        *self.series_cache.write().await = Some(CachedDatasetHandle::new(Arc::new(ds)));
         Ok(normalized)
     }
 
@@ -4761,7 +4806,7 @@ impl DicomLanceStore {
         }
 
         let series_version = ds.version().version;
-        *self.series_cache.write().await = Some(Arc::new(ds));
+        *self.series_cache.write().await = Some(CachedDatasetHandle::new(Arc::new(ds)));
 
         Ok(BulkTagReport {
             series_matched,
@@ -4792,13 +4837,13 @@ impl DicomLanceStore {
                 "study not found: {safe_study}"
             )));
         }
-        *self.series_cache.write().await = Some(Arc::new(series_ds));
+        *self.series_cache.write().await = Some(CachedDatasetHandle::new(Arc::new(series_ds)));
 
         let mut frames_deleted = 0;
         if let Some(mut frames_ds) = self.open_opt(&self.frames_uri()).await? {
             let frames_del = frames_ds.delete(&predicate).await?;
             frames_deleted = frames_del.num_deleted_rows;
-            *self.frames_cache.write().await = Some(Arc::new(frames_ds));
+            *self.frames_cache.write().await = Some(CachedDatasetHandle::new(Arc::new(frames_ds)));
         }
 
         Ok(DeleteStudyReport {
@@ -4833,7 +4878,7 @@ impl DicomLanceStore {
             let frames_del = frames_ds.delete(&predicate).await?;
             frames_deleted = frames_del.num_deleted_rows;
             if frames_deleted > 0 {
-                *self.frames_cache.write().await = Some(Arc::new(frames_ds));
+                *self.frames_cache.write().await = Some(CachedDatasetHandle::new(Arc::new(frames_ds)));
             }
         }
 
@@ -4843,7 +4888,7 @@ impl DicomLanceStore {
             )));
         }
         if series_del.num_deleted_rows > 0 {
-            *self.series_cache.write().await = Some(Arc::new(series_ds));
+            *self.series_cache.write().await = Some(CachedDatasetHandle::new(Arc::new(series_ds)));
         }
 
         Ok(DeleteSeriesReport {
@@ -4857,7 +4902,7 @@ impl DicomLanceStore {
     async fn maintain_dataset(
         &self,
         uri: &str,
-        cache: &RwLock<Option<Arc<Dataset>>>,
+        cache: &RwLock<Option<CachedDatasetHandle>>,
         is_series: bool,
         opts: &MaintenanceOptions,
     ) -> Result<DatasetMaintenanceStats, StoreError> {
@@ -4904,7 +4949,7 @@ impl DicomLanceStore {
         let version = ds.version().version;
         let row_count = ds.count_rows(None).await?;
         let fragment_count = ds.get_fragments().len();
-        *cache.write().await = Some(Arc::new(ds));
+        *cache.write().await = Some(CachedDatasetHandle::new(Arc::new(ds)));
 
         Ok(DatasetMaintenanceStats {
             exists: true,
@@ -5524,7 +5569,7 @@ impl DicomLanceStore {
                     Self::ensure_frames_indexes(&mut frames_ds, true).await?;
                 }
                 frames_version = frames_ds.version().version;
-                *self.frames_cache.write().await = Some(Arc::new(frames_ds));
+                *self.frames_cache.write().await = Some(CachedDatasetHandle::new(Arc::new(frames_ds)));
             }
         }
 
@@ -5587,7 +5632,7 @@ impl DicomLanceStore {
         }
         Self::emit_progress(progress.as_ref(), "completed", total_work, total_work);
         let series_version = series_ds.version().version;
-        *self.series_cache.write().await = Some(Arc::new(series_ds));
+        *self.series_cache.write().await = Some(CachedDatasetHandle::new(Arc::new(series_ds)));
 
         Ok(ReembedReport {
             embedder: self.embedder.name().to_string(),
@@ -6056,5 +6101,38 @@ mod tests {
         list_req.id = Some(vec!["tenant_clinic_a".to_string()]);
         let tables = ns.list_tables(list_req).await.unwrap();
         assert!(tables.tables.contains(&"dicom_series".to_string()));
+    }
+
+    #[tokio::test]
+    async fn cache_ttl_refreshes_dataset_handles_across_separate_store_instances() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let writer = DicomLanceStore::new(dir.path());
+        let reader = DicomLanceStore::new(dir.path())
+            .with_cache_ttl(Some(Duration::from_millis(25)));
+
+        let batch1 = IngestedSeries {
+            series: SeriesRecord {
+                study_instance_uid: "1.2.3.100".to_string(),
+                series_instance_uid: "1.2.3.100.1".to_string(),
+                modality: "CT".to_string(),
+                ..Default::default()
+            },
+            frames: Vec::new(),
+        };
+
+        writer.ingest(std::slice::from_ref(&batch1)).await.unwrap();
+        let s1 = reader.get_stats().await.unwrap();
+        assert_eq!(s1.series_dataset.row_count, 1);
+
+        // Writer commits a second series on a separate store handle.
+        let mut batch2 = batch1;
+        batch2.series.study_instance_uid = "1.2.3.200".to_string();
+        batch2.series.series_instance_uid = "1.2.3.200.1".to_string();
+        writer.ingest(&[batch2]).await.unwrap();
+
+        // Wait past cache TTL — reader must see row_count == 2 WITHOUT invalidate_cache().
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let s2 = reader.get_stats().await.unwrap();
+        assert_eq!(s2.series_dataset.row_count, 2);
     }
 }

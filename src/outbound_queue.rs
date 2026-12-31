@@ -408,7 +408,15 @@ impl OutboundQueue {
                         && !guard.in_flight.contains(&j.job_id)
                 })
                 .map(|j| {
-                    let tok = guard.ephemeral_tokens.get(&j.job_id).cloned();
+                    let tok = guard
+                        .ephemeral_tokens
+                        .get(&j.job_id)
+                        .cloned()
+                        .or_else(|| {
+                            (j.transport == OutboundTransport::StowRs)
+                                .then(|| resolve_env_stow_bearer_token(&j.destination_ae))
+                                .flatten()
+                        });
                     (j.clone(), tok)
                 })
                 .collect();
@@ -628,6 +636,44 @@ fn count_active(jobs: &BTreeMap<String, OutboundJobRecord>) -> usize {
     jobs.values()
         .filter(|j| matches!(j.state, OutboundJobState::Pending | OutboundJobState::Retrying))
         .count()
+}
+
+/// Converts a DICOM AE title into its environment variable key for restart-safe
+/// STOW-RS bearer token lookup (`STOW_BEARER_TOKEN_<AE>`).
+pub fn normalize_ae_env_key(ae_title: &str) -> String {
+    let normalized: String = ae_title
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("STOW_BEARER_TOKEN_{normalized}")
+}
+
+/// Resolves a restart-safe outbound STOW-RS bearer token from the process environment:
+/// checks `STOW_BEARER_TOKEN_<NORMALIZED_AE>` first, then `STOW_DEFAULT_BEARER_TOKEN`.
+pub fn resolve_env_stow_bearer_token(destination_ae: &str) -> Option<String> {
+    resolve_env_stow_bearer_token_with(destination_ae, |k| std::env::var(k).ok())
+}
+
+fn resolve_env_stow_bearer_token_with<F>(destination_ae: &str, lookup: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let per_ae_key = normalize_ae_env_key(destination_ae);
+    lookup(&per_ae_key)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            lookup("STOW_DEFAULT_BEARER_TOKEN")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
 }
 
 fn now_ms() -> u64 {
@@ -943,5 +989,27 @@ mod tests {
         assert_eq!(delivery_count.load(Ordering::SeqCst), 1);
 
         server_task.abort();
+    }
+
+    #[test]
+    fn stow_bearer_token_env_key_and_fallback_resolution() {
+        assert_eq!(normalize_ae_env_key("pacs-west.01"), "STOW_BEARER_TOKEN_PACS_WEST_01");
+        assert_eq!(normalize_ae_env_key(" AI_ROUTER "), "STOW_BEARER_TOKEN_AI_ROUTER");
+
+        let tok = resolve_env_stow_bearer_token_with("pacs-west", |k| match k {
+            "STOW_BEARER_TOKEN_PACS_WEST" => Some("  per-ae-secret  ".to_string()),
+            "STOW_DEFAULT_BEARER_TOKEN" => Some("default-secret".to_string()),
+            _ => None,
+        });
+        assert_eq!(tok.as_deref(), Some("per-ae-secret"));
+
+        let fallback = resolve_env_stow_bearer_token_with("other_ae", |k| match k {
+            "STOW_DEFAULT_BEARER_TOKEN" => Some("default-secret".to_string()),
+            _ => None,
+        });
+        assert_eq!(fallback.as_deref(), Some("default-secret"));
+
+        let none = resolve_env_stow_bearer_token_with("other_ae", |_| Some("   ".to_string()));
+        assert_eq!(none, None);
     }
 }

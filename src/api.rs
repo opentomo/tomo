@@ -138,6 +138,7 @@ pub struct ServerConfig {
     pub dimse_outbound_tls: Option<crate::dimse::DimseOutboundTlsConfig>,
     pub gateway_grpc_tls: Option<crate::dimse::DimseTlsConfig>,
     pub block_private_outbound: bool,
+    pub read_only: bool,
     pub dimse_allowed_calling_aes: Vec<String>,
     pub calling_ae_registry: Option<Arc<crate::peers::CallingAeRegistry>>,
     pub dimse_move_destinations: BTreeMap<String, String>,
@@ -192,6 +193,7 @@ impl Default for ServerConfig {
             dimse_outbound_tls: None,
             gateway_grpc_tls: None,
             block_private_outbound: false,
+            read_only: false,
             dimse_allowed_calling_aes: Vec::new(),
             calling_ae_registry: None,
             dimse_move_destinations: BTreeMap::new(),
@@ -434,6 +436,24 @@ async fn require_bearer_auth(
         return next.run(req).await;
     }
 
+    let required = required_role_for_request(req.method(), req.uri().path());
+    if state.config.read_only && required > Role::Read {
+        let method = req.method().as_str().to_string();
+        let route = classify_http_route(req.uri().path());
+        state.metrics.record_auth_forbidden();
+        state.audit.record(
+            "read_only_rejected",
+            "denied",
+            None,
+            serde_json::json!({
+                "method": method,
+                "route": route,
+            }),
+        );
+        return ApiError::Forbidden("server is running in read-only replica mode".to_string())
+            .into_response();
+    }
+
     if !state.config.auth_enabled() {
         req.extensions_mut().insert(AuthContext {
             role: Role::Admin,
@@ -546,7 +566,6 @@ async fn require_bearer_auth(
         actor_fingerprint: Some(fingerprint),
         auth_enabled: true,
     };
-    let required = required_role_for_request(req.method(), req.uri().path());
     if !role.satisfies(required) {
         state.metrics.record_auth_forbidden();
         audit_auth_forbidden(&method, route, role.as_str(), required.as_str());
@@ -696,6 +715,7 @@ pub struct ApiStatsResponse {
     pub current_role: Role,
     pub audit_sink_enabled: bool,
     pub allow_directory_ingest: bool,
+    pub read_only: bool,
     pub dimse_enabled: bool,
     pub dimse_ae_title: Option<String>,
     pub dimse_port: Option<u16>,
@@ -1341,6 +1361,7 @@ fn build_api_stats_response(
         current_role: role,
         audit_sink_enabled: audit.is_enabled(),
         allow_directory_ingest: cfg.allow_directory_ingest,
+        read_only: cfg.read_only,
         dimse_enabled: cfg.dimse_port.is_some(),
         dimse_ae_title: cfg.dimse_ae_title.clone(),
         dimse_port: cfg.dimse_port,
