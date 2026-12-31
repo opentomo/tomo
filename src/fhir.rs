@@ -692,6 +692,7 @@ pub fn parse_fhir_task_create(doc: &Value) -> Result<CreateUpsWorkitemRequest, S
         patient_name,
         modality,
         assigned_to,
+        ..Default::default()
     })
 }
 
@@ -892,6 +893,8 @@ mod tests {
             patient_name: "Rivera^Elena".to_string(),
             modality: "CT".to_string(),
             assigned_to: Some("radiologist-a".to_string()),
+            accession_number: None,
+            scheduled_date: None,
             output_summary: None,
             cancellation_reason: None,
             created_at_unix_secs: 1_765_540_000,

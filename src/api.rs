@@ -151,6 +151,7 @@ pub struct ServerConfig {
     pub ups_auto_enqueue: bool,
     pub ups_auto_label: String,
     pub ups_worklist_path: Option<PathBuf>,
+    pub worklist: Option<Arc<UpsWorklist>>,
     pub inference: InferenceConfig,
     pub prefetch: PrefetchConfig,
 }
@@ -206,6 +207,7 @@ impl Default for ServerConfig {
             ups_auto_enqueue: false,
             ups_auto_label: "AI_TRIAGE".to_string(),
             ups_worklist_path: None,
+            worklist: None,
             inference: InferenceConfig::default(),
             prefetch: PrefetchConfig::default(),
         }
@@ -824,15 +826,18 @@ pub fn build_app_state_with_gateway_services(
         .oidc
         .clone()
         .map(|cfg| Arc::new(OidcVerifier::new(cfg)));
-    let worklist = Arc::new(
-        UpsWorklist::new(
-            config_arc.ups_worklist_path.clone(),
-            config_arc.ups_auto_enqueue,
-            config_arc.ups_auto_label.clone(),
-            Arc::clone(&metrics),
-        )
-        .unwrap_or_else(|e| panic!("failed to initialize UPS-RS worklist: {e}")),
-    );
+    let worklist = match config_arc.worklist.clone() {
+        Some(wl) => wl,
+        None => Arc::new(
+            UpsWorklist::new(
+                config_arc.ups_worklist_path.clone(),
+                config_arc.ups_auto_enqueue,
+                config_arc.ups_auto_label.clone(),
+                Arc::clone(&metrics),
+            )
+            .unwrap_or_else(|e| panic!("failed to initialize UPS-RS worklist: {e}")),
+        ),
+    };
     let events = Arc::new(EventHub::new(Arc::clone(&metrics)));
     let saved_sql_path = store.local_root_dir().map(|p| p.join("saved_sql_queries.json"));
     let saved_sql = Arc::new(
@@ -1121,8 +1126,8 @@ pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> 
             "/dicomweb/workitems/{uid}/cancelrequest",
             post(ups_cancel_request),
         )
-        .route(
-            "/api/workitems",
+        .route("/api/gateway/mpps", get(api_list_mpps))
+        .route("/api/workitems",
             get(api_list_workitems).post(api_create_workitem),
         )
         .route("/api/workitems/{uid}", delete(api_delete_workitem))
@@ -7297,6 +7302,29 @@ async fn ups_cancel_request(
         StatusCode::OK
     };
     Ok((status, Json(updated)).into_response())
+}
+
+async fn api_list_mpps(
+    State(state): State<AppState>,
+    Query(pairs): Query<Vec<(String, String)>>,
+) -> Result<impl IntoResponse, ApiError> {
+    let status_filter = match pairs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("status"))
+        .map(|(_, v)| v.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(
+            crate::ups::MppsStatus::parse(raw)
+                .map_err(|e| ApiError::BadRequest(e.to_string()))?,
+        ),
+        None => None,
+    };
+    let items = state.worklist.list_mpps(status_filter);
+    Ok(Json(serde_json::json!({
+        "count": items.len(),
+        "items": items,
+    })))
 }
 
 async fn api_list_workitems(

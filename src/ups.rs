@@ -96,6 +96,10 @@ pub struct UpsWorkitem {
     pub patient_name: String,
     pub modality: String,
     pub assigned_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accession_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_date: Option<String>,
     pub output_summary: Option<String>,
     pub cancellation_reason: Option<String>,
     pub created_at_unix_secs: u64,
@@ -114,6 +118,137 @@ pub struct CreateUpsWorkitemRequest {
     pub patient_name: Option<String>,
     pub modality: Option<String>,
     pub assigned_to: Option<String>,
+    #[serde(default)]
+    pub accession_number: Option<String>,
+    #[serde(default)]
+    pub scheduled_date: Option<String>,
+}
+
+/// Performed Procedure Step Status (DICOM PS3.3 C.4.14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MppsStatus {
+    #[serde(rename = "IN PROGRESS")]
+    InProgress,
+    #[serde(rename = "COMPLETED")]
+    Completed,
+    #[serde(rename = "DISCONTINUED")]
+    Discontinued,
+}
+
+impl MppsStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InProgress => "IN PROGRESS",
+            Self::Completed => "COMPLETED",
+            Self::Discontinued => "DISCONTINUED",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, MppsError> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "IN PROGRESS" | "IN_PROGRESS" | "INPROGRESS" => Ok(Self::InProgress),
+            "COMPLETED" => Ok(Self::Completed),
+            "DISCONTINUED" => Ok(Self::Discontinued),
+            other => Err(MppsError::InvalidStatus(format!(
+                "invalid MPPS PerformedProcedureStepStatus {other:?}; expected IN PROGRESS, COMPLETED, or DISCONTINUED"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MppsPerformedSeries {
+    pub series_instance_uid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performing_physician: Option<String>,
+    #[serde(default)]
+    pub referenced_instance_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MppsRecord {
+    pub mpps_uid: String,
+    pub status: MppsStatus,
+    pub calling_ae: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station_ae: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modality: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patient_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patient_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub study_instance_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accession_number: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_procedure_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_step_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procedure_step_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procedure_step_description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<String>,
+    #[serde(default)]
+    pub performed_series: Vec<MppsPerformedSeries>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_workitem_uid: Option<String>,
+    pub created_at_unix_secs: u64,
+    pub updated_at_unix_secs: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CreateMppsRequest {
+    pub mpps_uid: Option<String>,
+    pub status: Option<MppsStatus>,
+    pub calling_ae: String,
+    pub station_ae: Option<String>,
+    pub modality: Option<String>,
+    pub patient_id: Option<String>,
+    pub patient_name: Option<String>,
+    pub study_instance_uid: Option<String>,
+    pub accession_number: Option<String>,
+    pub requested_procedure_id: Option<String>,
+    pub scheduled_step_id: Option<String>,
+    pub procedure_step_id: Option<String>,
+    pub procedure_step_description: Option<String>,
+    pub start_date: Option<String>,
+    pub start_time: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateMppsRequest {
+    pub status: Option<MppsStatus>,
+    pub end_date: Option<String>,
+    pub end_time: Option<String>,
+    pub performed_series: Vec<MppsPerformedSeries>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum MppsError {
+    #[error("duplicate MPPS SOP Instance UID: {0}")]
+    DuplicateUid(String),
+    #[error("MPPS instance not found: {0}")]
+    NotFound(String),
+    #[error("MPPS instance is already finalized: {0}")]
+    AlreadyFinalized(String),
+    #[error("{0}")]
+    InvalidStatus(String),
+    #[error("MPPS persistence error: {0}")]
+    Io(String),
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -178,6 +313,8 @@ fn validate_uid_token(raw: &str, field: &str) -> Result<String, UpsError> {
 pub struct UpsWorklist {
     items: RwLock<BTreeMap<String, UpsWorkitem>>,
     persist_path: Option<PathBuf>,
+    mpps: RwLock<BTreeMap<String, MppsRecord>>,
+    mpps_persist_path: Option<PathBuf>,
     auto_enqueue: bool,
     auto_label: String,
     metrics: Arc<AppMetrics>,
@@ -217,6 +354,31 @@ impl UpsWorklist {
                 }
             }
         }
+        let mpps_persist_path = persist_path
+            .as_ref()
+            .map(|p| p.with_file_name("mpps_records.json"));
+        let mut initial_mpps = BTreeMap::new();
+        if let Some(mp_path) = mpps_persist_path.as_deref() {
+            if mp_path.exists() {
+                let raw = std::fs::read_to_string(mp_path).map_err(|e| {
+                    UpsError::BadRequest(format!(
+                        "failed reading persisted MPPS records {}: {e}",
+                        mp_path.display()
+                    ))
+                })?;
+                if !raw.trim().is_empty() {
+                    let loaded: Vec<MppsRecord> = serde_json::from_str(&raw).map_err(|e| {
+                        UpsError::BadRequest(format!(
+                            "invalid JSON in persisted MPPS records {}: {e}",
+                            mp_path.display()
+                        ))
+                    })?;
+                    for rec in loaded {
+                        initial_mpps.insert(rec.mpps_uid.clone(), rec);
+                    }
+                }
+            }
+        }
         let clean_label = {
             let t = auto_label.trim();
             if t.is_empty() {
@@ -228,12 +390,249 @@ impl UpsWorklist {
         let list = Self {
             items: RwLock::new(initial),
             persist_path,
+            mpps: RwLock::new(initial_mpps),
+            mpps_persist_path,
             auto_enqueue,
             auto_label: clean_label,
             metrics,
         };
         list.sync_metrics();
         Ok(list)
+    }
+
+    fn persist_mpps_locked(&self, map: &BTreeMap<String, MppsRecord>) -> Result<(), MppsError> {
+        let Some(path) = self.mpps_persist_path.as_deref() else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    MppsError::Io(format!(
+                        "failed creating MPPS dir {}: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+        let records: Vec<&MppsRecord> = map.values().collect();
+        let json = serde_json::to_vec_pretty(&records)
+            .map_err(|e| MppsError::Io(format!("failed serializing MPPS records: {e}")))?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json).map_err(|e| {
+            MppsError::Io(format!("failed writing MPPS temp file {}: {e}", tmp.display()))
+        })?;
+        std::fs::rename(&tmp, path).map_err(|e| {
+            MppsError::Io(format!("failed committing MPPS file {}: {e}", path.display()))
+        })?;
+        Ok(())
+    }
+
+    pub fn create_mpps(&self, req: CreateMppsRequest) -> Result<MppsRecord, MppsError> {
+        let status = req.status.unwrap_or(MppsStatus::InProgress);
+        if status != MppsStatus::InProgress {
+            return Err(MppsError::InvalidStatus(format!(
+                "MPPS N-CREATE requires status IN PROGRESS, got {}",
+                status.as_str()
+            )));
+        }
+        let mpps_uid = req
+            .mpps_uid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(next_uid);
+        let now = now_unix_secs();
+
+        // Check duplicate UID first before mutating worklist state.
+        {
+            let mpps_guard = self.mpps.read().expect("MPPS lock poisoned");
+            if mpps_guard.contains_key(&mpps_uid) {
+                return Err(MppsError::DuplicateUid(mpps_uid));
+            }
+        }
+
+        // Auto-link & transition a matching SCHEDULED UPS workitem to IN PROGRESS.
+        let mut linked_workitem_uid = None;
+        {
+            let mut items_guard = self.items.write().expect("UPS worklist lock poisoned");
+            let req_proc_id = req.requested_procedure_id.as_deref().map(str::trim);
+            let sched_step_id = req.scheduled_step_id.as_deref().map(str::trim);
+            let study_uid = req
+                .study_instance_uid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let matched_uid = items_guard
+                .values()
+                .find(|w| {
+                    w.state == UpsState::Scheduled
+                        && (req_proc_id.is_some_and(|id| !id.is_empty() && w.workitem_uid == id)
+                            || sched_step_id
+                                .is_some_and(|id| !id.is_empty() && w.workitem_uid == id)
+                            || study_uid.is_some_and(|su| w.study_instance_uid == su))
+                })
+                .map(|w| w.workitem_uid.clone());
+
+            if let Some(wuid) = matched_uid {
+                if let Some(item) = items_guard.get_mut(&wuid) {
+                    item.state = UpsState::InProgress;
+                    item.transaction_uid = Some(mpps_uid.clone());
+                    item.updated_at_unix_secs = now;
+                    linked_workitem_uid = Some(wuid);
+                    let _ = self.persist_locked(&items_guard);
+                    self.metrics.record_ups_transition(
+                        UpsState::Scheduled.as_str(),
+                        UpsState::InProgress.as_str(),
+                    );
+                }
+            }
+        }
+        if linked_workitem_uid.is_some() {
+            self.sync_metrics();
+        }
+
+        let record = MppsRecord {
+            mpps_uid: mpps_uid.clone(),
+            status,
+            calling_ae: req.calling_ae,
+            station_ae: req.station_ae,
+            modality: req.modality,
+            patient_id: req.patient_id,
+            patient_name: req.patient_name,
+            study_instance_uid: req.study_instance_uid,
+            accession_number: req.accession_number,
+            requested_procedure_id: req.requested_procedure_id,
+            scheduled_step_id: req.scheduled_step_id,
+            procedure_step_id: req.procedure_step_id,
+            procedure_step_description: req.procedure_step_description,
+            start_date: req.start_date,
+            start_time: req.start_time,
+            end_date: None,
+            end_time: None,
+            performed_series: Vec::new(),
+            linked_workitem_uid,
+            created_at_unix_secs: now,
+            updated_at_unix_secs: now,
+        };
+
+        let mut mpps_guard = self.mpps.write().expect("MPPS lock poisoned");
+        if mpps_guard.contains_key(&mpps_uid) {
+            return Err(MppsError::DuplicateUid(mpps_uid));
+        }
+        mpps_guard.insert(mpps_uid, record.clone());
+        self.persist_mpps_locked(&mpps_guard)?;
+        Ok(record)
+    }
+
+    pub fn update_mpps(
+        &self,
+        mpps_uid: &str,
+        update: UpdateMppsRequest,
+    ) -> Result<MppsRecord, MppsError> {
+        let now = now_unix_secs();
+        let updated = {
+            let mut mpps_guard = self.mpps.write().expect("MPPS lock poisoned");
+            let Some(existing) = mpps_guard.get_mut(mpps_uid) else {
+                return Err(MppsError::NotFound(mpps_uid.to_string()));
+            };
+            if matches!(existing.status, MppsStatus::Completed | MppsStatus::Discontinued) {
+                return Err(MppsError::AlreadyFinalized(mpps_uid.to_string()));
+            }
+            if let Some(new_status) = update.status {
+                existing.status = new_status;
+            }
+            if update.end_date.is_some() {
+                existing.end_date = update.end_date;
+            }
+            if update.end_time.is_some() {
+                existing.end_time = update.end_time;
+            }
+            if !update.performed_series.is_empty() {
+                existing.performed_series = update.performed_series;
+            }
+            existing.updated_at_unix_secs = now;
+            let snap = existing.clone();
+            self.persist_mpps_locked(&mpps_guard)?;
+            snap
+        };
+
+        if matches!(updated.status, MppsStatus::Completed | MppsStatus::Discontinued) {
+            let mut transitioned = false;
+            {
+                let mut items_guard = self.items.write().expect("UPS worklist lock poisoned");
+                let target_uid = updated
+                    .linked_workitem_uid
+                    .clone()
+                    .or_else(|| {
+                        items_guard
+                            .values()
+                            .find(|w| {
+                                w.state == UpsState::InProgress
+                                    && (w.transaction_uid.as_deref() == Some(mpps_uid)
+                                        || updated
+                                            .study_instance_uid
+                                            .as_deref()
+                                            .is_some_and(|su| !su.is_empty() && w.study_instance_uid == su))
+                            })
+                            .map(|w| w.workitem_uid.clone())
+                    });
+                if let Some(wuid) = target_uid {
+                    if let Some(item) = items_guard.get_mut(&wuid) {
+                        if item.state == UpsState::InProgress {
+                            let new_state = match updated.status {
+                                MppsStatus::Completed => UpsState::Completed,
+                                MppsStatus::Discontinued => {
+                                    item.cancellation_reason =
+                                        Some("MPPS DISCONTINUED".to_string());
+                                    UpsState::Canceled
+                                }
+                                MppsStatus::InProgress => UpsState::InProgress,
+                            };
+                            item.state = new_state;
+                            item.updated_at_unix_secs = now;
+                            let _ = self.persist_locked(&items_guard);
+                            self.metrics.record_ups_transition(
+                                UpsState::InProgress.as_str(),
+                                new_state.as_str(),
+                            );
+                            transitioned = true;
+                        }
+                    }
+                }
+            }
+            if transitioned {
+                self.sync_metrics();
+            }
+        }
+
+        Ok(updated)
+    }
+
+    pub fn get_mpps(&self, mpps_uid: &str) -> Option<MppsRecord> {
+        self.mpps
+            .read()
+            .expect("MPPS lock poisoned")
+            .get(mpps_uid)
+            .cloned()
+    }
+
+    pub fn list_mpps(&self, status: Option<MppsStatus>) -> Vec<MppsRecord> {
+        let mut out: Vec<MppsRecord> = self
+            .mpps
+            .read()
+            .expect("MPPS lock poisoned")
+            .values()
+            .filter(|r| status.is_none_or(|st| r.status == st))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            b.updated_at_unix_secs
+                .cmp(&a.updated_at_unix_secs)
+                .then_with(|| a.mpps_uid.cmp(&b.mpps_uid))
+        });
+        out
     }
 
     pub fn auto_enqueue_enabled(&self) -> bool {
@@ -426,6 +825,18 @@ impl UpsWorklist {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            accession_number: req
+                .accession_number
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            scheduled_date: req
+                .scheduled_date
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             output_summary: None,
             cancellation_reason: None,
             created_at_unix_secs: now,
@@ -492,6 +903,10 @@ impl UpsWorklist {
                 patient_name: ser.patient_name.clone(),
                 modality: ser.modality.clone(),
                 assigned_to: None,
+                accession_number: (!ser.accession_number.trim().is_empty())
+                    .then(|| ser.accession_number.clone()),
+                scheduled_date: (!ser.study_date.trim().is_empty())
+                    .then(|| ser.study_date.clone()),
                 output_summary: None,
                 cancellation_reason: None,
                 created_at_unix_secs: now,
@@ -797,6 +1212,8 @@ pub fn parse_create_ups_payload(
             patient_name: dicom_json_first_str(obj, "00100010"),
             modality: dicom_json_first_str(obj, "00080060"),
             assigned_to: None,
+            accession_number: dicom_json_first_str(obj, "00080050"),
+            scheduled_date: None,
         })
     } else {
         let mut req: CreateUpsWorkitemRequest = serde_json::from_value(val.clone())
@@ -950,5 +1367,86 @@ mod tests {
         let dcm = workitem_to_dicom_json(&fetched);
         let reparsed = parse_create_ups_payload(&dcm, None).unwrap();
         assert_eq!(reparsed.study_instance_uid.as_deref(), Some("1.2.3"));
+    }
+
+    #[test]
+    fn mpps_lifecycle_persists_syncs_worklist_and_blocks_post_finalization_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ups.json");
+        let list = UpsWorklist::new(
+            Some(path.clone()),
+            false,
+            "AI_TRIAGE".to_string(),
+            Arc::new(AppMetrics::new()),
+        )
+        .unwrap();
+
+        let item = list
+            .create(CreateUpsWorkitemRequest {
+                workitem_uid: Some("2.25.88001".to_string()),
+                study_instance_uid: Some("1.2.826.0.1.88001".to_string()),
+                patient_id: Some("PAT-MPPS".to_string()),
+                modality: Some("CT".to_string()),
+                accession_number: Some("ACC-88001".to_string()),
+                scheduled_date: Some("20261231".to_string()),
+                assigned_to: Some("CT_01".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(item.state, UpsState::Scheduled);
+
+        let rec = list
+            .create_mpps(CreateMppsRequest {
+                mpps_uid: Some("2.25.99001".to_string()),
+                status: Some(MppsStatus::InProgress),
+                calling_ae: "CT_01".to_string(),
+                station_ae: Some("CT_01".to_string()),
+                modality: Some("CT".to_string()),
+                study_instance_uid: Some("1.2.826.0.1.88001".to_string()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(rec.linked_workitem_uid.as_deref(), Some("2.25.88001"));
+        assert_eq!(list.get("2.25.88001").unwrap().state, UpsState::InProgress);
+
+        // Reload from disk and verify both UPS workitem and MPPS record persisted.
+        let reloaded = UpsWorklist::new(
+            Some(path),
+            false,
+            "AI_TRIAGE".to_string(),
+            Arc::new(AppMetrics::new()),
+        )
+        .unwrap();
+        assert_eq!(reloaded.get_mpps("2.25.99001").unwrap().status, MppsStatus::InProgress);
+
+        let completed = reloaded
+            .update_mpps(
+                "2.25.99001",
+                UpdateMppsRequest {
+                    status: Some(MppsStatus::Completed),
+                    end_date: Some("20261231".to_string()),
+                    performed_series: vec![MppsPerformedSeries {
+                        series_instance_uid: "1.2.826.0.1.88001.1".to_string(),
+                        referenced_instance_count: 16,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(completed.status, MppsStatus::Completed);
+        assert_eq!(reloaded.get("2.25.88001").unwrap().state, UpsState::Completed);
+
+        // Finalized MPPS rejects further updates.
+        assert!(matches!(
+            reloaded.update_mpps(
+                "2.25.99001",
+                UpdateMppsRequest {
+                    status: Some(MppsStatus::Discontinued),
+                    ..Default::default()
+                },
+            ),
+            Err(MppsError::AlreadyFinalized(_))
+        ));
     }
 }

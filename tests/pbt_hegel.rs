@@ -3947,6 +3947,8 @@ fn pbt_gsps_fhir_task_and_jpeg_transcode_invariants(tc: TestCase) {
                 patient_name: "Pbt^Patient".to_string(),
                 modality: "CT".to_string(),
                 assigned_to: None,
+                accession_number: None,
+                scheduled_date: None,
                 output_summary: None,
                 cancellation_reason: None,
                 created_at_unix_secs: 1_765_540_000,
