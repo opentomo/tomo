@@ -1,13 +1,21 @@
 //! Typed Protobuf/gRPC gateway control and streaming event plane (`opentomo.gateway.v1.GatewayService`).
 #![allow(clippy::result_large_err)]
 
+use std::collections::HashSet;
+use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
-use tokio::sync::watch;
-use tokio_stream::wrappers::BroadcastStream;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+use tokio_stream::wrappers::{BroadcastStream, ReceiverStream};
 use tokio_stream::{Stream, StreamExt};
 use tonic::metadata::MetadataMap;
+use tonic::transport::server::Connected;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 
@@ -15,18 +23,26 @@ use crate::api::{
     classify_gateway_peer, enqueue_outbound_core, run_gateway_peer_test,
     run_prefetch_for_study_params, ApiError, AppState, PrefetchStudyParams,
 };
-use crate::auth::{authenticate_token, token_fingerprint, AuthContext, Role};
+use crate::auth::{authenticate_token, token_fingerprint, AuthContext, OidcAuthError, Role};
+use crate::dimse::{build_tls_acceptor_with_alpn, DimseTlsConfig};
 use crate::egress::PeerEgressPolicy as DomainEgressPolicy;
 use crate::mwl::{build_mwl_cfind_dataset, query_mwl_peer, MwlQueryRequest};
 use crate::outbound_queue::{OutboundJobRecord, OutboundJobState, OutboundTransport};
 use crate::peers::GatewayPeerError;
 use crate::spool::{AssembledStudySummary, ZeroPhiSeriesSummary as DomainSeriesSummary};
 use crate::stow_client::is_stow_destination_uri;
+use crate::webhooks::validate_outbound_http_target;
 
 pub mod pb {
     tonic::include_proto!("opentomo.gateway.v1");
 }
 
+pub mod health_pb {
+    tonic::include_proto!("grpc.health.v1");
+}
+
+use health_pb::health_check_response::ServingStatus;
+use health_pb::health_server::{Health, HealthServer};
 use pb::gateway_service_server::{GatewayService, GatewayServiceServer};
 
 #[derive(Clone)]
@@ -39,7 +55,11 @@ impl GatewayGrpcService {
         Self { state }
     }
 
-    fn authorize(&self, metadata: &MetadataMap, required: Role) -> Result<Option<AuthContext>, Status> {
+    async fn authorize(
+        &self,
+        metadata: &MetadataMap,
+        required: Role,
+    ) -> Result<Option<AuthContext>, Status> {
         let cfg = &self.state.config;
         if !cfg.auth_enabled() {
             return Ok(None);
@@ -58,25 +78,96 @@ impl GatewayGrpcService {
             self.state.metrics.record_auth_failure();
             return Err(Status::unauthenticated("missing bearer token"));
         };
-        let Some(role) = authenticate_token(
+        let mut matched = authenticate_token(
             token,
             cfg.api_token.as_deref(),
             &cfg.read_tokens,
             &cfg.annotate_tokens,
             &cfg.admin_tokens,
-        ) else {
+        )
+        .map(|role| (role, token_fingerprint(token)));
+
+        if matched.is_none() {
+            if let Some(verifier) = &self.state.oidc_verifier {
+                match verifier.verify_token(token).await {
+                    Ok((role, fingerprint)) => {
+                        matched = Some((role, fingerprint));
+                    }
+                    Err(OidcAuthError::MissingRole { actor_fingerprint }) => {
+                        let auth_ctx = AuthContext {
+                            role: Role::Read,
+                            actor_fingerprint: Some(actor_fingerprint),
+                            auth_enabled: true,
+                        };
+                        self.state.metrics.record_auth_forbidden();
+                        self.state.audit.record(
+                            "auth_forbidden",
+                            "denied",
+                            Some(&auth_ctx),
+                            serde_json::json!({
+                                "transport": "grpc",
+                                "reason": "oidc_missing_role",
+                            }),
+                        );
+                        return Err(Status::permission_denied(
+                            "OIDC token does not carry a recognized role",
+                        ));
+                    }
+                    Err(OidcAuthError::TenantMismatch {
+                        actor_fingerprint, ..
+                    }) => {
+                        let auth_ctx = AuthContext {
+                            role: Role::Read,
+                            actor_fingerprint: Some(actor_fingerprint),
+                            auth_enabled: true,
+                        };
+                        self.state.metrics.record_auth_forbidden();
+                        self.state.audit.record(
+                            "auth_forbidden",
+                            "denied",
+                            Some(&auth_ctx),
+                            serde_json::json!({
+                                "transport": "grpc",
+                                "reason": "oidc_tenant_mismatch",
+                            }),
+                        );
+                        return Err(Status::permission_denied(
+                            "OIDC token tenant claim mismatch",
+                        ));
+                    }
+                    Err(OidcAuthError::InvalidToken(_)) => {}
+                }
+            }
+        }
+
+        let Some((role, fingerprint)) = matched else {
             self.state.metrics.record_auth_failure();
             return Err(Status::unauthenticated("invalid bearer token"));
         };
         if role < required {
-            self.state.metrics.record_auth_failure();
+            let auth_ctx = AuthContext {
+                role,
+                actor_fingerprint: Some(fingerprint),
+                auth_enabled: true,
+            };
+            self.state.metrics.record_auth_forbidden();
+            self.state.audit.record(
+                "auth_forbidden",
+                "denied",
+                Some(&auth_ctx),
+                serde_json::json!({
+                    "transport": "grpc",
+                    "required_role": required.as_str(),
+                    "reason": "insufficient_role",
+                }),
+            );
             return Err(Status::permission_denied(format!(
                 "insufficient role: requires {required:?}"
             )));
         }
         Ok(Some(AuthContext {
             role,
-            actor_fingerprint: Some(token_fingerprint(token)),
+            actor_fingerprint: Some(fingerprint),
             auth_enabled: true,
         }))
     }
@@ -216,7 +307,7 @@ impl GatewayService for GatewayGrpcService {
         &self,
         request: Request<pb::GetStatusRequest>,
     ) -> Result<Response<pb::GetStatusResponse>, Status> {
-        let _auth = self.authorize(request.metadata(), Role::Read)?;
+        let _auth = self.authorize(request.metadata(), Role::Read).await?;
         let cfg = &self.state.config;
         let global_outbound_tls = cfg.dimse_outbound_tls.is_some();
         let peers = self
@@ -323,8 +414,15 @@ impl GatewayService for GatewayGrpcService {
         &self,
         request: Request<pb::UpsertPeerRequest>,
     ) -> Result<Response<pb::UpsertPeerResponse>, Status> {
-        let auth = self.authorize(request.metadata(), Role::Admin)?;
+        let auth = self.authorize(request.metadata(), Role::Admin).await?;
         let req = request.into_inner();
+        if is_stow_destination_uri(&req.endpoint) {
+            validate_outbound_http_target(
+                &req.endpoint,
+                self.state.config.block_private_outbound,
+            )
+            .map_err(Status::invalid_argument)?;
+        }
         let (clean_ae, stored_spec) = self
             .state
             .peers
@@ -365,7 +463,7 @@ impl GatewayService for GatewayGrpcService {
         &self,
         request: Request<pb::DeletePeerRequest>,
     ) -> Result<Response<pb::DeletePeerResponse>, Status> {
-        let auth = self.authorize(request.metadata(), Role::Admin)?;
+        let auth = self.authorize(request.metadata(), Role::Admin).await?;
         let req = request.into_inner();
         let clean_ae = self
             .state
@@ -392,7 +490,7 @@ impl GatewayService for GatewayGrpcService {
         &self,
         request: Request<pb::TestPeerRequest>,
     ) -> Result<Response<pb::TestPeerResponse>, Status> {
-        let auth = self.authorize(request.metadata(), Role::Admin)?;
+        let auth = self.authorize(request.metadata(), Role::Admin).await?;
         let req = request.into_inner();
         let resp = run_gateway_peer_test(&self.state, &req.ae_title, auth.as_ref())
             .await
@@ -414,7 +512,7 @@ impl GatewayService for GatewayGrpcService {
         &self,
         request: Request<pb::ReplaceCallingAesRequest>,
     ) -> Result<Response<pb::ReplaceCallingAesResponse>, Status> {
-        let auth = self.authorize(request.metadata(), Role::Admin)?;
+        let auth = self.authorize(request.metadata(), Role::Admin).await?;
         let req = request.into_inner();
         let allowed_calling_aes = self
             .state
@@ -454,7 +552,7 @@ impl GatewayService for GatewayGrpcService {
         &self,
         request: Request<pb::GetPeerPolicyRequest>,
     ) -> Result<Response<pb::GetPeerPolicyResponse>, Status> {
-        let _auth = self.authorize(request.metadata(), Role::Read)?;
+        let _auth = self.authorize(request.metadata(), Role::Read).await?;
         let clean_ae = request.into_inner().ae_title.trim().to_string();
         let policy_opt = self.state.peer_policies.get(&clean_ae);
         Ok(Response::new(pb::GetPeerPolicyResponse {
@@ -468,7 +566,7 @@ impl GatewayService for GatewayGrpcService {
         &self,
         request: Request<pb::UpsertPeerPolicyRequest>,
     ) -> Result<Response<pb::UpsertPeerPolicyResponse>, Status> {
-        let auth = self.authorize(request.metadata(), Role::Admin)?;
+        let auth = self.authorize(request.metadata(), Role::Admin).await?;
         let req = request.into_inner();
         let policy = from_pb_policy(req.policy.unwrap_or_default());
         let (clean_ae, saved) = self
@@ -503,7 +601,7 @@ impl GatewayService for GatewayGrpcService {
         &self,
         request: Request<pb::DeletePeerPolicyRequest>,
     ) -> Result<Response<pb::DeletePeerPolicyResponse>, Status> {
-        let auth = self.authorize(request.metadata(), Role::Admin)?;
+        let auth = self.authorize(request.metadata(), Role::Admin).await?;
         let clean_ae = self
             .state
             .peer_policies
@@ -529,7 +627,7 @@ impl GatewayService for GatewayGrpcService {
         &self,
         request: Request<pb::EnqueueOutboundRequest>,
     ) -> Result<Response<pb::EnqueueOutboundResponse>, Status> {
-        let auth = self.authorize(request.metadata(), Role::Annotate)?;
+        let auth = self.authorize(request.metadata(), Role::Annotate).await?;
         let req = request.into_inner();
         let series_uid = {
             let s = req.series_uid.trim();
@@ -585,7 +683,7 @@ impl GatewayService for GatewayGrpcService {
         &self,
         request: Request<pb::GetOutboundStatusRequest>,
     ) -> Result<Response<pb::GetOutboundStatusResponse>, Status> {
-        let _auth = self.authorize(request.metadata(), Role::Read)?;
+        let _auth = self.authorize(request.metadata(), Role::Read).await?;
         let status = match self.state.outbound_queue.as_ref() {
             Some(q) => q.status_snapshot().await,
             None => crate::outbound_queue::OutboundQueueStatus {
@@ -617,7 +715,7 @@ impl GatewayService for GatewayGrpcService {
         &self,
         request: Request<pb::RetryOutboundJobRequest>,
     ) -> Result<Response<pb::RetryOutboundJobResponse>, Status> {
-        let auth = self.authorize(request.metadata(), Role::Admin)?;
+        let auth = self.authorize(request.metadata(), Role::Admin).await?;
         let Some(queue) = self.state.outbound_queue.as_ref() else {
             return Err(Status::invalid_argument(
                 "outbound writeback queue is not configured on this server",
@@ -647,7 +745,7 @@ impl GatewayService for GatewayGrpcService {
         &self,
         request: Request<pb::TriggerPrefetchRequest>,
     ) -> Result<Response<pb::TriggerPrefetchResponse>, Status> {
-        let auth = self.authorize(request.metadata(), Role::Annotate)?;
+        let auth = self.authorize(request.metadata(), Role::Annotate).await?;
         let req = request.into_inner();
         let study_uid = req.study_uid.trim();
         if study_uid.is_empty() {
@@ -688,7 +786,7 @@ impl GatewayService for GatewayGrpcService {
         &self,
         request: Request<pb::QueryMwlRequest>,
     ) -> Result<Response<pb::QueryMwlResponse>, Status> {
-        let auth = self.authorize(request.metadata(), Role::Read)?;
+        let auth = self.authorize(request.metadata(), Role::Read).await?;
         let req = request.into_inner();
         let source_ae = req.source_ae.trim().to_string();
         if source_ae.is_empty() {
@@ -803,7 +901,7 @@ impl GatewayService for GatewayGrpcService {
         &self,
         request: Request<pb::FlushSpoolRequest>,
     ) -> Result<Response<pb::FlushSpoolResponse>, Status> {
-        let auth = self.authorize(request.metadata(), Role::Admin)?;
+        let auth = self.authorize(request.metadata(), Role::Admin).await?;
         let Some(spooler) = &self.state.spooler else {
             return Err(Status::invalid_argument(
                 "study spooler is not enabled (start with --spool-dir)",
@@ -852,38 +950,284 @@ impl GatewayService for GatewayGrpcService {
         &self,
         request: Request<pb::WatchAssembledStudiesRequest>,
     ) -> Result<Response<Self::WatchAssembledStudiesStream>, Status> {
-        let _auth = self.authorize(request.metadata(), Role::Read)?;
+        let _auth = self.authorize(request.metadata(), Role::Read).await?;
+        let since_micros = request.into_inner().since_assembled_at_micros;
         let Some(spooler) = &self.state.spooler else {
             return Err(Status::failed_precondition(
                 "study spooler is not enabled (start with --spool-dir)",
             ));
         };
+        // Subscribe BEFORE reading the backlog snapshot so no event emitted in between is lost.
         let rx = spooler.subscribe_assembled();
-        let stream = BroadcastStream::new(rx).filter_map(|item| match item {
-            Ok(summary) => Some(Ok(to_pb_assembled_event(summary))),
-            Err(tokio_stream::wrappers::errors::BroadcastStreamRecvError::Lagged(n)) => {
-                tracing::warn!(skipped = n, "gRPC WatchAssembledStudies subscriber lagged");
-                None
+        let backlog = match since_micros {
+            Some(cursor) => spooler.assembled_summaries_since(cursor).await,
+            None => Vec::new(),
+        };
+
+        let (tx, stream_rx) = mpsc::channel::<Result<pb::AssembledStudyEvent, Status>>(64);
+        tokio::spawn(async move {
+            let mut seen: HashSet<(String, i64, u64)> = HashSet::new();
+            for summary in backlog {
+                let key = (
+                    summary.study_uid_sha256.clone(),
+                    summary.assembled_at_micros,
+                    summary.receive_count,
+                );
+                seen.insert(key);
+                if tx.send(Ok(to_pb_assembled_event(summary))).await.is_err() {
+                    return;
+                }
+            }
+            let mut live = BroadcastStream::new(rx);
+            while let Some(item) = live.next().await {
+                match item {
+                    Ok(summary) => {
+                        let key = (
+                            summary.study_uid_sha256.clone(),
+                            summary.assembled_at_micros,
+                            summary.receive_count,
+                        );
+                        if !seen.insert(key) {
+                            continue;
+                        }
+                        if seen.len() > 1024 {
+                            seen.clear();
+                        }
+                        if tx.send(Ok(to_pb_assembled_event(summary))).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(BroadcastStreamRecvError::Lagged(n)) => {
+                        tracing::warn!(
+                            skipped = n,
+                            "gRPC WatchAssembledStudies subscriber lagged"
+                        );
+                    }
+                }
             }
         });
-        Ok(Response::new(Box::pin(stream)))
+        Ok(Response::new(Box::pin(ReceiverStream::new(stream_rx))))
     }
 }
 
-/// Serves `opentomo.gateway.v1.GatewayService` until `shutdown_rx` signals `true`.
+#[derive(Clone)]
+struct GatewayHealthService {
+    state: AppState,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+impl GatewayHealthService {
+    async fn current_serving_status(&self) -> ServingStatus {
+        let store_ok = self.state.store.get_stats().await.is_ok();
+        let spool_ok = match &self.state.spooler {
+            Some(sp) => !sp.is_backpressure_saturated().await,
+            None => true,
+        };
+        if store_ok && spool_ok {
+            ServingStatus::Serving
+        } else {
+            ServingStatus::NotServing
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl Health for GatewayHealthService {
+    async fn check(
+        &self,
+        request: Request<health_pb::HealthCheckRequest>,
+    ) -> Result<Response<health_pb::HealthCheckResponse>, Status> {
+        let service = request.into_inner().service;
+        if !service.is_empty() && service != "opentomo.gateway.v1.GatewayService" {
+            return Err(Status::not_found(format!("unknown gRPC service: {service}")));
+        }
+        let status = self.current_serving_status().await;
+        Ok(Response::new(health_pb::HealthCheckResponse {
+            status: status as i32,
+        }))
+    }
+
+    type WatchStream =
+        Pin<Box<dyn Stream<Item = Result<health_pb::HealthCheckResponse, Status>> + Send>>;
+
+    async fn watch(
+        &self,
+        request: Request<health_pb::HealthCheckRequest>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        let service = request.into_inner().service;
+        let known = service.is_empty() || service == "opentomo.gateway.v1.GatewayService";
+        let initial = if known {
+            self.current_serving_status().await
+        } else {
+            ServingStatus::ServiceUnknown
+        };
+        let mut shutdown_rx = self.shutdown_rx.clone();
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            if tx
+                .send(Ok(health_pb::HealthCheckResponse {
+                    status: initial as i32,
+                }))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = shutdown_rx.wait_for(|v| *v).await;
+            let _ = tx
+                .send(Ok(health_pb::HealthCheckResponse {
+                    status: ServingStatus::NotServing as i32,
+                }))
+                .await;
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+}
+
+struct TlsGrpcStream {
+    inner: tokio_rustls::server::TlsStream<TcpStream>,
+    remote_addr: Option<SocketAddr>,
+}
+
+impl Connected for TlsGrpcStream {
+    type ConnectInfo = Option<SocketAddr>;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.remote_addr
+    }
+}
+
+impl AsyncRead for TlsGrpcStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TlsGrpcStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Serves `opentomo.gateway.v1.GatewayService` and `grpc.health.v1.Health` over plaintext HTTP/2
+/// until `shutdown_rx` signals `true`.
 pub async fn serve_gateway_grpc(
     addr: SocketAddr,
     state: AppState,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    serve_gateway_grpc_with_tls(addr, state, None, shutdown_rx).await
+}
+
+/// Serves `opentomo.gateway.v1.GatewayService` and `grpc.health.v1.Health` with optional
+/// TLS/mTLS (ALPN `h2`) until `shutdown_rx` signals `true`.
+pub async fn serve_gateway_grpc_with_tls(
+    addr: SocketAddr,
+    state: AppState,
+    tls: Option<DimseTlsConfig>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let svc = GatewayGrpcService::new(state);
-    Server::builder()
+    let svc = GatewayGrpcService::new(state.clone());
+    let health_svc = GatewayHealthService {
+        state,
+        shutdown_rx: shutdown_rx.clone(),
+    };
+    let builder = Server::builder()
         .add_service(GatewayServiceServer::new(svc))
-        .serve_with_shutdown(addr, async move {
-            let _ = shutdown_rx.wait_for(|v| *v).await;
-            tracing::info!("gRPC gateway server shutdown requested; draining active connections");
-        })
-        .await?;
+        .add_service(HealthServer::new(health_svc));
+
+    if let Some(tls_cfg) = tls {
+        let acceptor = build_tls_acceptor_with_alpn(&tls_cfg, vec![b"h2".to_vec()])
+            .map_err(|e| format!("failed configuring gRPC TLS acceptor: {e}"))?;
+        let listener = TcpListener::bind(addr).await?;
+        let (conn_tx, conn_rx) = mpsc::channel::<Result<TlsGrpcStream, io::Error>>(128);
+        let mut accept_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = accept_shutdown.changed() => {
+                        if changed.is_err() || *accept_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((tcp, remote)) => {
+                                let acceptor_c = acceptor.clone();
+                                let tx_c = conn_tx.clone();
+                                tokio::spawn(async move {
+                                    let handshake = tokio::time::timeout(
+                                        Duration::from_secs(10),
+                                        acceptor_c.accept(tcp),
+                                    )
+                                    .await;
+                                    match handshake {
+                                        Ok(Ok(tls_stream)) => {
+                                            let _ = tx_c
+                                                .send(Ok(TlsGrpcStream {
+                                                    inner: tls_stream,
+                                                    remote_addr: Some(remote),
+                                                }))
+                                                .await;
+                                        }
+                                        Ok(Err(err)) => {
+                                            tracing::debug!(
+                                                peer = %remote,
+                                                %err,
+                                                "gRPC TLS handshake rejected"
+                                            );
+                                        }
+                                        Err(_) => {
+                                            tracing::debug!(
+                                                peer = %remote,
+                                                "gRPC TLS handshake timed out"
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                tracing::warn!(%err, "gRPC TCP accept error");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        builder
+            .serve_with_incoming_shutdown(ReceiverStream::new(conn_rx), async move {
+                let _ = shutdown_rx.wait_for(|v| *v).await;
+                tracing::info!(
+                    "gRPC TLS gateway server shutdown requested; draining active connections"
+                );
+            })
+            .await?;
+    } else {
+        builder
+            .serve_with_shutdown(addr, async move {
+                let _ = shutdown_rx.wait_for(|v| *v).await;
+                tracing::info!(
+                    "gRPC gateway server shutdown requested; draining active connections"
+                );
+            })
+            .await?;
+    }
     Ok(())
 }
 
@@ -1161,7 +1505,12 @@ mod tests {
 
         // WatchAssembledStudies streams zero-PHI event on FlushSpool.
         let mut stream = client
-            .watch_assembled_studies(auth_req(pb::WatchAssembledStudiesRequest {}, "read-tok"))
+            .watch_assembled_studies(auth_req(
+                pb::WatchAssembledStudiesRequest {
+                    since_assembled_at_micros: None,
+                },
+                "read-tok",
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -1256,5 +1605,328 @@ mod tests {
         let _ = tx.send(true);
         let _ = server.await;
         spooler.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn grpc_health_check_and_resumable_watch_replay() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(DicomLanceStore::new(dir.path()));
+        let metrics = Arc::new(AppMetrics::new());
+        let jobs = Arc::new(JobManager::new());
+        let audit = Arc::new(AuditSink::noop());
+        let webhooks = Arc::new(WebhookDispatcher::noop());
+        let spooler = StudySpooler::open(
+            SpoolConfig {
+                spool_dir: dir.path().join("spool"),
+                ingest_mode: IngestMode::Staging,
+                grace_ms: 60_000,
+                idle_debounce_ms: 60_000,
+                max_study_wait_ms: 60_000,
+                scan_interval_ms: 50,
+                ..SpoolConfig::default()
+            },
+            None,
+            None,
+            Some(Arc::clone(&metrics)),
+        )
+        .unwrap();
+
+        let state = build_app_state_with_gateway_services(
+            store,
+            ServerConfig::default(),
+            metrics,
+            jobs,
+            audit,
+            webhooks,
+            Some(Arc::clone(&spooler)),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let (tx, rx) = watch::channel(false);
+        let server = tokio::spawn(async move {
+            let _ = serve_gateway_grpc(addr, state, rx).await;
+        });
+
+        let endpoint = format!("http://{addr}");
+        let mut health_client = None;
+        for _ in 0..40 {
+            if let Ok(c) =
+                health_pb::health_client::HealthClient::connect(endpoint.clone()).await
+            {
+                health_client = Some(c);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let mut health_client = health_client.expect("connect to health service");
+
+        let overall = health_client
+            .check(health_pb::HealthCheckRequest {
+                service: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(overall.status, ServingStatus::Serving as i32);
+
+        let gw_health = health_client
+            .check(health_pb::HealthCheckRequest {
+                service: "opentomo.gateway.v1.GatewayService".to_string(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(gw_health.status, ServingStatus::Serving as i32);
+
+        let unknown = health_client
+            .check(health_pb::HealthCheckRequest {
+                service: "unknown.Service".to_string(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(unknown.code(), Code::NotFound);
+
+        // Emit study 1 and study 2 BEFORE subscribing to WatchAssembledStudies.
+        let s1 = "1.2.3.801";
+        let s2 = "1.2.3.802";
+        let s3 = "1.2.3.803";
+        for (study, idx) in [(s1, 1), (s2, 2)] {
+            spooler
+                .accept_sop(SopEnvelope {
+                    sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+                    sop_instance_uid: format!("{study}.1.{idx}"),
+                    transfer_syntax_uid: "1.2.840.10008.1.2.1".to_string(),
+                    study_instance_uid: None,
+                    series_instance_uid: None,
+                    calling_ae: Some("CT_01".to_string()),
+                    called_ae: Some("TOMO".to_string()),
+                    association_id: Some(idx as u64),
+                    payload: SpoolPayload::Part10Bytes(
+                        make_part10(study, &format!("{study}.1"), &format!("{study}.1.{idx}"))
+                            .into(),
+                    ),
+                })
+                .await
+                .unwrap();
+        }
+        let flushed = spooler.flush_all().await.unwrap();
+        assert_eq!(flushed.len(), 2);
+        let first_ts = flushed
+            .iter()
+            .map(|s| s.assembled_at_micros)
+            .min()
+            .unwrap();
+        let first_hash = flushed
+            .iter()
+            .find(|s| s.assembled_at_micros == first_ts)
+            .unwrap()
+            .study_uid_sha256
+            .clone();
+
+        // Replay strictly after first_ts (should yield study 2 immediately, skipping study 1).
+        let mut client = GatewayServiceClient::connect(endpoint).await.unwrap();
+        let mut stream = client
+            .watch_assembled_studies(pb::WatchAssembledStudiesRequest {
+                since_assembled_at_micros: Some(first_ts),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+
+        let replayed = tokio::time::timeout(Duration::from_secs(5), stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_ne!(replayed.study_uid_sha256, first_hash);
+
+        // Emit study 3 live and verify it streams next.
+        spooler
+            .accept_sop(SopEnvelope {
+                sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+                sop_instance_uid: format!("{s3}.1.1"),
+                transfer_syntax_uid: "1.2.840.10008.1.2.1".to_string(),
+                study_instance_uid: None,
+                series_instance_uid: None,
+                calling_ae: Some("CT_01".to_string()),
+                called_ae: Some("TOMO".to_string()),
+                association_id: Some(3),
+                payload: SpoolPayload::Part10Bytes(
+                    make_part10(s3, &format!("{s3}.1"), &format!("{s3}.1.1")).into(),
+                ),
+            })
+            .await
+            .unwrap();
+        let _ = spooler.flush_all().await.unwrap();
+
+        let live = tokio::time::timeout(Duration::from_secs(5), stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(live.study_uid_sha256, crate::spool::sha256_hex(s3));
+
+        drop(stream);
+        drop(client);
+        drop(health_client);
+        let _ = tx.send(true);
+        let _ = server.await;
+        spooler.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn grpc_tls_mtls_negotiates_h2_and_enforces_client_cert() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let openssl = |args: &[&str]| {
+            let out = std::process::Command::new("openssl")
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .expect("openssl CLI available");
+            assert!(
+                out.status.success(),
+                "openssl {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        std::fs::write(
+            dir.path().join("server_ext.cnf"),
+            "subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("client_ext.cnf"),
+            "extendedKeyUsage=clientAuth\n",
+        )
+        .unwrap();
+
+        openssl(&[
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+            "-subj", "/CN=tomo-test-ca",
+            "-keyout", "ca.key", "-out", "ca.crt",
+        ]);
+        openssl(&[
+            "req", "-newkey", "rsa:2048", "-nodes",
+            "-subj", "/CN=localhost",
+            "-keyout", "server.key", "-out", "server.csr",
+        ]);
+        openssl(&[
+            "x509", "-req", "-in", "server.csr",
+            "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial",
+            "-days", "2", "-extfile", "server_ext.cnf",
+            "-out", "server.crt",
+        ]);
+        openssl(&[
+            "req", "-newkey", "rsa:2048", "-nodes",
+            "-subj", "/CN=grpc-client",
+            "-keyout", "client.key", "-out", "client.csr",
+        ]);
+        openssl(&[
+            "x509", "-req", "-in", "client.csr",
+            "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial",
+            "-days", "2", "-extfile", "client_ext.cnf",
+            "-out", "client.crt",
+        ]);
+
+        let store = Arc::new(DicomLanceStore::new(dir.path().join("data")));
+        let state = build_app_state_with_gateway_services(
+            store,
+            ServerConfig::default(),
+            Arc::new(AppMetrics::new()),
+            Arc::new(JobManager::new()),
+            Arc::new(AuditSink::noop()),
+            Arc::new(WebhookDispatcher::noop()),
+            None,
+        );
+        let tls_cfg = DimseTlsConfig {
+            cert_path: dir.path().join("server.crt"),
+            key_path: dir.path().join("server.key"),
+            client_ca_path: Some(dir.path().join("ca.crt")),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let (tx, rx) = watch::channel(false);
+        let server = tokio::spawn(async move {
+            let _ = serve_gateway_grpc_with_tls(addr, state, Some(tls_cfg), rx).await;
+        });
+
+        // Wait until TCP socket is listening.
+        for _ in 0..40 {
+            if TcpStream::connect(addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Load CA and build two rustls connectors: one without client cert, one with valid client cert.
+        let ca_bytes = std::fs::read(dir.path().join("ca.crt")).unwrap();
+        let ca_certs: Vec<rustls_pki_types::CertificateDer<'static>> =
+            rustls_pki_types::pem::PemObject::pem_slice_iter(&ca_bytes)
+                .map(|r| r.unwrap())
+                .collect();
+        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+        for c in ca_certs {
+            roots.add(c).unwrap();
+        }
+        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let server_name = rustls_pki_types::ServerName::try_from("localhost").unwrap();
+
+        // 1. Without client cert -> mTLS must reject handshake or subsequent record.
+        let mut no_auth_cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(
+            Arc::clone(&provider),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+        no_auth_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut no_auth_stream = tokio_rustls::TlsConnector::from(Arc::new(no_auth_cfg))
+            .connect(server_name.clone(), tcp)
+            .await
+            .expect("TLS 1.3 handshake completes before server post-handshake alert");
+        let mut probe_buf = [0u8; 16];
+        use tokio::io::AsyncReadExt;
+        let read_res =
+            tokio::time::timeout(Duration::from_secs(3), no_auth_stream.read(&mut probe_buf))
+                .await
+                .unwrap();
+        assert!(
+            read_res.is_err() || matches!(read_res, Ok(0)),
+            "expected mTLS server to reject client without certificate"
+        );
+
+        // 2. With valid client cert -> succeeds and negotiates ALPN h2.
+        let client_cert_bytes = std::fs::read(dir.path().join("client.crt")).unwrap();
+        let client_certs: Vec<rustls_pki_types::CertificateDer<'static>> =
+            rustls_pki_types::pem::PemObject::pem_slice_iter(&client_cert_bytes)
+                .map(|r| r.unwrap())
+                .collect();
+        let client_key_bytes = std::fs::read(dir.path().join("client.key")).unwrap();
+        let client_key: rustls_pki_types::PrivateKeyDer<'static> =
+            rustls_pki_types::pem::PemObject::from_pem_slice(&client_key_bytes).unwrap();
+        let mut mtls_cfg =
+            tokio_rustls::rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_client_auth_cert(client_certs, client_key)
+                .unwrap();
+        mtls_cfg.alpn_protocols = vec![b"h2".to_vec()];
+        let tcp2 = TcpStream::connect(addr).await.unwrap();
+        let mtls_stream = tokio_rustls::TlsConnector::from(Arc::new(mtls_cfg))
+            .connect(server_name, tcp2)
+            .await
+            .expect("mTLS handshake with valid client cert");
+        assert_eq!(mtls_stream.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+
+        let _ = tx.send(true);
+        let _ = server.await;
     }
 }

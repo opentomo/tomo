@@ -2238,6 +2238,7 @@ export interface GatewayPeerStatus {
   supports_prefetch: boolean;
   source?: 'config' | 'runtime' | string;
   removable?: boolean;
+  has_egress_policy?: boolean;
 }
 
 export interface SpoolInflightStudySnapshot {
@@ -2289,6 +2290,7 @@ export interface GatewayMetricsSummary {
   stow_pushes_total: number;
   prefetch_runs_total: number;
   prefetch_priors_moved_total: number;
+  outbound_retry_queue_depth?: number;
 }
 
 export interface GatewayStatusResponse {
@@ -2403,4 +2405,192 @@ export async function flushGatewaySpool(
     throw new Error(`Failed flushing spool (${res.status}): ${body}`);
   }
   return (await res.json()) as GatewaySpoolFlushResponse;
+}
+
+export interface ReplaceCallingAesResponse {
+  static_calling_aes: string[];
+  runtime_calling_aes: string[];
+  allowed_calling_aes: string[];
+  enforced: boolean;
+}
+
+export async function replaceGatewayCallingAes(
+  callingAes: string[],
+): Promise<ReplaceCallingAesResponse> {
+  const res = await apiFetch('/api/gateway/calling-aes', {
+    method: 'PUT',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ calling_aes: callingAes }),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Failed updating calling-AE allowlist (${res.status}): ${body}`);
+  }
+  return (await res.json()) as ReplaceCallingAesResponse;
+}
+
+export interface PeerEgressPolicy {
+  target_transfer_syntax?: string | null;
+  tag_overrides: Record<string, string>;
+  strip_tags: string[];
+  strip_private_tags: boolean;
+}
+
+export interface PeerEgressPolicyResponse {
+  ae_title: string;
+  configured: boolean;
+  policy: PeerEgressPolicy;
+}
+
+export async function fetchGatewayPeerPolicy(
+  aeTitle: string,
+): Promise<PeerEgressPolicyResponse> {
+  const res = await apiFetch(`/api/gateway/peers/${encodeURIComponent(aeTitle)}/policy`, {
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Failed loading egress policy for ${aeTitle} (${res.status}): ${body}`);
+  }
+  return (await res.json()) as PeerEgressPolicyResponse;
+}
+
+export async function upsertGatewayPeerPolicy(
+  aeTitle: string,
+  policy: PeerEgressPolicy,
+): Promise<PeerEgressPolicyResponse> {
+  const res = await apiFetch(`/api/gateway/peers/${encodeURIComponent(aeTitle)}/policy`, {
+    method: 'PUT',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(policy),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Failed saving egress policy for ${aeTitle} (${res.status}): ${body}`);
+  }
+  return (await res.json()) as PeerEgressPolicyResponse;
+}
+
+export async function deleteGatewayPeerPolicy(
+  aeTitle: string,
+): Promise<{ deleted: boolean; ae_title: string }> {
+  const res = await apiFetch(`/api/gateway/peers/${encodeURIComponent(aeTitle)}/policy`, {
+    method: 'DELETE',
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Failed removing egress policy for ${aeTitle} (${res.status}): ${body}`);
+  }
+  return (await res.json()) as { deleted: boolean; ae_title: string };
+}
+
+export interface OutboundJobRecord {
+  job_id: string;
+  idempotency_key?: string | null;
+  study_uid_sha256: string;
+  series_uid_sha256?: string | null;
+  destination_ae: string;
+  destination_endpoint: string;
+  transport: 'stow_rs' | 'dimse_c_store' | string;
+  state: 'pending' | 'retrying' | 'delivered' | 'dead_letter' | string;
+  attempts: number;
+  max_attempts: number;
+  instance_count: number;
+  payload_bytes: number;
+  next_attempt_at_ms: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+  last_error?: string | null;
+}
+
+export interface OutboundQueueStatus {
+  enabled: boolean;
+  queue_dir: string;
+  pending: number;
+  retrying: number;
+  delivered: number;
+  dead_letter: number;
+  recent_jobs: OutboundJobRecord[];
+}
+
+export async function fetchOutboundQueueStatus(): Promise<OutboundQueueStatus> {
+  const res = await apiFetch('/api/gateway/outbound/status', {
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Failed loading outbound queue status (${res.status}): ${body}`);
+  }
+  return (await res.json()) as OutboundQueueStatus;
+}
+
+export async function retryOutboundJob(jobId: string): Promise<OutboundJobRecord> {
+  const res = await apiFetch(`/api/gateway/outbound/${encodeURIComponent(jobId)}/retry`, {
+    method: 'POST',
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Failed retrying outbound job ${jobId} (${res.status}): ${body}`);
+  }
+  return (await res.json()) as OutboundJobRecord;
+}
+
+export interface MwlQueryRequest {
+  source_ae: string;
+  scheduled_station_ae?: string;
+  modality?: string;
+  scheduled_date?: string;
+  accession_number?: string;
+  patient_id?: string;
+  study_instance_uid?: string;
+  limit?: number;
+}
+
+export interface MwlWorklistItem {
+  patient_id?: string;
+  patient_name?: string;
+  patient_birth_date?: string;
+  patient_sex?: string;
+  accession_number?: string;
+  study_instance_uid?: string;
+  study_uid_sha256?: string;
+  requested_procedure_id?: string;
+  requested_procedure_description?: string;
+  referring_physician_name?: string;
+  scheduled_station_ae?: string;
+  scheduled_start_date?: string;
+  scheduled_start_time?: string;
+  modality?: string;
+  scheduled_procedure_step_id?: string;
+  scheduled_procedure_step_description?: string;
+}
+
+export interface MwlQueryResponse {
+  source_ae: string;
+  count: number;
+  items: MwlWorklistItem[];
+}
+
+export async function queryGatewayMwl(req: MwlQueryRequest): Promise<MwlQueryResponse> {
+  const res = await apiFetch('/api/gateway/mwl/query', {
+    method: 'POST',
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`MWL query failed (${res.status}): ${body}`);
+  }
+  return (await res.json()) as MwlQueryResponse;
 }

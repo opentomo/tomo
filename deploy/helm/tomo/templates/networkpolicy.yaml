@@ -27,4 +27,16 @@ spec:
         {{- end }}
       {{- end }}
     {{- end }}
+    {{- if .Values.grpc.enabled }}
+    - ports:
+        - port: {{ .Values.grpc.port }}
+          protocol: TCP
+      {{- if .Values.networkPolicy.grpcAllowedCidrs }}
+      from:
+        {{- range .Values.networkPolicy.grpcAllowedCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+    {{- end }}
 {{- end }}

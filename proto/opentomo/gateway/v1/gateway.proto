@@ -347,4 +347,8 @@ message FlushSpoolResponse {
   repeated AssembledStudyEvent assembled = 2;
 }
 
-message WatchAssembledStudiesRequest {}
+message WatchAssembledStudiesRequest {
+  // Optional exclusive microsecond cursor: replay buffered assemblies with
+  // `assembled_at_micros > since_assembled_at_micros` before streaming live events.
+  optional int64 since_assembled_at_micros = 1;
+}

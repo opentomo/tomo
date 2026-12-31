@@ -113,7 +113,9 @@ use crate::ups::{
     UpsWorkitem, UpsWorklist,
 };
 use crate::wado_uri::{parse_wado_uri_request, WadoUriError, WadoUriQuery, WadoUriTarget};
-use crate::webhooks::{WebhookDispatcher, WebhookError, WebhookTargetConfig};
+use crate::webhooks::{
+    validate_outbound_http_target, WebhookDispatcher, WebhookError, WebhookTargetConfig,
+};
 
 const WADO_BOUNDARY: &str = "tomo-boundary";
 const WADO_STREAM_CHUNK_FRAMES: usize = 8;
@@ -134,6 +136,8 @@ pub struct ServerConfig {
     pub dimse_tls_enabled: bool,
     pub dimse_mtls_enabled: bool,
     pub dimse_outbound_tls: Option<crate::dimse::DimseOutboundTlsConfig>,
+    pub gateway_grpc_tls: Option<crate::dimse::DimseTlsConfig>,
+    pub block_private_outbound: bool,
     pub dimse_allowed_calling_aes: Vec<String>,
     pub calling_ae_registry: Option<Arc<crate::peers::CallingAeRegistry>>,
     pub dimse_move_destinations: BTreeMap<String, String>,
@@ -186,6 +190,8 @@ impl Default for ServerConfig {
             dimse_tls_enabled: false,
             dimse_mtls_enabled: false,
             dimse_outbound_tls: None,
+            gateway_grpc_tls: None,
+            block_private_outbound: false,
             dimse_allowed_calling_aes: Vec::new(),
             calling_ae_registry: None,
             dimse_move_destinations: BTreeMap::new(),
@@ -913,7 +919,7 @@ pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> 
     let has_cors_allowlist = !parsed_origins.is_empty();
     let metrics = Arc::clone(&state.metrics);
 
-    let protected_router = Router::new()
+    let standard_routes = Router::new()
         .route("/metrics", get(get_metrics))
         .route("/api/events", get(stream_server_events))
         .route("/api/openapi.json", get(get_openapi))
@@ -935,7 +941,6 @@ pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> 
         .route("/api/gateway/outbound/{id}/retry", post(retry_gateway_outbound_job))
         .route("/api/gateway/spool/flush", post(flush_gateway_spool))
         .route("/api/audit", get(get_audit))
-        .route("/api/deid/preview", post(preview_deid))
         .route("/api/webhooks", get(list_webhooks).post(create_webhook))
         .route("/api/webhooks/{id}", delete(delete_webhook))
         .route("/api/webhooks/{id}/test", post(test_webhook))
@@ -944,7 +949,6 @@ pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> 
         .route("/api/export/frames", get(export_frames_cohort))
         .route("/api/cache/invalidate", post(invalidate_cache))
         .route("/api/search", get(search_get).post(search_post))
-        .route("/api/search/by-image", post(search_by_image))
         .route("/api/sql", post(run_sql_query))
         .route(
             "/api/sql/saved",
@@ -989,10 +993,6 @@ pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> 
             "/api/studies/{study}/series/{series}/nifti",
             get(export_series_nifti),
         )
-        .route(
-            "/api/studies/{study}/series/{series}/segmentations/nifti",
-            post(import_nifti_segmentation),
-        )
         .route("/api/inference/models", get(list_inference_models))
         .route(
             "/api/studies/{study}/series/{series}/inference",
@@ -1016,9 +1016,7 @@ pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> 
             get(get_series_thumbnail),
         )
         .route("/api/ingest/seed-phantoms", post(seed_phantoms))
-        .route("/api/ingest/upload", post(ingest_upload))
         .route("/api/ingest/directory", post(ingest_directory))
-        .route("/dicomweb/studies", get(qido_studies).post(stow_studies))
         .route("/dicomweb/studies/{study}", get(wado_retrieve_study))
         .route(
             "/dicomweb/studies/{study}/metadata",
@@ -1114,15 +1112,31 @@ pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> 
         )
         .route("/api/workitems/{uid}/cancel", post(ups_cancel_request))
         .route("/wado", get(wado_uri_retrieve))
-        .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
+        .layer(DefaultBodyLimit::max(8 * 1024 * 1024));
+
+    let large_body_routes = Router::new()
+        .route("/api/ingest/upload", post(ingest_upload))
+        .route("/api/search/by-image", post(search_by_image))
+        .route("/api/deid/preview", post(preview_deid))
+        .route(
+            "/api/studies/{study}/series/{series}/segmentations/nifti",
+            post(import_nifti_segmentation),
+        )
+        .route("/dicomweb/studies", get(qido_studies).post(stow_studies))
+        .layer(DefaultBodyLimit::max(512 * 1024 * 1024));
+
+    let protected_router = Router::new()
+        .merge(standard_routes)
+        .merge(large_body_routes)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_bearer_auth,
         ))
-        .with_state(state);
+        .with_state(state.clone());
 
     let base_router = Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz).with_state(state))
         .route("/api/docs", get(get_api_docs))
         .merge(protected_router);
 
@@ -1272,6 +1286,30 @@ async fn stream_server_events(
 
 async fn healthz() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok" }))
+}
+
+async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
+    let store_ok = state.store.get_stats().await.is_ok();
+    let spool_ok = match &state.spooler {
+        Some(sp) => !sp.is_backpressure_saturated().await,
+        None => true,
+    };
+    let ready = store_ok && spool_ok;
+    let status_code = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        status_code,
+        Json(serde_json::json!({
+            "status": if ready { "ready" } else { "not_ready" },
+            "store_ok": store_ok,
+            "spool_ok": spool_ok,
+            "dimse_enabled": state.config.dimse_port.is_some(),
+            "outbound_queue_enabled": state.outbound_queue.is_some(),
+        })),
+    )
 }
 
 async fn get_metrics(State(state): State<AppState>) -> Result<Response, ApiError> {
@@ -1756,6 +1794,8 @@ pub(crate) async fn enqueue_outbound_core(
     let dest_ae_raw = destination_ae.trim().to_string();
 
     let (dest_label, destination_endpoint, transport) = if let Some(url_str) = explicit_url {
+        validate_outbound_http_target(&url_str, state.config.block_private_outbound)
+            .map_err(ApiError::BadRequest)?;
         let parsed = parse_stow_destination_uri(&url_str).map_err(ApiError::BadRequest)?;
         let label = if dest_ae_raw.is_empty() {
             parsed.original.clone()
@@ -1981,6 +2021,10 @@ async fn register_gateway_peer(
     auth_ext: Option<Extension<AuthContext>>,
     Json(req): Json<RegisterGatewayPeerRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
+    if is_stow_destination_uri(&req.endpoint) {
+        validate_outbound_http_target(&req.endpoint, state.config.block_private_outbound)
+            .map_err(ApiError::BadRequest)?;
+    }
     let (clean_ae, stored_spec) = state.peers.upsert_runtime(&req.ae_title, &req.endpoint)?;
     let mut status = classify_gateway_peer(
         &clean_ae,
@@ -2402,6 +2446,8 @@ async fn create_webhook(
     auth_ext: Option<Extension<AuthContext>>,
     Json(req): Json<WebhookRegisterRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
+    validate_outbound_http_target(&req.url, state.config.block_private_outbound)
+        .map_err(ApiError::BadRequest)?;
     let target = state.webhooks.add_target(
         &req.url,
         req.secret,
@@ -7766,10 +7812,18 @@ pub async fn serve_with_gateway_services_and_grpc(
     );
     let grpc_handle = grpc_addr.map(|g_addr| {
         let g_state = state.clone();
+        let g_tls = state.config.gateway_grpc_tls.clone();
         let g_shutdown = shutdown.clone();
-        tracing::info!(addr = %g_addr, "gateway gRPC server listening");
+        tracing::info!(
+            addr = %g_addr,
+            tls_enabled = g_tls.is_some(),
+            mtls_enabled = g_tls.as_ref().is_some_and(|t| t.client_ca_path.is_some()),
+            "gateway gRPC server listening"
+        );
         tokio::spawn(async move {
-            if let Err(err) = crate::grpc::serve_gateway_grpc(g_addr, g_state, g_shutdown).await {
+            if let Err(err) =
+                crate::grpc::serve_gateway_grpc_with_tls(g_addr, g_state, g_tls, g_shutdown).await
+            {
                 tracing::error!(%err, "gateway gRPC server stopped with error");
             }
         })

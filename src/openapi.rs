@@ -38,11 +38,26 @@ pub fn build_openapi_spec() -> Value {
         "/healthz",
         json!({
             "get": {
-                "summary": "Liveness and readiness probe",
+                "summary": "Liveness probe",
                 "tags": ["Operations"],
                 "x-required-role": "public",
                 "responses": {
-                    "200": { "description": "Server healthy" }
+                    "200": { "description": "Server alive" }
+                }
+            }
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/readyz",
+        json!({
+            "get": {
+                "summary": "Readiness probe checking Lance dataset access and spool backpressure",
+                "tags": ["Operations"],
+                "x-required-role": "public",
+                "responses": {
+                    "200": { "description": "Server ready to serve traffic" },
+                    "503": { "description": "Store unavailable or spool backpressure saturated" }
                 }
             }
         }),

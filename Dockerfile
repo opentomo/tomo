@@ -61,6 +61,6 @@ ENV HOST=0.0.0.0 \
     STATIC_DIR=/app/web/dist
 
 VOLUME ["/data"]
-EXPOSE 8090 11112
+EXPOSE 8090 11112 50051
 
 ENTRYPOINT ["/usr/local/bin/tomo"]

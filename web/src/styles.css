@@ -2810,5 +2810,125 @@ dialog.upload-dialog.sql-dialog {
   }
 }
 
+.gateway-panel-card {
+  margin-block-start: 0.75rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border-color);
+  border-radius: 0.5rem;
+  background-color: var(--bg-surface);
+}
+
+.gateway-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-block-end: 0.5rem;
+}
+
+.gateway-policy-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 0.65rem;
+}
+
+.gateway-policy-form select,
+.gateway-policy-form textarea,
+.gateway-policy-form input[type="text"],
+.gateway-peer-field select {
+  width: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 0.35rem;
+  padding: 0.38rem 0.55rem;
+  font-size: 0.85rem;
+}
+
+.gateway-policy-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.85rem;
+  color: var(--text-primary);
+  min-height: 24px;
+}
+
+.gateway-policy-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  margin-block-start: 0.5rem;
+}
+
+.gateway-policy-field-full {
+  grid-column: 1 / -1;
+}
+
+.gateway-state-badge {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 0.15rem 0.5rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  border: 1px solid var(--border-color);
+  color: var(--text-primary);
+}
+
+.gateway-state-dead-letter {
+  border-color: #d93025;
+  color: #a50e0e;
+  background-color: #fce8e6;
+}
+
+@media (prefers-color-scheme: dark) {
+  .gateway-state-dead-letter {
+    border-color: #f28b82;
+    color: #fad2cf;
+    background-color: rgba(217, 48, 37, 0.25);
+  }
+}
+
+.gateway-state-delivered {
+  border-color: #188038;
+  color: #137333;
+  background-color: #e6f4ea;
+}
+
+@media (prefers-color-scheme: dark) {
+  .gateway-state-delivered {
+    border-color: #81c995;
+    color: #ceead6;
+    background-color: rgba(24, 128, 56, 0.25);
+  }
+}
+
+.gateway-mwl-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: flex-end;
+  margin-block-end: 0.65rem;
+}
+
+.gateway-mwl-form .gateway-peer-field {
+  min-width: 120px;
+}
+
+.gateway-policy-active {
+  border-color: #0b57d0;
+  color: #0b57d0;
+}
+
+@media (prefers-color-scheme: dark) {
+  .gateway-policy-active {
+    border-color: #8ab4f8;
+    color: #8ab4f8;
+  }
+}
+
+
 
 

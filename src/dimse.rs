@@ -3530,8 +3530,12 @@ fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, DimseError> {
     })
 }
 
-/// Builds a rustls `TlsAcceptor` from a `DimseTlsConfig`, optionally enforcing client-certificate mTLS.
-pub fn build_dimse_tls_acceptor(tls: &DimseTlsConfig) -> Result<TlsAcceptor, DimseError> {
+/// Builds a rustls `TlsAcceptor` from a `DimseTlsConfig`, optionally enforcing client-certificate mTLS
+/// and configuring TLS ALPN protocols (e.g., `b"h2"` for gRPC HTTP/2).
+pub fn build_tls_acceptor_with_alpn(
+    tls: &DimseTlsConfig,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<TlsAcceptor, DimseError> {
     let certs = load_certs(&tls.cert_path)?;
     let key = load_private_key(&tls.key_path)?;
     let provider = Arc::new(default_provider());
@@ -3554,10 +3558,18 @@ pub fn build_dimse_tls_acceptor(tls: &DimseTlsConfig) -> Result<TlsAcceptor, Dim
         builder.with_no_client_auth()
     };
 
-    let server_config = builder
+    let mut server_config = builder
         .with_single_cert(certs, key)
-        .map_err(|e| DimseError::Tls(format!("invalid DIMSE server TLS cert/key pair: {e}")))?;
+        .map_err(|e| DimseError::Tls(format!("invalid server TLS cert/key pair: {e}")))?;
+    if !alpn_protocols.is_empty() {
+        server_config.alpn_protocols = alpn_protocols;
+    }
     Ok(TlsAcceptor::from(Arc::new(server_config)))
+}
+
+/// Builds a rustls `TlsAcceptor` from a `DimseTlsConfig`, optionally enforcing client-certificate mTLS.
+pub fn build_dimse_tls_acceptor(tls: &DimseTlsConfig) -> Result<TlsAcceptor, DimseError> {
+    build_tls_acceptor_with_alpn(tls, Vec::new())
 }
 
 /// Builds a rustls `TlsConnector` for outbound DIMSE-TLS SCU connections (including integration tests).

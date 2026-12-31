@@ -234,8 +234,10 @@ Durable per-peer egress transformations stored in `<data_dir>/peer_policies.json
 
 ## 9. gRPC / Protobuf Control & Event Plane
 
-Defined in [`proto/opentomo/gateway/v1/gateway.proto`](../proto/opentomo/gateway/v1/gateway.proto) (linted via [`proto/buf.yaml`](../proto/buf.yaml)):
+Defined in [`proto/opentomo/gateway/v1/gateway.proto`](../proto/opentomo/gateway/v1/gateway.proto) and [`proto/grpc/health/v1/health.proto`](../proto/grpc/health/v1/health.proto) (linted via [`proto/buf.yaml`](../proto/buf.yaml)):
 
+- **Authentication & Transport**: Shares HTTP RBAC parity (both static Bearer tokens and OIDC/JWKS JWT verification including `role_claim`, `tenant_claim`, and `expected_tenant` enforcement), with optional TLS/mTLS (`--gateway-grpc-tls-cert`, `--gateway-grpc-tls-key`, `--gateway-grpc-tls-client-ca`, negotiating HTTP/2 ALPN `h2`).
+- **Health Checking**: `grpc.health.v1.Health` (`Check` / `Watch`) reports `SERVING` / `NOT_SERVING` for `""` and `opentomo.gateway.v1.GatewayService`.
 - **Service**: `opentomo.gateway.v1.GatewayService`
 - **Unary RPCs**:
   1. `GetStatus`
@@ -253,7 +255,7 @@ Defined in [`proto/opentomo/gateway/v1/gateway.proto`](../proto/opentomo/gateway
   13. `QueryMwl`
   14. `FlushSpool`
 - **Server-Streaming RPC**:
-  15. `WatchAssembledStudies` → `stream AssembledStudyEvent` (zero-PHI SHA-256 hashed UIDs)
+  15. `WatchAssembledStudies` → `stream AssembledStudyEvent` (zero-PHI SHA-256 hashed UIDs; accepts optional `since_assembled_at_micros` cursor for gap-free replay of buffered assemblies followed by deduplicated live streaming)
 
 ---
 

@@ -3173,6 +3173,120 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
       });
     });
 
+    await page.route('**/api/gateway/calling-aes', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          static_calling_aes: [],
+          runtime_calling_aes: ['CT_SCANNER_01', 'MR_SCANNER_02'],
+          allowed_calling_aes: ['CT_SCANNER_01', 'MR_SCANNER_02'],
+          enforced: true,
+        }),
+      }),
+    );
+
+    await page.route('**/api/gateway/peers/*/policy', (route) => {
+      if (route.request().method() === 'DELETE') {
+        return route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ deleted: true, ae_title: 'PACS_ARCHIVE' }),
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ae_title: 'PACS_ARCHIVE',
+          configured: true,
+          policy: {
+            target_transfer_syntax: '1.2.840.10008.1.2.5',
+            tag_overrides: { '00080080': 'ARCHIVE HOSP' },
+            strip_tags: ['00081010'],
+            strip_private_tags: true,
+          },
+        }),
+      });
+    });
+
+    await page.route('**/api/gateway/outbound/status', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          enabled: true,
+          queue_dir: '/data/outbound',
+          pending: 0,
+          retrying: 0,
+          delivered: 2,
+          dead_letter: 1,
+          recent_jobs: [
+            {
+              job_id: 'job-dead-001',
+              study_uid_sha256: 'deadbeef1234567890abcdef',
+              destination_ae: 'PACS_ARCHIVE',
+              destination_endpoint: '10.0.0.5:104',
+              transport: 'dimse_c_store',
+              state: 'dead_letter',
+              attempts: 5,
+              max_attempts: 5,
+              instance_count: 12,
+              payload_bytes: 2048,
+              next_attempt_at_ms: 0,
+              created_at_ms: 1730000000000,
+              updated_at_ms: 1730000005000,
+              last_error: 'connection refused',
+            },
+          ],
+        }),
+      }),
+    );
+
+    await page.route('**/api/gateway/outbound/*/retry', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          job_id: 'job-dead-001',
+          study_uid_sha256: 'deadbeef1234567890abcdef',
+          destination_ae: 'PACS_ARCHIVE',
+          destination_endpoint: '10.0.0.5:104',
+          transport: 'dimse_c_store',
+          state: 'pending',
+          attempts: 0,
+          max_attempts: 5,
+          instance_count: 12,
+          payload_bytes: 2048,
+          next_attempt_at_ms: 0,
+          created_at_ms: 1730000000000,
+          updated_at_ms: 1730000006000,
+        }),
+      }),
+    );
+
+    await page.route('**/api/gateway/mwl/query', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          source_ae: 'PACS_ARCHIVE',
+          count: 1,
+          items: [
+            {
+              patient_id: 'MWL-PAT-1',
+              accession_number: 'ACC-MWL-1',
+              modality: 'CT',
+              scheduled_start_date: '20261230',
+              scheduled_start_time: '093000',
+              scheduled_station_ae: 'CT_01',
+              requested_procedure_description: 'Chest CT w/ Contrast',
+            },
+          ],
+        }),
+      }),
+    );
+
     await page.route('**/api/gateway/status', (route) => {
       gatewayFetches += 1;
       return route.fulfill({
@@ -3260,9 +3374,9 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
 
     await expect(gwDialog.getByText('DIMSE mTLS :11112')).toBeVisible();
     await expect(gwDialog.getByText('12.5 MiB / 512.0 MiB')).toBeVisible();
-    await expect(gwDialog.getByText('PACS_ARCHIVE', { exact: true })).toBeVisible();
+    await expect(gwDialog.getByRole('rowheader', { name: 'PACS_ARCHIVE' })).toBeVisible();
     await expect(gwDialog.getByText('DIMSE TLS', { exact: true })).toBeVisible();
-    await expect(gwDialog.getByText('CLOUD_STOW', { exact: true })).toBeVisible();
+    await expect(gwDialog.getByRole('rowheader', { name: 'CLOUD_STOW' })).toBeVisible();
     await expect(gwDialog.getByText('STOW-RS TLS', { exact: true })).toBeVisible();
     await expect(gwDialog.getByText('abcdef0123456789')).toBeVisible();
     await expect(gwDialog.getByText('9988776655443322')).toBeVisible();
@@ -3282,6 +3396,24 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
     await gwDialog.getByRole('button', { name: 'Add Peer' }).click();
     await expect(gwDialog.getByText('AI_ROUTER', { exact: true })).toBeVisible();
     await expect(gwDialog.getByRole('button', { name: 'Remove peer AI_ROUTER' })).toBeVisible();
+
+    // Calling-AE allowlist, peer egress policy editor, outbound queue retry & MWL query
+    await gwDialog.locator('#gateway-calling-aes').fill('CT_SCANNER_01, MR_SCANNER_02');
+    await gwDialog.getByRole('button', { name: 'Save Calling AEs' }).click();
+    await expect(gwDialog.getByText(/Updated calling-AE allowlist/i)).toBeVisible();
+
+    await gwDialog.getByRole('button', { name: 'Edit policy for PACS_ARCHIVE' }).click();
+    await expect(gwDialog.getByText('Egress Policy: PACS_ARCHIVE')).toBeVisible();
+    await gwDialog.getByRole('button', { name: 'Save Policy' }).click();
+    await expect(gwDialog.getByText('Saved egress policy for PACS_ARCHIVE.')).toBeVisible();
+
+    await expect(gwDialog.getByText('dead_letter')).toBeVisible();
+    await gwDialog.getByRole('button', { name: 'Retry outbound job job-dead-001' }).click();
+    await expect(gwDialog.getByText('Queued retry for outbound job job-dead-001.')).toBeVisible();
+
+    await gwDialog.locator('#gateway-mwl-modality').fill('CT');
+    await gwDialog.getByRole('button', { name: 'Query MWL' }).click();
+    await expect(gwDialog.getByText('ACC-MWL-1')).toBeVisible();
 
     const gwA11yProbe = await new AxeBuilder({ page })
       .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
@@ -3304,7 +3436,7 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
       .analyze();
     expect(gwA11yFlushed.violations).toEqual([]);
 
-    await gwDialog.getByRole('button', { name: 'Close' }).click();
+    await gwDialog.getByRole('button', { name: 'Close', exact: true }).click();
     await expect(gwDialog).toBeHidden();
 
     const storageCounts = await page.evaluate(() => ({

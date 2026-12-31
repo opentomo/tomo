@@ -168,6 +168,125 @@ pub fn validate_webhook_url(raw: &str) -> Result<String, WebhookError> {
     Ok(trimmed.to_string())
 }
 
+fn is_always_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_link_local() // 169.254.0.0/16 (IMDS)
+                || v4.is_unspecified() // 0.0.0.0
+                || v4.octets()[0] == 0 // 0.0.0.0/8
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_always_blocked_ip(std::net::IpAddr::V4(mapped));
+            }
+            v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+fn is_private_or_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_loopback() // 127.0.0.0/8
+                || v4.is_private() // 10/8, 172.16/12, 192.168/16
+                || (octets[0] == 100 && (64..=127).contains(&octets[1])) // CGNAT 100.64/10
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_private_or_loopback_ip(std::net::IpAddr::V4(mapped));
+            }
+            v6.is_loopback() // ::1
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
+        }
+    }
+}
+
+/// Validates an outbound HTTP/HTTPS/STOW-RS target against SSRF hazards.
+///
+/// Unconditionally blocks cloud metadata endpoints (`metadata.google.internal`, `metadata.goog`),
+/// link-local addresses (`169.254.0.0/16`, `fe80::/10`), and unspecified addresses (`0.0.0.0/8`, `::`).
+/// When `block_private_outbound` is `true`, also rejects cleartext `http://`/`stow://`, loopback,
+/// RFC1918 private networks, CGNAT (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`).
+pub fn validate_outbound_http_target(
+    raw: &str,
+    block_private_outbound: bool,
+) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err("outbound URL must be non-empty without whitespace".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (is_tls, after_scheme) = if lower.starts_with("https://") {
+        (true, &trimmed["https://".len()..])
+    } else if lower.starts_with("stows://") {
+        (true, &trimmed["stows://".len()..])
+    } else if lower.starts_with("http://") {
+        (false, &trimmed["http://".len()..])
+    } else if lower.starts_with("stow://") {
+        (false, &trimmed["stow://".len()..])
+    } else {
+        return Err(format!(
+            "unsupported outbound URL scheme in {trimmed:?}: expected http://, https://, stow://, or stows://"
+        ));
+    };
+
+    if block_private_outbound && !is_tls {
+        return Err(
+            "cleartext http:// / stow:// outbound URLs are rejected when --block-private-outbound is enabled; use https:// or stows://"
+                .to_string(),
+        );
+    }
+
+    let authority = after_scheme
+        .split(&['/', '?', '#'][..])
+        .next()
+        .unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let clean_host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean_host.is_empty() {
+        return Err(format!("outbound URL {trimmed:?} is missing a host"));
+    }
+
+    if matches!(
+        clean_host.as_str(),
+        "metadata.google.internal" | "metadata.goog"
+    ) {
+        return Err(format!(
+            "outbound URL host {clean_host:?} is blocked (cloud metadata endpoint)"
+        ));
+    }
+
+    if block_private_outbound
+        && (clean_host == "localhost" || clean_host.ends_with(".localhost"))
+    {
+        return Err(format!(
+            "outbound URL host {clean_host:?} is blocked when --block-private-outbound is enabled"
+        ));
+    }
+
+    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        if is_always_blocked_ip(ip) {
+            return Err(format!(
+                "outbound URL address {ip} is blocked (link-local/metadata/unspecified)"
+            ));
+        }
+        if block_private_outbound && is_private_or_loopback_ip(ip) {
+            return Err(format!(
+                "outbound URL address {ip} is blocked when --block-private-outbound is enabled"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 pub fn validate_webhook_events(events: &[String]) -> Result<Vec<String>, WebhookError> {
     let mut normalized = Vec::new();
     let mut seen = BTreeSet::new();
@@ -561,5 +680,57 @@ mod tests {
             vec!["study.ingested".to_string(), "sr.created".to_string()]
         );
         assert!(validate_webhook_events(&["unknown.event".to_string()]).is_err());
+    }
+
+    #[test]
+    fn validate_outbound_http_target_blocks_metadata_and_private_when_enabled() {
+        // Unconditionally blocked metadata, link-local, and unspecified targets.
+        for always_blocked in [
+            "http://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254/hook",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "https://metadata.goog/hook",
+            "http://0.0.0.0:8080/hook",
+            "http://[::]/hook",
+            "http://[fe80::1]/hook",
+            "http://[::ffff:169.254.169.254]/hook",
+            "stows://169.254.169.254/dicomweb/studies",
+        ] {
+            assert!(
+                validate_outbound_http_target(always_blocked, false).is_err(),
+                "expected unconditional block for {always_blocked}"
+            );
+            assert!(
+                validate_outbound_http_target(always_blocked, true).is_err(),
+                "expected block with flag enabled for {always_blocked}"
+            );
+        }
+
+        // Loopback, RFC1918, and cleartext allowed when block_private_outbound == false.
+        for dev_allowed in [
+            "http://127.0.0.1:8080/hook",
+            "https://127.0.0.1:8443/hook",
+            "https://10.0.0.5/hook",
+            "https://192.168.1.10/hook",
+            "https://localhost/hook",
+            "stow://pacs.example.org/studies",
+            "http://pacs.example.org/hook",
+        ] {
+            assert!(
+                validate_outbound_http_target(dev_allowed, false).is_ok(),
+                "expected allowed in permissive mode: {dev_allowed}"
+            );
+            assert!(
+                validate_outbound_http_target(dev_allowed, true).is_err(),
+                "expected blocked in hardened mode: {dev_allowed}"
+            );
+        }
+
+        // Public TLS URLs remain allowed in hardened mode.
+        assert!(validate_outbound_http_target("https://pacs.example.org/hook", true).is_ok());
+        assert!(
+            validate_outbound_http_target("stows://pacs.example.org/dicomweb/studies", true)
+                .is_ok()
+        );
     }
 }

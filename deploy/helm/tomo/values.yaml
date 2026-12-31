@@ -12,6 +12,9 @@ seedOnStart: false
 corsOrigins: "https://viewer.example.org"
 allowDirectoryIngest: false
 
+security:
+  blockPrivateOutbound: false
+
 deidentify:
   enabled: true
   salt: "replace-with-site-secret-salt"
@@ -84,6 +87,7 @@ dimse:
   stowDestinations: ""
   spool:
     dir: ""
+    stagingUri: ""
     graceMs: 500
     idleMs: 5000
     maxWaitMs: 60000
@@ -106,6 +110,17 @@ storage:
   tenantSlug: ""
   registerLanceNamespace: false
 
+grpc:
+  enabled: false
+  port: 50051
+  tls:
+    enabled: false
+    existingSecret: ""
+    mountPath: "/etc/tomo/grpc-tls"
+    certFile: "tls.crt"
+    keyFile: "tls.key"
+    clientCaFile: ""
+
 persistence:
   enabled: true
   existingClaim: ""
@@ -117,6 +132,7 @@ service:
   type: ClusterIP
   httpPort: 80
   dimsePort: 11112
+  grpcPort: 50051
 
 ingress:
   enabled: false
@@ -132,6 +148,7 @@ ingress:
 networkPolicy:
   enabled: false
   dimseAllowedCidrs: []
+  grpcAllowedCidrs: []
 
 serviceMonitor:
   enabled: false
