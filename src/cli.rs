@@ -214,6 +214,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --gateway-grpc-tls-key <P>  PEM private key for gRPC TLS server\n  \
                        --gateway-grpc-tls-client-ca <P> Optional PEM client CA for gRPC mTLS\n  \
                        --block-private-outbound   Block cleartext/loopback/RFC1918 outbound HTTP & STOW-RS targets\n  \
+                       --read-only                Run as a read-only replica (blocks all HTTP/gRPC writes)\n  \
+                       --dataset-cache-ttl-ms <N> Manifest refresh TTL ms for cached Lance Dataset handles (default: 0)\n  \
                        --dimse-ae-title <AE[,AE]> Local DIMSE AE Title, or comma-separated Called AEs (default: TOMO)\n  \
                        --dimse-allowed-calling-ae <AE[,AE]> Allowlisted Calling AE Titles (repeatable)\n  \
                        --ingest-mode <MODE>       DIMSE ingest mode: lance, header_only, staging, or both\n  \
@@ -492,6 +494,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let mut block_private_outbound = parse_bool_env("BLOCK_PRIVATE_OUTBOUND").unwrap_or(false);
+    let mut read_only = parse_bool_env("READ_ONLY").unwrap_or(false);
+    let mut dataset_cache_ttl_ms: u64 = std::env::var("DATASET_CACHE_TTL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
     let mut spool_grace_ms: u64 = std::env::var("SPOOL_GRACE_MS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -952,6 +959,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--block-private-outbound" => {
                 block_private_outbound = true;
             }
+            "--read-only" => {
+                read_only = true;
+            }
+            "--dataset-cache-ttl-ms" => {
+                if let Some(v) = args.next() {
+                    dataset_cache_ttl_ms = v.trim().parse()?;
+                }
+            }
             "--spool-grace-ms" => {
                 if let Some(v) = args.next() {
                     spool_grace_ms = v.parse()?;
@@ -1159,6 +1174,13 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let (storage_scheme, storage_options) = build_storage_options_from_env();
+    if read_only && dimse_port.is_some() {
+        return Err("--read-only cannot be combined with --dimse-port".into());
+    }
+    if read_only && seed_on_start {
+        return Err("--read-only cannot be combined with --seed-on-start".into());
+    }
+
     let mut store = if let Some(ref wh_uri) = warehouse_uri {
         DicomLanceStore::from_warehouse_uri(
             wh_uri,
@@ -1177,6 +1199,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         st
     };
+    if dataset_cache_ttl_ms > 0 {
+        store = store.with_cache_ttl(Some(std::time::Duration::from_millis(dataset_cache_ttl_ms)));
+    }
     if let Some(vision_path) = onnx_vision_model {
         #[cfg(feature = "onnx")]
         {
@@ -1444,6 +1469,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         dimse_outbound_tls: dimse_outbound_tls.clone(),
         gateway_grpc_tls,
         block_private_outbound,
+        read_only,
         dimse_allowed_calling_aes: calling_ae_registry.list_all(),
         calling_ae_registry: Some(Arc::clone(&calling_ae_registry)),
         dimse_move_destinations: dimse_move_dests.clone(),

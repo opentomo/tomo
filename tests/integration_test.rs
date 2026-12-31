@@ -14812,3 +14812,145 @@ async fn grpc_gateway_enforces_oidc_jwt_roles_and_tenant_claim() {
     let _ = shutdown_tx.send(true);
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn read_only_replica_blocks_writes_on_http_and_grpc() {
+    use tomo::grpc::pb::gateway_service_client::GatewayServiceClient;
+    use tomo::grpc::pb::{GetStatusRequest, UpsertPeerRequest};
+    use tonic::Code;
+
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(dir.path()));
+    let metrics = Arc::new(AppMetrics::new());
+    let jobs = Arc::new(tomo::jobs::JobManager::new());
+    let audit = Arc::new(tomo::audit::AuditSink::noop());
+    let webhooks = Arc::new(tomo::webhooks::WebhookDispatcher::noop());
+
+    let cfg = ServerConfig {
+        read_only: true,
+        ..ServerConfig::default()
+    };
+    let state = tomo::api::build_app_state_with_gateway_services(
+        Arc::clone(&store),
+        cfg.clone(),
+        Arc::clone(&metrics),
+        Arc::clone(&jobs),
+        Arc::clone(&audit),
+        Arc::clone(&webhooks),
+        None,
+    );
+    let app = tomo::api::build_router_from_state(state.clone(), None);
+
+    // Reads are allowed and report read_only=true.
+    let stats_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/stats")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stats_resp.status(), StatusCode::OK);
+    let stats_bytes = axum::body::to_bytes(stats_resp.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let stats_json: serde_json::Value = serde_json::from_slice(&stats_bytes).unwrap();
+    assert_eq!(stats_json["read_only"], true);
+
+    // Read-only POST /api/sql succeeds (no tables yet -> empty/400 or 200, never 403).
+    let sql_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/sql")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "sql": "SELECT 1 AS ok" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(sql_resp.status(), StatusCode::FORBIDDEN);
+
+    // Mutating routes are blocked with 403 Forbidden even without auth tokens.
+    let seed_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/ingest/seed-phantoms")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(seed_resp.status(), StatusCode::FORBIDDEN);
+
+    let peer_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/gateway/peers")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "ae_title": "RO_TEST",
+                        "endpoint": "10.0.0.5:104",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(peer_resp.status(), StatusCode::FORBIDDEN);
+
+    let del_resp = app
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/studies/1.2.3.4")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::FORBIDDEN);
+
+    // gRPC allows GetStatus and rejects UpsertPeer with FailedPrecondition.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let server = tokio::spawn(async move {
+        let _ = tomo::grpc::serve_gateway_grpc(addr, state, rx).await;
+    });
+    let endpoint = format!("http://{addr}");
+    let mut client = None;
+    for _ in 0..40 {
+        if let Ok(c) = GatewayServiceClient::connect(endpoint.clone()).await {
+            client = Some(c);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let mut client = client.expect("connect to read-only gRPC server");
+    assert!(client.get_status(GetStatusRequest {}).await.is_ok());
+    let err = client
+        .upsert_peer(UpsertPeerRequest {
+            ae_title: "RO_TEST".to_string(),
+            endpoint: "10.0.0.5:104".to_string(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+
+    let _ = tx.send(true);
+    let _ = server.await;
+}

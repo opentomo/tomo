@@ -336,7 +336,7 @@ impl OutboundQueue {
         .await
         .map_err(|e| OutboundQueueError::Invalid(format!("outbound persist task failed: {e}")))??;
 
-        let (existing_opt, depth) = {
+        let existing_opt = {
             let mut guard = self.inner.lock().await;
             if let Some(ref key) = record.idempotency_key {
                 if let Some(existing) = guard
@@ -348,7 +348,7 @@ impl OutboundQueue {
                     })
                     .cloned()
                 {
-                    (Some(existing), count_active(&guard.jobs))
+                    Some(existing)
                 } else {
                     if let Some(tok) = params
                         .bearer_token
@@ -359,7 +359,10 @@ impl OutboundQueue {
                     }
                     guard.jobs.insert(job_id.clone(), record.clone());
                     self.prune_delivered_history(&mut guard.jobs);
-                    (None, count_active(&guard.jobs))
+                    if let Some(ref m) = self.metrics {
+                        m.set_outbound_retry_queue_depth(count_active(&guard.jobs));
+                    }
+                    None
                 }
             } else {
                 if let Some(tok) = params
@@ -371,7 +374,10 @@ impl OutboundQueue {
                 }
                 guard.jobs.insert(job_id.clone(), record.clone());
                 self.prune_delivered_history(&mut guard.jobs);
-                (None, count_active(&guard.jobs))
+                if let Some(ref m) = self.metrics {
+                    m.set_outbound_retry_queue_depth(count_active(&guard.jobs));
+                }
+                None
             }
         };
         if let Some(existing) = existing_opt {
@@ -383,9 +389,6 @@ impl OutboundQueue {
             })
             .await;
             return Ok((existing, true));
-        }
-        if let Some(ref m) = self.metrics {
-            m.set_outbound_retry_queue_depth(depth);
         }
 
         Ok((record, false))
@@ -408,7 +411,15 @@ impl OutboundQueue {
                         && !guard.in_flight.contains(&j.job_id)
                 })
                 .map(|j| {
-                    let tok = guard.ephemeral_tokens.get(&j.job_id).cloned();
+                    let tok = guard
+                        .ephemeral_tokens
+                        .get(&j.job_id)
+                        .cloned()
+                        .or_else(|| {
+                            (j.transport == OutboundTransport::StowRs)
+                                .then(|| resolve_env_stow_bearer_token(&j.destination_ae))
+                                .flatten()
+                        });
                     (j.clone(), tok)
                 })
                 .collect();
@@ -430,7 +441,7 @@ impl OutboundQueue {
     pub async fn retry_job(&self, job_id: &str) -> Result<OutboundJobRecord, OutboundQueueError> {
         let clean_id = validate_job_id(job_id)?;
         let now = now_ms();
-        let (updated, depth) = {
+        let updated = {
             let mut guard = self.inner.lock().await;
             let Some(job) = guard.jobs.get_mut(&clean_id) else {
                 return Err(OutboundQueueError::NotFound(format!(
@@ -450,11 +461,11 @@ impl OutboundQueue {
             let snapshot = job.clone();
             persist_job_record(&self.config.queue_dir, &snapshot)?;
             let depth = count_active(&guard.jobs);
-            (snapshot, depth)
+            if let Some(ref m) = self.metrics {
+                m.set_outbound_retry_queue_depth(depth);
+            }
+            snapshot
         };
-        if let Some(ref m) = self.metrics {
-            m.set_outbound_retry_queue_depth(depth);
-        }
         Ok(updated)
     }
 
@@ -555,7 +566,7 @@ impl OutboundQueue {
 
     async fn apply_delivery_outcome(&self, job_id: &str, outcome: Result<(), String>) {
         let now = now_ms();
-        let (metric_label, cleanup_payload, depth) = {
+        let cleanup_payload = {
             let mut guard = self.inner.lock().await;
             guard.in_flight.remove(job_id);
             let Some(job) = guard.jobs.get_mut(job_id) else {
@@ -593,16 +604,17 @@ impl OutboundQueue {
                 guard.ephemeral_tokens.remove(job_id);
             }
             self.prune_delivered_history(&mut guard.jobs);
-            (label, cleanup, count_active(&guard.jobs))
+            let depth = count_active(&guard.jobs);
+            if let Some(ref m) = self.metrics {
+                m.record_outbound_delivery(label);
+                m.set_outbound_retry_queue_depth(depth);
+            }
+            cleanup
         };
 
         if cleanup_payload {
             let pdir = payload_dir_for(&self.config.queue_dir, job_id);
             let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(pdir)).await;
-        }
-        if let Some(ref m) = self.metrics {
-            m.record_outbound_delivery(metric_label);
-            m.set_outbound_retry_queue_depth(depth);
         }
     }
 
@@ -628,6 +640,44 @@ fn count_active(jobs: &BTreeMap<String, OutboundJobRecord>) -> usize {
     jobs.values()
         .filter(|j| matches!(j.state, OutboundJobState::Pending | OutboundJobState::Retrying))
         .count()
+}
+
+/// Converts a DICOM AE title into its environment variable key for restart-safe
+/// STOW-RS bearer token lookup (`STOW_BEARER_TOKEN_<AE>`).
+pub fn normalize_ae_env_key(ae_title: &str) -> String {
+    let normalized: String = ae_title
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("STOW_BEARER_TOKEN_{normalized}")
+}
+
+/// Resolves a restart-safe outbound STOW-RS bearer token from the process environment:
+/// checks `STOW_BEARER_TOKEN_<NORMALIZED_AE>` first, then `STOW_DEFAULT_BEARER_TOKEN`.
+pub fn resolve_env_stow_bearer_token(destination_ae: &str) -> Option<String> {
+    resolve_env_stow_bearer_token_with(destination_ae, |k| std::env::var(k).ok())
+}
+
+fn resolve_env_stow_bearer_token_with<F>(destination_ae: &str, lookup: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let per_ae_key = normalize_ae_env_key(destination_ae);
+    lookup(&per_ae_key)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            lookup("STOW_DEFAULT_BEARER_TOKEN")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
 }
 
 fn now_ms() -> u64 {
@@ -943,5 +993,27 @@ mod tests {
         assert_eq!(delivery_count.load(Ordering::SeqCst), 1);
 
         server_task.abort();
+    }
+
+    #[test]
+    fn stow_bearer_token_env_key_and_fallback_resolution() {
+        assert_eq!(normalize_ae_env_key("pacs-west.01"), "STOW_BEARER_TOKEN_PACS_WEST_01");
+        assert_eq!(normalize_ae_env_key(" AI_ROUTER "), "STOW_BEARER_TOKEN_AI_ROUTER");
+
+        let tok = resolve_env_stow_bearer_token_with("pacs-west", |k| match k {
+            "STOW_BEARER_TOKEN_PACS_WEST" => Some("  per-ae-secret  ".to_string()),
+            "STOW_DEFAULT_BEARER_TOKEN" => Some("default-secret".to_string()),
+            _ => None,
+        });
+        assert_eq!(tok.as_deref(), Some("per-ae-secret"));
+
+        let fallback = resolve_env_stow_bearer_token_with("other_ae", |k| match k {
+            "STOW_DEFAULT_BEARER_TOKEN" => Some("default-secret".to_string()),
+            _ => None,
+        });
+        assert_eq!(fallback.as_deref(), Some("default-secret"));
+
+        let none = resolve_env_stow_bearer_token_with("other_ae", |_| Some("   ".to_string()));
+        assert_eq!(none, None);
     }
 }

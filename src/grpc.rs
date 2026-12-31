@@ -62,6 +62,21 @@ impl GatewayGrpcService {
         required: Role,
     ) -> Result<Option<AuthContext>, Status> {
         let cfg = &self.state.config;
+        if cfg.read_only && required > Role::Read {
+            self.state.metrics.record_auth_forbidden();
+            self.state.audit.record(
+                "read_only_rejected",
+                "denied",
+                None,
+                serde_json::json!({
+                    "transport": "grpc",
+                    "required_role": required.as_str(),
+                }),
+            );
+            return Err(Status::failed_precondition(
+                "server is running in read-only replica mode",
+            ));
+        }
         if !cfg.auth_enabled() {
             return Ok(None);
         }

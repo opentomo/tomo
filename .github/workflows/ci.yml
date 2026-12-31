@@ -124,6 +124,11 @@ jobs:
           echo "$rendered_gw" | grep -q 'BLOCK_PRIVATE_OUTBOUND'
           echo "$rendered_gw" | grep -q 'AUDIT_MAX_BYTES'
           echo "$rendered_gw" | grep -q 'path: /readyz'
+          rendered_ro=$(helm template tomo deploy/helm/tomo --set readOnlyReplica=true --set replicaCount=3 --set storage.datasetCacheTtlMs=2000 --set dimse.enabled=false)
+          echo "$rendered_ro" | grep -q 'replicas: 3'
+          echo "$rendered_ro" | grep -q 'type: RollingUpdate'
+          echo "$rendered_ro" | grep -q 'READ_ONLY'
+          echo "$rendered_ro" | grep -q 'DATASET_CACHE_TTL_MS'
 
       - name: Validate Docker Compose (default, MinIO S3 profile, and OHIF v3 example)
         run: |

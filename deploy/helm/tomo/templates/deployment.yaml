@@ -5,10 +5,17 @@ metadata:
   labels:
     {{- include "tomo.labels" . | nindent 4 }}
 spec:
+  {{- if .Values.readOnlyReplica }}
+  # Read-only replicas safely scale horizontally with RollingUpdate when backed by shared object storage.
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: RollingUpdate
+  {{- else }}
   # Single-writer Lance dataset layout requires one active writer with Recreate rollout.
   replicas: 1
   strategy:
     type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "tomo.selectorLabels" . | nindent 6 }}
@@ -64,6 +71,14 @@ spec:
               value: {{ .Values.seedOnStart | quote }}
             - name: ALLOW_DIRECTORY_INGEST
               value: {{ .Values.allowDirectoryIngest | quote }}
+            {{- if .Values.readOnlyReplica }}
+            - name: READ_ONLY
+              value: "true"
+            {{- end }}
+            {{- if gt (int64 .Values.storage.datasetCacheTtlMs) 0 }}
+            - name: DATASET_CACHE_TTL_MS
+              value: {{ .Values.storage.datasetCacheTtlMs | quote }}
+            {{- end }}
             {{- if .Values.security.blockPrivateOutbound }}
             - name: BLOCK_PRIVATE_OUTBOUND
               value: "true"
