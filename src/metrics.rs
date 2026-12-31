@@ -320,6 +320,9 @@ pub struct AppMetrics {
     prefetch_priors_moved_total: AtomicU64,
     gateway_peer_tests_total: RwLock<BTreeMap<(String, &'static str), u64>>,
     spool_manual_flushes_total: AtomicU64,
+    spool_staging_uploads_success: AtomicU64,
+    spool_staging_uploads_error: AtomicU64,
+    spool_staging_uploaded_bytes_total: AtomicU64,
     outbound_retry_queue_depth: AtomicI64,
     outbound_deliveries_total: RwLock<BTreeMap<&'static str, u64>>,
     mwl_queries_total: RwLock<BTreeMap<&'static str, u64>>,
@@ -380,6 +383,9 @@ impl AppMetrics {
             prefetch_priors_moved_total: AtomicU64::new(0),
             gateway_peer_tests_total: RwLock::new(BTreeMap::new()),
             spool_manual_flushes_total: AtomicU64::new(0),
+            spool_staging_uploads_success: AtomicU64::new(0),
+            spool_staging_uploads_error: AtomicU64::new(0),
+            spool_staging_uploaded_bytes_total: AtomicU64::new(0),
             outbound_retry_queue_depth: AtomicI64::new(0),
             outbound_deliveries_total: RwLock::new(BTreeMap::new()),
             mwl_queries_total: RwLock::new(BTreeMap::new()),
@@ -588,6 +594,18 @@ impl AppMetrics {
     pub fn record_spool_manual_flush(&self) {
         self.spool_manual_flushes_total
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_spool_staging_upload(&self, ok: bool, objects: usize, bytes: u64) {
+        if ok {
+            self.spool_staging_uploads_success
+                .fetch_add(objects as u64, Ordering::Relaxed);
+            self.spool_staging_uploaded_bytes_total
+                .fetch_add(bytes, Ordering::Relaxed);
+        } else {
+            self.spool_staging_uploads_error
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn set_outbound_retry_queue_depth(&self, depth: usize) {
@@ -1107,6 +1125,35 @@ impl AppMetrics {
             out,
             "tomo_spool_manual_flushes_total {}",
             self.spool_manual_flushes_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP tomo_spool_staging_uploads_total Total WAL spool staging objects uploaded to remote object storage by outcome."
+        );
+        let _ = writeln!(out, "# TYPE tomo_spool_staging_uploads_total counter");
+        let _ = writeln!(
+            out,
+            "tomo_spool_staging_uploads_total{{outcome=\"success\"}} {}",
+            self.spool_staging_uploads_success.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "tomo_spool_staging_uploads_total{{outcome=\"error\"}} {}",
+            self.spool_staging_uploads_error.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP tomo_spool_staging_uploaded_bytes_total Total bytes uploaded to remote object storage from the WAL study spooler."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE tomo_spool_staging_uploaded_bytes_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "tomo_spool_staging_uploaded_bytes_total {}",
+            self.spool_staging_uploaded_bytes_total
+                .load(Ordering::Relaxed)
         );
 
         let (sc_buckets, sc_count, sc_sum) = self.study_complete_duration.snapshot();

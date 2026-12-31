@@ -143,3 +143,169 @@ async fn test_v013_s3_minio_lakehouse_dicomweb_wado_and_datafusion_sql() {
     assert_eq!(rows[2]["modality"], "SEG");
     assert_eq!(rows[2]["frames"], 16);
 }
+
+#[tokio::test]
+async fn test_s3_minio_staging_uri_native_upload_and_remote_fallback() {
+    use lance::io::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor};
+    use std::collections::BTreeSet;
+    use tomo::phantom::generate_phantom_dicom_files;
+    use tomo::spool::{IngestMode, SopEnvelope, SpoolConfig, SpoolPayload, StudyManifest, StudySpooler};
+    use tomo::store::build_storage_options_from_env;
+
+    let s3_uri = match std::env::var("TOMO_S3_TEST_URI") {
+        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => {
+            eprintln!("skipping S3 MinIO staging upload test: TOMO_S3_TEST_URI is not set");
+            return;
+        }
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let phantom_dir = tmp.path().join("phantoms");
+    let all_files = generate_phantom_dicom_files(&phantom_dir).expect("generate phantom files");
+    assert!(all_files.len() >= 2);
+
+    // Pick two Part-10 files belonging to the same CT study for a deterministic single-study batch.
+    let mut selected: Vec<(String, String, Vec<u8>)> = Vec::new();
+    let mut target_study: Option<String> = None;
+    for path in all_files {
+        let obj = dicom_object::open_file(&path).expect("open phantom dicom");
+        let study_uid = obj
+            .element(dicom_dictionary_std::tags::STUDY_INSTANCE_UID)
+            .ok()
+            .and_then(|e| e.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if study_uid != CT_STUDY_UID {
+            continue;
+        }
+        let sop_class_uid = obj
+            .element(dicom_dictionary_std::tags::SOP_CLASS_UID)
+            .ok()
+            .and_then(|e| e.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let sop_instance_uid = obj
+            .element(dicom_dictionary_std::tags::SOP_INSTANCE_UID)
+            .ok()
+            .and_then(|e| e.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if target_study.is_none() {
+            target_study = Some(study_uid);
+        }
+        selected.push((
+            sop_class_uid,
+            sop_instance_uid,
+            std::fs::read(&path).expect("read phantom bytes"),
+        ));
+        if selected.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(selected.len(), 2);
+
+    let staging_uri = format!("{}/staging-e2e", s3_uri.trim_end_matches('/'));
+    let (_, storage_options) = build_storage_options_from_env();
+    let local_spool = tmp.path().join("spool");
+    let spooler = StudySpooler::open(
+        SpoolConfig {
+            spool_dir: local_spool.clone(),
+            staging_uri: Some(staging_uri.clone()),
+            staging_storage_options: storage_options.clone(),
+            ingest_mode: IngestMode::Staging,
+            grace_ms: 60_000,
+            idle_debounce_ms: 60_000,
+            max_study_wait_ms: 120_000,
+            scan_interval_ms: 50,
+            ..SpoolConfig::default()
+        },
+        None,
+        None,
+        None,
+    )
+    .expect("open spooler");
+
+    let expected_bytes: BTreeSet<Vec<u8>> = selected.iter().map(|(_, _, b)| b.clone()).collect();
+    for (sop_class_uid, sop_instance_uid, raw) in selected {
+        spooler
+            .accept_sop(SopEnvelope {
+                sop_class_uid,
+                sop_instance_uid,
+                transfer_syntax_uid: dicom_dictionary_std::uids::EXPLICIT_VR_LITTLE_ENDIAN
+                    .to_string(),
+                study_instance_uid: Some(CT_STUDY_UID.to_string()),
+                series_instance_uid: None,
+                calling_ae: Some("CT_E2E".to_string()),
+                called_ae: Some("TOMO".to_string()),
+                association_id: Some(1),
+                payload: SpoolPayload::Part10Bytes(bytes::Bytes::from(raw)),
+            })
+            .await
+            .expect("accept SOP");
+    }
+
+    let summary = spooler
+        .flush_all()
+        .await
+        .expect("flush staging batch to MinIO")
+        .into_iter()
+        .next()
+        .expect("summary");
+    assert!(summary.manifest_claim_uri.starts_with("s3://"));
+    assert!(summary.manifest_claim_uri.ends_with("/manifest.json"));
+
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    let params = if storage_options.is_empty() {
+        ObjectStoreParams::default()
+    } else {
+        ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(
+                StorageOptionsAccessor::with_static_options(storage_options),
+            )),
+            ..ObjectStoreParams::default()
+        }
+    };
+    let (manifest_store, manifest_path) =
+        ObjectStore::from_uri_and_params(Arc::clone(&registry), &summary.manifest_claim_uri, &params)
+            .await
+            .expect("resolve remote manifest URI");
+    let manifest_bytes = manifest_store
+        .read_one_all(&manifest_path)
+        .await
+        .expect("read manifest from MinIO");
+    let manifest: StudyManifest =
+        serde_json::from_slice(&manifest_bytes).expect("parse remote manifest");
+
+    let mut minio_part10_bytes = BTreeSet::new();
+    for s in &manifest.series {
+        for rel in &s.staged_part10_paths {
+            let obj_uri = format!("{staging_uri}/{rel}");
+            let (obj_store, obj_path) =
+                ObjectStore::from_uri_and_params(Arc::clone(&registry), &obj_uri, &params)
+                    .await
+                    .expect("resolve remote part10 URI");
+            let data = obj_store
+                .read_one_all(&obj_path)
+                .await
+                .expect("read part10 from MinIO");
+            minio_part10_bytes.insert(data.to_vec());
+        }
+    }
+    assert_eq!(minio_part10_bytes, expected_bytes);
+
+    // Delete local staged files and manifest to verify transparent MinIO fallback recovery.
+    std::fs::remove_dir_all(local_spool.join("staging")).expect("remove local staging");
+    std::fs::remove_dir_all(local_spool.join("manifests")).expect("remove local manifests");
+
+    let (recovered_uid, recovered_files) = spooler
+        .read_staged_part10_files(&summary.study_uid_sha256, None)
+        .await
+        .expect("recover part10 from MinIO")
+        .expect("study found on MinIO");
+    assert_eq!(recovered_uid, CT_STUDY_UID);
+    let recovered_set: BTreeSet<Vec<u8>> = recovered_files.into_iter().collect();
+    assert_eq!(recovered_set, expected_bytes);
+
+    spooler.shutdown().await.expect("shutdown spooler");
+}

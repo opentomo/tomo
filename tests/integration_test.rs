@@ -11984,6 +11984,7 @@ async fn test_gateway_status_api_spool_peers_and_redaction() {
         tomo::spool::SpoolConfig {
             spool_dir,
             staging_uri: None,
+            staging_storage_options: Default::default(),
             ingest_mode: tomo::spool::IngestMode::Both,
             grace_ms: 60_000,
             idle_debounce_ms: 60_000,
@@ -12207,6 +12208,7 @@ async fn test_gateway_control_plane_peer_echo_stow_probe_and_spool_flush() {
         tomo::spool::SpoolConfig {
             spool_dir,
             staging_uri: None,
+            staging_storage_options: Default::default(),
             ingest_mode: tomo::spool::IngestMode::Both,
             grace_ms: 60_000,
             idle_debounce_ms: 60_000,
@@ -13608,6 +13610,7 @@ async fn staging_mode_route_by_study_uid_sha256_routes_to_stow() {
         tomo::spool::SpoolConfig {
             spool_dir,
             staging_uri: Some("storage://example-bucket/staging".to_string()),
+            staging_storage_options: Default::default(),
             ingest_mode: tomo::spool::IngestMode::Staging,
             grace_ms: 60_000,
             idle_debounce_ms: 60_000,
@@ -13903,6 +13906,7 @@ async fn outbound_queue_dead_letters_and_recovers_on_manual_retry() {
         tomo::spool::SpoolConfig {
             spool_dir,
             staging_uri: Some("storage://example-bucket/staging".to_string()),
+            staging_storage_options: Default::default(),
             ingest_mode: tomo::spool::IngestMode::Staging,
             grace_ms: 60_000,
             idle_debounce_ms: 60_000,
@@ -14196,6 +14200,7 @@ async fn peer_egress_policy_coerces_tags_and_transcodes_on_route_and_outbound() 
         tomo::spool::SpoolConfig {
             spool_dir,
             staging_uri: Some("storage://example-bucket/staging".to_string()),
+            staging_storage_options: Default::default(),
             ingest_mode: tomo::spool::IngestMode::Staging,
             grace_ms: 60_000,
             idle_debounce_ms: 60_000,
