@@ -15211,9 +15211,6 @@ async fn dimse_storage_commitment_reverse_association_callback_and_staging_spool
         assert_eq!(ev_cmd.event_type_id, Some(STGCMT_EVENT_SUCCESS));
 
         // Parse dataset using Explicit VR Little Endian Part-10 wrapper.
-        let mut part10 = Vec::with_capacity(132 + 128 + ds_buf.len());
-        part10.extend_from_slice(&[0u8; 128]);
-        part10.extend_from_slice(b"DICM");
         let meta = dicom_object::FileMetaTableBuilder::new()
             .transfer_syntax("1.2.840.10008.1.2.1")
             .media_storage_sop_class_uid(STORAGE_COMMITMENT_PUSH_MODEL_SOP_CLASS_UID)
@@ -15221,12 +15218,8 @@ async fn dimse_storage_commitment_reverse_association_callback_and_staging_spool
             .build()
             .unwrap();
         let meta_obj = dicom_object::FileDicomObject::new_empty_with_meta(meta);
+        let mut part10 = Vec::with_capacity(256 + ds_buf.len());
         meta_obj.write_all(&mut part10).unwrap();
-        // Rebuild cleanly via cursor slice after DICM header + meta:
-        part10.truncate(0);
-        let mut meta_bytes = Vec::new();
-        meta_obj.write_all(&mut meta_bytes).unwrap();
-        part10.extend_from_slice(&meta_bytes);
         part10.extend_from_slice(&ds_buf);
         let obj = dicom_object::from_reader(std::io::Cursor::new(part10)).expect("decode ev ds");
         let res = parse_storage_commitment_event_dataset(&obj, STGCMT_EVENT_SUCCESS)
