@@ -490,9 +490,27 @@ struct SpoolState {
     history_order: VecDeque<String>,
     recent_assemblies: VecDeque<SpoolRecentAssembly>,
     recent_summaries: VecDeque<AssembledStudySummary>,
+    committed_sops: HashMap<String, String>,
+    committed_sop_order: VecDeque<String>,
 }
 
 impl SpoolState {
+    fn record_committed_sop(&mut self, sop_uid: String, sop_class_uid: String, max_sops: usize) {
+        if !self.committed_sops.contains_key(&sop_uid) {
+            self.committed_sop_order.push_back(sop_uid.clone());
+        }
+        self.committed_sops.insert(sop_uid, sop_class_uid);
+        if max_sops > 0 {
+            while self.committed_sops.len() > max_sops {
+                if let Some(oldest) = self.committed_sop_order.pop_front() {
+                    self.committed_sops.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
     fn record_assembled_history(
         &mut self,
         study_uid_sha256: String,
@@ -1132,6 +1150,27 @@ impl StudySpooler {
         Ok((total_objects, total_bytes))
     }
 
+    /// Returns `sop_instance_uid -> sop_class_uid` for requested SOPs that are durably
+    /// persisted in either the WAL spooler's pending batches or completed staged batches.
+    pub async fn find_durable_sops(&self, sop_instance_uids: &[String]) -> HashMap<String, String> {
+        let st = self.state.lock().await;
+        let mut found = HashMap::new();
+        for raw in sop_instance_uids {
+            let uid = raw.trim();
+            if uid.is_empty() || found.contains_key(uid) {
+                continue;
+            }
+            if let Some(cls) = st.committed_sops.get(uid) {
+                found.insert(uid.to_string(), cls.clone());
+                continue;
+            }
+            if let Some(sop) = st.pending.values().find_map(|study| study.sops.get(uid)) {
+                found.insert(uid.to_string(), sop.sop_class_uid.clone());
+            }
+        }
+        found
+    }
+
     /// Loads a persisted `StudyManifest` by raw `StudyInstanceUID` or 64-hex `study_uid_sha256`.
     pub async fn load_staged_manifest(
         &self,
@@ -1716,6 +1755,7 @@ impl StudySpooler {
         let mut calling_aes = BTreeSet::new();
         let mut called_aes = BTreeSet::new();
         let mut staged_paths_by_series: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut staged_sop_pairs: Vec<(String, String)> = Vec::new();
 
         for sop in batch.sops.values() {
             series_uids.insert(sop.series_uid.clone());
@@ -1730,6 +1770,7 @@ impl StudySpooler {
                     .entry(sop.series_uid.clone())
                     .or_default()
                     .push(sop.rel_staged_path.clone());
+                staged_sop_pairs.push((sop.sop_instance_uid.clone(), sop.sop_class_uid.clone()));
             }
         }
 
@@ -1954,6 +1995,10 @@ impl StudySpooler {
                 },
                 self.config.max_history_entries,
             );
+            let max_committed_sops = self.config.max_history_entries.saturating_mul(256);
+            for (sop_uid, sop_class_uid) in staged_sop_pairs {
+                st.record_committed_sop(sop_uid, sop_class_uid, max_committed_sops);
+            }
         }
 
         for path in consumed_inflight_paths {
@@ -2863,6 +2908,60 @@ mod tests {
 
         let rendered_metrics = metrics.render_prometheus(None);
         assert!(rendered_metrics.contains("tomo_spool_staging_uploads_total{outcome=\"success\"} 2"));
+
+        spooler.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn find_durable_sops_covers_pending_wal_and_flushed_staging_batches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sop_class = "1.2.840.10008.5.1.4.1.1.2".to_string();
+        let sop_uid = "1.2.3.701.1.1".to_string();
+        let p10 = make_part10("1.2.3.701", "1.2.3.701.1", &sop_uid, 8, true);
+
+        let spooler = StudySpooler::open(
+            SpoolConfig {
+                spool_dir: dir.path().join("spool"),
+                ingest_mode: IngestMode::Staging,
+                grace_ms: 60_000,
+                idle_debounce_ms: 60_000,
+                max_study_wait_ms: 120_000,
+                scan_interval_ms: 50,
+                ..SpoolConfig::default()
+            },
+            None,
+            None,
+            None,
+        )
+        .expect("open spooler");
+
+        spooler
+            .accept_sop(SopEnvelope {
+                sop_class_uid: sop_class.clone(),
+                sop_instance_uid: sop_uid.clone(),
+                transfer_syntax_uid: uids::EXPLICIT_VR_LITTLE_ENDIAN.to_string(),
+                study_instance_uid: None,
+                series_instance_uid: None,
+                calling_ae: Some("CT_01".to_string()),
+                called_ae: Some("TOMO".to_string()),
+                association_id: Some(1),
+                payload: SpoolPayload::Part10Bytes(p10),
+            })
+            .await
+            .expect("accept");
+
+        let query = vec![sop_uid.clone(), "1.2.3.701.9.9".to_string()];
+        // While pending in WAL.
+        let pending_found = spooler.find_durable_sops(&query).await;
+        assert_eq!(pending_found.get(&sop_uid), Some(&sop_class));
+        assert!(!pending_found.contains_key("1.2.3.701.9.9"));
+
+        // After flushing in Staging mode.
+        let flushed = spooler.flush_all().await.expect("flush");
+        assert_eq!(flushed.len(), 1);
+        let flushed_found = spooler.find_durable_sops(&query).await;
+        assert_eq!(flushed_found.get(&sop_uid), Some(&sop_class));
+        assert!(!flushed_found.contains_key("1.2.3.701.9.9"));
 
         spooler.shutdown().await.expect("shutdown");
     }

@@ -14959,3 +14959,453 @@ async fn read_only_replica_blocks_writes_on_http_and_grpc() {
     let _ = tx.send(true);
     let _ = server.await;
 }
+
+#[tokio::test]
+async fn dimse_storage_commitment_same_association_and_mixed_failures() {
+    use axum::extract::State;
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::Mutex;
+    use tokio::net::TcpListener;
+    use tomo::dimse::{
+        send_storage_commitment, serve_dimse_scp_with_audit_and_shutdown, DimseConfig,
+        StorageCommitmentSopRef, STGCMT_EVENT_FAILURES, STGCMT_EVENT_SUCCESS,
+        STGCMT_FAILURE_CLASS_INSTANCE_CONFLICT, STGCMT_FAILURE_NO_SUCH_OBJECT,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path().join("lake")));
+    let metrics = Arc::new(AppMetrics::new());
+    let audit = Arc::new(tomo::audit::AuditSink::noop());
+
+    // Start local webhook sink to verify zero-PHI storage.committed payloads.
+    let events: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let wh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wh_addr = wh_listener.local_addr().unwrap();
+    let wh_app = Router::new()
+        .route(
+            "/hook",
+            post(
+                |State(ev): State<Arc<Mutex<Vec<serde_json::Value>>>>,
+                 axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    ev.lock().unwrap().push(body);
+                    StatusCode::OK
+                },
+            ),
+        )
+        .with_state(Arc::clone(&events));
+    let wh_task = tokio::spawn(async move {
+        let _ = axum::serve(wh_listener, wh_app).await;
+    });
+
+    let webhooks = Arc::new(tomo::webhooks::WebhookDispatcher::new(
+        vec![tomo::webhooks::WebhookTargetConfig {
+            id: "stgcmt-wh".to_string(),
+            url: format!("http://{wh_addr}/hook"),
+            secret: None,
+            events: vec!["storage.committed".to_string()],
+            max_retries: 1,
+            timeout_ms: 2_000,
+        }],
+        Arc::clone(&metrics),
+    ));
+
+    // Ingest 2 real CT slices into Lance.
+    let phantom_dir = tmp.path().join("phantoms");
+    let files = tomo::phantom::generate_phantom_dicom_files(&phantom_dir).unwrap();
+    let raw_bytes: Vec<bytes::Bytes> = files
+        .iter()
+        .take(2)
+        .map(|p| bytes::Bytes::from(std::fs::read(p).unwrap()))
+        .collect();
+    let parsed = tomo::dicom_ingest::parse_dicom_instances_with_deid(&raw_bytes, None).unwrap();
+    let valid_refs: Vec<StorageCommitmentSopRef> = parsed
+        .iter()
+        .flat_map(|s| {
+            s.frames.iter().map(|f| StorageCommitmentSopRef {
+                sop_class_uid: f.sop_class_uid.clone(),
+                sop_instance_uid: f.sop_instance_uid.clone(),
+            })
+        })
+        .collect();
+    assert_eq!(valid_refs.len(), 2);
+    store.ingest(&parsed).await.unwrap();
+
+    let dimse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dimse_addr = dimse_listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let dimse_cfg = DimseConfig {
+        ae_title: "TOMO".to_string(),
+        webhooks: Some(Arc::clone(&webhooks)),
+        ..DimseConfig::default()
+    };
+    let scp_store = Arc::clone(&store);
+    let scp_metrics = Arc::clone(&metrics);
+    let scp_audit = Arc::clone(&audit);
+    let scp_task = tokio::spawn(async move {
+        let _ = serve_dimse_scp_with_audit_and_shutdown(
+            dimse_listener,
+            scp_store,
+            dimse_cfg,
+            scp_metrics,
+            scp_audit,
+            shutdown_rx,
+        )
+        .await;
+    });
+
+    // 1. Mixed request: 2 valid + 1 missing (0x0112) + 1 class/instance conflict (0x0119).
+    let tx_mixed = "2.25.100000000000000001";
+    let mut mixed_refs = valid_refs.clone();
+    mixed_refs.push(StorageCommitmentSopRef {
+        sop_class_uid: valid_refs[0].sop_class_uid.clone(),
+        sop_instance_uid: "1.2.3.999.missing".to_string(),
+    });
+    mixed_refs.push(StorageCommitmentSopRef {
+        sop_class_uid: "1.2.840.10008.5.1.4.1.1.4".to_string(), // MR instead of CT
+        sop_instance_uid: valid_refs[0].sop_instance_uid.clone(),
+    });
+    let res_mixed = send_storage_commitment(dimse_addr, "SCU_SAME", "TOMO", tx_mixed, &mixed_refs)
+        .await
+        .expect("mixed storage commitment");
+    assert_eq!(res_mixed.transaction_uid, tx_mixed);
+    assert_eq!(res_mixed.event_type_id, STGCMT_EVENT_FAILURES);
+    assert_eq!(res_mixed.committed.len(), 2);
+    assert_eq!(res_mixed.failed.len(), 2);
+    let reasons: std::collections::BTreeSet<u16> =
+        res_mixed.failed.iter().map(|f| f.failure_reason).collect();
+    assert!(reasons.contains(&STGCMT_FAILURE_NO_SUCH_OBJECT));
+    assert!(reasons.contains(&STGCMT_FAILURE_CLASS_INSTANCE_CONFLICT));
+
+    // 2. All-valid request -> EventTypeID 1.
+    let tx_ok = "2.25.100000000000000002";
+    let res_ok = send_storage_commitment(dimse_addr, "SCU_SAME", "TOMO", tx_ok, &valid_refs)
+        .await
+        .expect("valid storage commitment");
+    assert_eq!(res_ok.transaction_uid, tx_ok);
+    assert_eq!(res_ok.event_type_id, STGCMT_EVENT_SUCCESS);
+    assert_eq!(res_ok.committed.len(), 2);
+    assert!(res_ok.failed.is_empty());
+
+    // Wait briefly for async webhook deliveries.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if events.lock().unwrap().len() >= 2 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for storage.committed webhooks");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let captured = events.lock().unwrap().clone();
+    assert_eq!(captured.len(), 2);
+    for ev in &captured {
+        assert_eq!(ev["event"], "storage.committed");
+        assert_eq!(ev["data"]["delivery_mode"], "same_association");
+        let serialized = ev.to_string();
+        assert!(!serialized.contains(tx_mixed));
+        assert!(!serialized.contains(tx_ok));
+        assert!(!serialized.contains(&valid_refs[0].sop_instance_uid));
+    }
+
+    let prom = metrics.render_prometheus(None);
+    assert!(prom.contains("tomo_dimse_commands_total{command=\"n_action\",outcome=\"success\"} 2"));
+    assert!(prom.contains("tomo_dimse_commands_total{command=\"n_event_report\",outcome=\"success\"} 2"));
+
+    let _ = shutdown_tx.send(true);
+    let _ = scp_task.await;
+    wh_task.abort();
+}
+
+#[tokio::test]
+async fn dimse_storage_commitment_reverse_association_callback_and_staging_spooler() {
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+    use tomo::dimse::{
+        build_storage_commitment_action_dataset, encode_associate_ac, encode_dimse_command,
+        parse_associate_rq, parse_dimse_command, parse_storage_commitment_event_dataset,
+        read_pdu, send_c_store_part10_batch, serve_dimse_scp_with_audit_and_shutdown, write_pdu,
+        AcceptedContext, AssociateAc, DimseCommand, DimseConfig, ProposedContext, RoleSelection,
+        StorageCommitmentSopRef, APPLICATION_CONTEXT_UID, CMD_N_ACTION_RQ, CMD_N_ACTION_RSP,
+        CMD_N_EVENT_REPORT_RQ, CMD_N_EVENT_REPORT_RSP, DIMSE_DATASET_PRESENT, DIMSE_NO_DATASET,
+        DIMSE_STATUS_SUCCESS, IMPL_CLASS_UID, IMPL_VERSION_NAME, PDU_ASSOCIATE_AC,
+        PDU_ASSOCIATE_RQ, PDU_P_DATA_TF, PDU_RELEASE_RP, PDU_RELEASE_RQ, STGCMT_ACTION_REQUEST,
+        STGCMT_EVENT_SUCCESS, STORAGE_COMMITMENT_PUSH_MODEL_SOP_CLASS_UID,
+        STORAGE_COMMITMENT_PUSH_MODEL_SOP_INSTANCE_UID,
+    };
+    use tomo::spool::{IngestMode, SpoolConfig, StudySpooler};
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path().join("empty-lake")));
+    let metrics = Arc::new(AppMetrics::new());
+    let audit = Arc::new(tomo::audit::AuditSink::noop());
+
+    // Start reverse-association callback SCP listener acting as Storage Commitment SCU.
+    let cb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cb_addr = cb_listener.local_addr().unwrap();
+    let (cb_tx, cb_rx) = oneshot::channel();
+    let cb_task = tokio::spawn(async move {
+        let (mut sock, _) = cb_listener.accept().await.expect("accept reverse assoc");
+        let pdu = read_pdu(&mut sock, 65_536 + 128).await.expect("read assoc rq");
+        assert_eq!(pdu.pdu_type, PDU_ASSOCIATE_RQ);
+        let rq = parse_associate_rq(&pdu.payload).expect("parse assoc rq");
+        assert_eq!(rq.role_selections.len(), 1);
+        assert_eq!(rq.role_selections[0].scu_role, 0);
+        assert_eq!(rq.role_selections[0].scp_role, 1);
+
+        let ac = AssociateAc {
+            protocol_version: 1,
+            called_ae: rq.called_ae,
+            calling_ae: rq.calling_ae,
+            application_context: APPLICATION_CONTEXT_UID.to_string(),
+            presentation_contexts: vec![AcceptedContext {
+                id: rq.presentation_contexts[0].id,
+                result: 0,
+                transfer_syntax: Some("1.2.840.10008.1.2.1".to_string()),
+            }],
+            max_pdu_length: 65_536,
+            impl_class_uid: Some(IMPL_CLASS_UID.to_string()),
+            impl_version_name: Some(IMPL_VERSION_NAME.to_string()),
+            role_selections: rq.role_selections,
+        };
+        write_pdu(&mut sock, PDU_ASSOCIATE_AC, &encode_associate_ac(&ac).unwrap())
+            .await
+            .expect("send assoc ac");
+
+        // Read P-DATA-TF fragments for N-EVENT-REPORT-RQ command + dataset.
+        let mut cmd_buf = Vec::new();
+        let mut ds_buf = Vec::new();
+        let mut cmd_done = false;
+        let mut ds_done = false;
+        let mut pc_id = 1u8;
+        while !(cmd_done && ds_done) {
+            let pdu = read_pdu(&mut sock, 65_536 + 128).await.expect("read pdata");
+            assert_eq!(pdu.pdu_type, PDU_P_DATA_TF);
+            let mut pos = 0usize;
+            while pos + 6 <= pdu.payload.len() {
+                let item_len = u32::from_be_bytes([
+                    pdu.payload[pos],
+                    pdu.payload[pos + 1],
+                    pdu.payload[pos + 2],
+                    pdu.payload[pos + 3],
+                ]) as usize;
+                pc_id = pdu.payload[pos + 4];
+                let hdr = pdu.payload[pos + 5];
+                let data = &pdu.payload[pos + 6..pos + 4 + item_len];
+                if (hdr & 0x01) != 0 {
+                    cmd_buf.extend_from_slice(data);
+                    if (hdr & 0x02) != 0 {
+                        cmd_done = true;
+                    }
+                } else {
+                    ds_buf.extend_from_slice(data);
+                    if (hdr & 0x02) != 0 {
+                        ds_done = true;
+                    }
+                }
+                pos += 4 + item_len;
+            }
+        }
+        let ev_cmd = parse_dimse_command(&cmd_buf).expect("parse N-EVENT-REPORT-RQ");
+        assert_eq!(ev_cmd.command_field, CMD_N_EVENT_REPORT_RQ);
+        assert_eq!(ev_cmd.event_type_id, Some(STGCMT_EVENT_SUCCESS));
+
+        // Parse dataset using Explicit VR Little Endian Part-10 wrapper.
+        let meta = dicom_object::FileMetaTableBuilder::new()
+            .transfer_syntax("1.2.840.10008.1.2.1")
+            .media_storage_sop_class_uid(STORAGE_COMMITMENT_PUSH_MODEL_SOP_CLASS_UID)
+            .media_storage_sop_instance_uid(STORAGE_COMMITMENT_PUSH_MODEL_SOP_INSTANCE_UID)
+            .build()
+            .unwrap();
+        let meta_obj = dicom_object::FileDicomObject::new_empty_with_meta(meta);
+        let mut part10 = Vec::with_capacity(256 + ds_buf.len());
+        meta_obj.write_all(&mut part10).unwrap();
+        part10.extend_from_slice(&ds_buf);
+        let obj = dicom_object::from_reader(std::io::Cursor::new(part10)).expect("decode ev ds");
+        let res = parse_storage_commitment_event_dataset(&obj, STGCMT_EVENT_SUCCESS)
+            .expect("parse event dataset");
+
+        // Reply N-EVENT-REPORT-RSP (0x0000).
+        let rsp = DimseCommand {
+            affected_sop_class_uid: STORAGE_COMMITMENT_PUSH_MODEL_SOP_CLASS_UID.to_string(),
+            command_field: CMD_N_EVENT_REPORT_RSP,
+            message_id_being_responded_to: ev_cmd.message_id,
+            data_set_type: DIMSE_NO_DATASET,
+            status: Some(DIMSE_STATUS_SUCCESS),
+            affected_sop_instance_uid: Some(
+                STORAGE_COMMITMENT_PUSH_MODEL_SOP_INSTANCE_UID.to_string(),
+            ),
+            event_type_id: Some(STGCMT_EVENT_SUCCESS),
+            ..DimseCommand::default()
+        };
+        let rsp_bytes = encode_dimse_command(&rsp);
+        let mut pdv = Vec::with_capacity(6 + rsp_bytes.len());
+        pdv.extend_from_slice(&((2 + rsp_bytes.len()) as u32).to_be_bytes());
+        pdv.push(pc_id);
+        pdv.push(0x03);
+        pdv.extend_from_slice(&rsp_bytes);
+        write_pdu(&mut sock, PDU_P_DATA_TF, &pdv).await.unwrap();
+
+        let rel = read_pdu(&mut sock, 1024).await.unwrap();
+        assert_eq!(rel.pdu_type, PDU_RELEASE_RQ);
+        write_pdu(&mut sock, PDU_RELEASE_RP, &[0u8; 4]).await.unwrap();
+        let _ = cb_tx.send(res);
+    });
+
+    // Run Tomo DIMSE SCP in Staging mode (no Lance write!) with CALLBACK_SCU registered.
+    let spooler = StudySpooler::open(
+        SpoolConfig {
+            spool_dir: tmp.path().join("spool"),
+            ingest_mode: IngestMode::Staging,
+            grace_ms: 60_000,
+            idle_debounce_ms: 60_000,
+            max_study_wait_ms: 120_000,
+            scan_interval_ms: 50,
+            ..SpoolConfig::default()
+        },
+        None,
+        None,
+        Some(Arc::clone(&metrics)),
+    )
+    .unwrap();
+
+    let mut move_destinations = std::collections::BTreeMap::new();
+    move_destinations.insert("CALLBACK_SCU".to_string(), cb_addr.to_string());
+
+    let dimse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dimse_addr = dimse_listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let dimse_cfg = DimseConfig {
+        ae_title: "TOMO".to_string(),
+        ingest_mode: IngestMode::Staging,
+        spooler: Some(Arc::clone(&spooler)),
+        move_destinations,
+        ..DimseConfig::default()
+    };
+    let scp_store = Arc::clone(&store);
+    let scp_metrics = Arc::clone(&metrics);
+    let scp_audit = Arc::clone(&audit);
+    let scp_task = tokio::spawn(async move {
+        let _ = serve_dimse_scp_with_audit_and_shutdown(
+            dimse_listener,
+            scp_store,
+            dimse_cfg,
+            scp_metrics,
+            scp_audit,
+            shutdown_rx,
+        )
+        .await;
+    });
+
+    // Generate 1 CT SOP, C-STORE it into Staging spooler.
+    let phantom_dir = tmp.path().join("phantoms");
+    let files = tomo::phantom::generate_phantom_dicom_files(&phantom_dir).unwrap();
+    let first_bytes = std::fs::read(&files[0]).unwrap();
+    let parsed = tomo::dicom_ingest::parse_dicom_instances_with_deid(
+        &[bytes::Bytes::from(first_bytes.clone())],
+        None,
+    )
+    .unwrap();
+    let sop_ref = StorageCommitmentSopRef {
+        sop_class_uid: parsed[0].frames[0].sop_class_uid.clone(),
+        sop_instance_uid: parsed[0].frames[0].sop_instance_uid.clone(),
+    };
+    send_c_store_part10_batch(dimse_addr, "CALLBACK_SCU", "TOMO", &[first_bytes.as_slice()])
+        .await
+        .expect("C-STORE into staging spooler");
+
+    // Open association from CALLBACK_SCU, send N-ACTION-RQ, expect immediate N-ACTION-RSP, release.
+    let mut sock = tokio::net::TcpStream::connect(dimse_addr).await.unwrap();
+    let rq = tomo::dimse::AssociateRq {
+        protocol_version: 1,
+        called_ae: "TOMO".to_string(),
+        calling_ae: "CALLBACK_SCU".to_string(),
+        application_context: APPLICATION_CONTEXT_UID.to_string(),
+        presentation_contexts: vec![ProposedContext {
+            id: 1,
+            abstract_syntax: STORAGE_COMMITMENT_PUSH_MODEL_SOP_CLASS_UID.to_string(),
+            transfer_syntaxes: vec!["1.2.840.10008.1.2.1".to_string()],
+        }],
+        max_pdu_length: 65_536,
+        impl_class_uid: Some(IMPL_CLASS_UID.to_string()),
+        impl_version_name: Some(IMPL_VERSION_NAME.to_string()),
+        role_selections: vec![RoleSelection {
+            sop_class_uid: STORAGE_COMMITMENT_PUSH_MODEL_SOP_CLASS_UID.to_string(),
+            scu_role: 1,
+            scp_role: 0,
+        }],
+    };
+    write_pdu(
+        &mut sock,
+        PDU_ASSOCIATE_RQ,
+        &tomo::dimse::encode_associate_rq(&rq).unwrap(),
+    )
+    .await
+    .unwrap();
+    let ac_pdu = read_pdu(&mut sock, 65_536 + 128).await.unwrap();
+    assert_eq!(ac_pdu.pdu_type, PDU_ASSOCIATE_AC);
+
+    let tx_uid = "2.25.300000000000000003";
+    let action_ds = build_storage_commitment_action_dataset(tx_uid, std::slice::from_ref(&sop_ref));
+    let mut ds_bytes = Vec::new();
+    action_ds
+        .with_meta(
+            dicom_object::FileMetaTableBuilder::new()
+                .transfer_syntax("1.2.840.10008.1.2.1")
+                .media_storage_sop_class_uid(STORAGE_COMMITMENT_PUSH_MODEL_SOP_CLASS_UID)
+                .media_storage_sop_instance_uid(STORAGE_COMMITMENT_PUSH_MODEL_SOP_INSTANCE_UID),
+        )
+        .unwrap()
+        .write_dataset(&mut ds_bytes)
+        .unwrap();
+    let action_cmd = DimseCommand {
+        affected_sop_class_uid: String::new(),
+        requested_sop_class_uid: Some(STORAGE_COMMITMENT_PUSH_MODEL_SOP_CLASS_UID.to_string()),
+        command_field: CMD_N_ACTION_RQ,
+        message_id: Some(1),
+        data_set_type: DIMSE_DATASET_PRESENT,
+        requested_sop_instance_uid: Some(
+            STORAGE_COMMITMENT_PUSH_MODEL_SOP_INSTANCE_UID.to_string(),
+        ),
+        action_type_id: Some(STGCMT_ACTION_REQUEST),
+        ..DimseCommand::default()
+    };
+    let cmd_bytes = encode_dimse_command(&action_cmd);
+    let mut cmd_pdv = Vec::with_capacity(6 + cmd_bytes.len());
+    cmd_pdv.extend_from_slice(&((2 + cmd_bytes.len()) as u32).to_be_bytes());
+    cmd_pdv.push(1);
+    cmd_pdv.push(0x03);
+    cmd_pdv.extend_from_slice(&cmd_bytes);
+    write_pdu(&mut sock, PDU_P_DATA_TF, &cmd_pdv).await.unwrap();
+
+    let mut ds_pdv = Vec::with_capacity(6 + ds_bytes.len());
+    ds_pdv.extend_from_slice(&((2 + ds_bytes.len()) as u32).to_be_bytes());
+    ds_pdv.push(1);
+    ds_pdv.push(0x02);
+    ds_pdv.extend_from_slice(&ds_bytes);
+    write_pdu(&mut sock, PDU_P_DATA_TF, &ds_pdv).await.unwrap();
+
+    let rsp_pdu = read_pdu(&mut sock, 65_536 + 128).await.unwrap();
+    assert_eq!(rsp_pdu.pdu_type, PDU_P_DATA_TF);
+    let rsp_cmd = parse_dimse_command(&rsp_pdu.payload[6..]).unwrap();
+    assert_eq!(rsp_cmd.command_field, CMD_N_ACTION_RSP);
+    assert_eq!(rsp_cmd.status, Some(DIMSE_STATUS_SUCCESS));
+
+    write_pdu(&mut sock, PDU_RELEASE_RQ, &[0u8; 4]).await.unwrap();
+    let _ = read_pdu(&mut sock, 1024).await;
+
+    // Reverse association callback must arrive and commit the SOP staged in the WAL spooler.
+    let cb_result = tokio::time::timeout(std::time::Duration::from_secs(5), cb_rx)
+        .await
+        .expect("reverse callback timeout")
+        .expect("reverse callback result");
+    assert_eq!(cb_result.transaction_uid, tx_uid);
+    assert_eq!(cb_result.event_type_id, STGCMT_EVENT_SUCCESS);
+    assert_eq!(cb_result.committed, vec![sop_ref]);
+    assert!(cb_result.failed.is_empty());
+
+    let _ = cb_task.await;
+    let _ = shutdown_tx.send(true);
+    let _ = scp_task.await;
+    spooler.shutdown().await.unwrap();
+}

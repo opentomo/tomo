@@ -28,7 +28,7 @@
 
 ## 2. Networking Overview & Association Policies
 
-Tomo provides a pure-Rust asynchronous DICOM Upper Layer (`PS3.8`) and `DIMSE-C` (`PS3.7`) implementation operating as both **SCP** and **SCU**, alongside a **PS3.18 DICOMweb** HTTP/HTTPS server, an **HL7 FHIR R4** bridge, and a **gRPC/Protobuf** control and event plane.
+Tomo provides a pure-Rust asynchronous DICOM Upper Layer (`PS3.8`), `DIMSE-C` (`PS3.7`), and `DIMSE-N` (Storage Commitment Push Model) implementation operating as both **SCP** and **SCU**, alongside a **PS3.18 DICOMweb** HTTP/HTTPS server, an **HL7 FHIR R4** bridge, and a **gRPC/Protobuf** control and event plane.
 
 ### 2.1 AE Title & Allowlist Semantics
 
@@ -64,6 +64,14 @@ Tomo provides a pure-Rust asynchronous DICOM Upper Layer (`PS3.8`) and `DIMSE-C`
 | Study Root Q/R Information Model — `MOVE` | SCP / SCU | `STUDY_ROOT_QR_MOVE_UID` | `1.2.840.10008.5.1.4.1.2.2.2` |
 | Study Root Q/R Information Model — `GET` | SCP / SCU | `STUDY_ROOT_QR_GET_UID` | `1.2.840.10008.5.1.4.1.2.2.3` |
 | Modality Worklist Information Model — `FIND` | SCU | `MODALITY_WORKLIST_FIND_UID` | `1.2.840.10008.5.1.4.31` |
+| Storage Commitment Push Model (`N-ACTION` / `N-EVENT-REPORT`) | SCP / SCU | `STORAGE_COMMITMENT_PUSH_MODEL_SOP_CLASS_UID` | `1.2.840.10008.1.20.1` |
+
+#### Storage Commitment Push Model (`1.2.840.10008.1.20.1`)
+
+- Accepts `N-ACTION-RQ` (Action Type ID `1`) with `TransactionUID (0008,1195)` and `ReferencedSOPSequence (0008,1199)` and replies immediately with `N-ACTION-RSP` (`0x0000`).
+- Verifies durability across both `DicomLanceStore` (`dicom_frames.lance`) and `StudySpooler` (pending WAL batches and completed `IngestMode::Staging` batches), reporting `0x0112` (No such object instance) or `0x0119` (Class/Instance conflict) in `FailedSOPSequence (0008,1198)`.
+- Delivers `N-EVENT-REPORT-RQ` (Event Type ID `1` all committed, `2` failures present) via **reverse association** (PS3.4 J.3.3.1.1, `RoleSelection` `scu_role=0, scp_role=1`) when the calling AE is registered in `DIMSE_MOVE_DESTINATIONS` or Gateway Peers, or on the **same association** (PS3.4 J.3.3.1.2) otherwise.
+- Emits zero-PHI `dimse_command` audit entries, Prometheus counters (`command="n_action"` / `"n_event_report"`), and `storage.committed` webhook events.
 
 ### 3.2 Storage SOP Classes (`DEFAULT_C_GET_STORAGE_SOP_CLASSES`)
 
