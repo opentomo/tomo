@@ -4,6 +4,27 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.27.0] - 2026-12-30
+
+### Added
+- **gRPC Gateway Production Hardening & Web Console (`#56`)**:
+  - Added async OIDC/JWKS + RBAC + tenant-claim authentication parity on gRPC (`src/grpc.rs`) alongside TLS/mTLS (`--gateway-grpc-tls-cert`, `--gateway-grpc-tls-key`, `--gateway-grpc-tls-client-ca` / `GATEWAY_GRPC_TLS_*`) with ALPN `h2`.
+  - Added standard `grpc.health.v1.Health` service (`proto/grpc/health/v1/health.proto`) and resumable `WatchAssembledStudies` streaming with `since_assembled_at_micros` replay buffer (`src/spool.rs`, `src/grpc.rs`).
+  - Added outbound SSRF protection (`--block-private-outbound` / `BLOCK_PRIVATE_OUTBOUND`, `src/webhooks.rs`), scoped HTTP body limits (`8 MiB` JSON/control-plane default vs `512 MiB` binary ingest), and an unauthenticated `GET /readyz` readiness probe (`src/api.rs`, `src/openapi.rs`).
+  - Updated `Dockerfile`, Helm chart (`deploy/helm/tomo/`), CI, and docs with gRPC/TLS/readiness/security wiring.
+  - Added Gateway Web Console panels for Calling-AE allowlist management, per-peer egress policies, outbound writeback queue monitoring + dead-letter retry, and MWL `C-FIND` queries (`web/`).
+- **Operational Resilience (`#57`)**:
+  - Persisted runtime webhook targets atomically (`0o600` on Unix) to `<data_dir>/webhooks.json` with `tomo doctor` validation (`src/webhooks.rs`, `src/cli.rs`).
+  - Added `O(1)`-memory streaming audit hash-chain verification and optional `--audit-max-bytes` / `AUDIT_MAX_BYTES` log rotation linked via `audit_log_rotated` genesis checkpoints (`src/audit.rs`, `src/cli.rs`, Helm).
+  - Added zero-downtime TLS/mTLS certificate hot-reload (`ReloadableTlsAcceptor`) for both DIMSE SCP (`src/dimse.rs`) and gRPC (`src/grpc.rs`).
+- **Horizontal Read-Replica Scaling & Restart-Safe Outbound Auth (`#58`)**:
+  - Added Lance dataset handle cache TTL refresh (`--dataset-cache-ttl-ms` / `DATASET_CACHE_TTL_MS`, `src/store.rs`).
+  - Added `--read-only` / `READ_ONLY` replica mode blocking HTTP (`403 Forbidden`) and gRPC (`FailedPrecondition`) writes, surfacing `read_only` on `/api/stats`, and enabling multi-replica `RollingUpdate` deployments in Helm (`readOnlyReplica`).
+  - Added restart-safe env-based STOW-RS bearer token fallback (`STOW_BEARER_TOKEN_<NORMALIZED_AE>` then `STOW_DEFAULT_BEARER_TOKEN`) on queued retries without persisting secrets to disk (`src/outbound_queue.rs`).
+
+### Fixed
+- **Outbound Queue Metrics Race (`#58`)**: Updated Prometheus delivery and queue-depth metrics inside the queue lock before async payload directory cleanup so concurrent `/metrics` scrapes immediately reflect `delivered` state (`src/outbound_queue.rs`).
+
 ## [0.26.1] - 2026-12-23
 
 ### Added
