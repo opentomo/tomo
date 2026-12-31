@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ use crate::api::{
     run_prefetch_for_study_params, ApiError, AppState, PrefetchStudyParams,
 };
 use crate::auth::{authenticate_token, token_fingerprint, AuthContext, OidcAuthError, Role};
-use crate::dimse::{build_tls_acceptor_with_alpn, DimseTlsConfig};
+use crate::dimse::{DimseTlsConfig, ReloadableTlsAcceptor};
 use crate::egress::PeerEgressPolicy as DomainEgressPolicy;
 use crate::mwl::{build_mwl_cfind_dataset, query_mwl_peer, MwlQueryRequest};
 use crate::outbound_queue::{OutboundJobRecord, OutboundJobState, OutboundTransport};
@@ -1153,8 +1154,10 @@ pub async fn serve_gateway_grpc_with_tls(
         .add_service(HealthServer::new(health_svc));
 
     if let Some(tls_cfg) = tls {
-        let acceptor = build_tls_acceptor_with_alpn(&tls_cfg, vec![b"h2".to_vec()])
-            .map_err(|e| format!("failed configuring gRPC TLS acceptor: {e}"))?;
+        let reloader = Arc::new(
+            ReloadableTlsAcceptor::new(tls_cfg, vec![b"h2".to_vec()])
+                .map_err(|e| format!("failed configuring gRPC TLS acceptor: {e}"))?,
+        );
         let listener = TcpListener::bind(addr).await?;
         let (conn_tx, conn_rx) = mpsc::channel::<Result<TlsGrpcStream, io::Error>>(128);
         let mut accept_shutdown = shutdown_rx.clone();
@@ -1169,7 +1172,7 @@ pub async fn serve_gateway_grpc_with_tls(
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((tcp, remote)) => {
-                                let acceptor_c = acceptor.clone();
+                                let acceptor_c = reloader.current();
                                 let tx_c = conn_tx.clone();
                                 tokio::spawn(async move {
                                     let handshake = tokio::time::timeout(

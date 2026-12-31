@@ -43,6 +43,7 @@ oidc:
 audit:
   enabled: true
   path: "/data/audit.ndjson"
+  maxBytes: 0
   stdoutJson: false
 
 otlp:

@@ -115,13 +115,14 @@ jobs:
           echo "$rendered_oidc" | grep -q 'EMBEDDER_API_KEY'
           ! echo "$rendered_oidc" | grep -qE 'name: API_TOKEN$'
           ! echo "$rendered_oidc" | grep -qE '^\s+API_TOKEN:'
-          rendered_gw=$(helm template tomo deploy/helm/tomo --set grpc.enabled=true --set grpc.tls.enabled=true --set grpc.tls.existingSecret=grpc-tls-secret --set grpc.tls.clientCaFile=ca.crt --set dimse.ingestMode=staging --set dimse.spool.dir=/data/spool --set dimse.spool.stagingUri=s3://bucket/staging --set security.blockPrivateOutbound=true)
+          rendered_gw=$(helm template tomo deploy/helm/tomo --set grpc.enabled=true --set grpc.tls.enabled=true --set grpc.tls.existingSecret=grpc-tls-secret --set grpc.tls.clientCaFile=ca.crt --set dimse.ingestMode=staging --set dimse.spool.dir=/data/spool --set dimse.spool.stagingUri=s3://bucket/staging --set security.blockPrivateOutbound=true --set audit.maxBytes=10485760)
           echo "$rendered_gw" | grep -q 'GATEWAY_GRPC_PORT'
           echo "$rendered_gw" | grep -q 'GATEWAY_GRPC_TLS_CERT'
           echo "$rendered_gw" | grep -q 'GATEWAY_GRPC_TLS_KEY'
           echo "$rendered_gw" | grep -q 'GATEWAY_GRPC_TLS_CLIENT_CA'
           echo "$rendered_gw" | grep -q 'STAGING_URI'
           echo "$rendered_gw" | grep -q 'BLOCK_PRIVATE_OUTBOUND'
+          echo "$rendered_gw" | grep -q 'AUDIT_MAX_BYTES'
           echo "$rendered_gw" | grep -q 'path: /readyz'
 
       - name: Validate Docker Compose (default, MinIO S3 profile, and OHIF v3 example)

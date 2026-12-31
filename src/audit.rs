@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -140,13 +140,22 @@ pub fn verify_audit_chain(entries: &[AuditEntry]) -> Result<(), String> {
     Ok(())
 }
 
-fn read_entries_from_file(path: &Path) -> Result<Vec<AuditEntry>, String> {
+/// Streams an audit NDJSON file line-by-line verifying sequence numbers and SHA-256 chaining
+/// in O(1) memory while retaining only the last `limit` entries.
+pub fn verify_and_tail_audit_file(
+    path: &Path,
+    limit: usize,
+) -> Result<(usize, Vec<AuditEntry>), String> {
     if !path.exists() {
-        return Ok(Vec::new());
+        return Ok((0, Vec::new()));
     }
     let file = File::open(path).map_err(|e| format!("failed opening audit log: {e}"))?;
     let reader = BufReader::new(file);
-    let mut entries = Vec::new();
+    let mut expected_prev = GENESIS_PREV_HASH.to_string();
+    let mut expected_seq = 1u64;
+    let mut total = 0usize;
+    let mut tail: VecDeque<AuditEntry> = VecDeque::with_capacity(limit.min(500));
+
     for (idx, line_res) in reader.lines().enumerate() {
         let line = line_res.map_err(|e| format!("failed reading audit line {}: {e}", idx + 1))?;
         let trimmed = line.trim();
@@ -155,27 +164,63 @@ fn read_entries_from_file(path: &Path) -> Result<Vec<AuditEntry>, String> {
         }
         let entry: AuditEntry = serde_json::from_str(trimmed)
             .map_err(|e| format!("invalid JSON on audit line {}: {e}", idx + 1))?;
-        entries.push(entry);
+        if entry.seq != expected_seq {
+            return Err(format!(
+                "sequence mismatch: expected seq {}, found {}",
+                expected_seq, entry.seq
+            ));
+        }
+        if entry.prev_hash != expected_prev {
+            return Err(format!(
+                "chain break at seq {}: expected prev_hash {}, found {}",
+                entry.seq, expected_prev, entry.prev_hash
+            ));
+        }
+        let expected_hash = compute_entry_hash(
+            entry.seq,
+            entry.timestamp_unix_ms,
+            &entry.event,
+            &entry.outcome,
+            entry.actor_role.as_deref(),
+            entry.actor_fingerprint.as_deref(),
+            &entry.details,
+            &entry.prev_hash,
+        );
+        if entry.entry_hash != expected_hash {
+            return Err(format!(
+                "hash mismatch at seq {}: expected {}, found {}",
+                entry.seq, expected_hash, entry.entry_hash
+            ));
+        }
+        expected_prev = entry.entry_hash.clone();
+        expected_seq += 1;
+        total += 1;
+        if limit > 0 {
+            if tail.len() == limit {
+                tail.pop_front();
+            }
+            tail.push_back(entry);
+        }
     }
-    Ok(entries)
+    Ok((total, tail.into_iter().collect()))
 }
 
 pub fn verify_audit_file(path: &Path) -> Result<usize, String> {
-    let entries = read_entries_from_file(path)?;
-    verify_audit_chain(&entries)?;
-    Ok(entries.len())
+    verify_and_tail_audit_file(path, 0).map(|(count, _)| count)
 }
 
 struct AuditFileState {
     writer: BufWriter<File>,
     next_seq: u64,
     prev_hash: String,
+    current_bytes: u64,
 }
 
 pub struct AuditSink {
     path: Option<PathBuf>,
     state: Option<Mutex<AuditFileState>>,
     stdout_json: bool,
+    max_bytes: Option<u64>,
 }
 
 fn is_redacted_phi_key(key: &str) -> bool {
@@ -276,6 +321,7 @@ impl AuditSink {
             path: None,
             state: None,
             stdout_json: false,
+            max_bytes: None,
         }
     }
 
@@ -284,11 +330,18 @@ impl AuditSink {
             path: None,
             state: None,
             stdout_json: true,
+            max_bytes: None,
         }
     }
 
     pub fn with_stdout_json(mut self, enabled: bool) -> Self {
         self.stdout_json = enabled;
+        self
+    }
+
+    /// Enables size-based audit log rotation when `max_bytes` is `Some(n)` with `n > 0`.
+    pub fn with_max_bytes(mut self, max_bytes: Option<u64>) -> Self {
+        self.max_bytes = max_bytes.filter(|&n| n > 0);
         self
     }
 
@@ -298,15 +351,14 @@ impl AuditSink {
             std::fs::create_dir_all(parent)?;
         }
 
-        let existing = read_entries_from_file(&path)
-            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
-        verify_audit_chain(&existing)
+        let (_, last_tail) = verify_and_tail_audit_file(&path, 1)
             .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
 
-        let (next_seq, prev_hash) = match existing.last() {
+        let (next_seq, prev_hash) = match last_tail.last() {
             Some(last) => (last.seq + 1, last.entry_hash.clone()),
             None => (1, GENESIS_PREV_HASH.to_string()),
         };
+        let current_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
 
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         Ok(Self {
@@ -315,8 +367,10 @@ impl AuditSink {
                 writer: BufWriter::new(file),
                 next_seq,
                 prev_hash,
+                current_bytes,
             })),
             stdout_json: false,
+            max_bytes: None,
         })
     }
 
@@ -356,6 +410,14 @@ impl AuditSink {
             return;
         };
 
+        if let (Some(max_bytes), Some(active_path)) = (self.max_bytes, &self.path) {
+            if guard.current_bytes >= max_bytes && guard.next_seq > 1 {
+                if let Err(err) = self.rotate_locked(&mut guard, active_path, now_ms) {
+                    tracing::error!(%err, event, "failed rotating audit log segment");
+                }
+            }
+        }
+
         let seq = guard.next_seq;
         let prev_hash = guard.prev_hash.clone();
         let actor_role = actor.map(|a| a.role.as_str().to_string());
@@ -391,6 +453,7 @@ impl AuditSink {
                     tracing::error!(%err, event, seq, "failed persisting durable audit entry");
                     return;
                 }
+                guard.current_bytes += (line.len() + 1) as u64;
                 guard.next_seq = seq + 1;
                 guard.prev_hash = entry_hash;
             }
@@ -398,6 +461,80 @@ impl AuditSink {
                 tracing::error!(%err, event, "failed serializing audit entry");
             }
         }
+    }
+
+    fn rotate_locked(
+        &self,
+        guard: &mut AuditFileState,
+        active_path: &Path,
+        now_ms: u64,
+    ) -> io::Result<()> {
+        guard.writer.flush()?;
+        let stem = active_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("audit");
+        let ext = active_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ndjson");
+        let parent = active_path.parent().unwrap_or_else(|| Path::new("."));
+
+        let mut archive_name = format!("{stem}.{now_ms}.{ext}");
+        let mut archive_path = parent.join(&archive_name);
+        let mut suffix = 1u32;
+        while archive_path.exists() {
+            archive_name = format!("{stem}.{now_ms}-{suffix}.{ext}");
+            archive_path = parent.join(&archive_name);
+            suffix += 1;
+        }
+
+        let prev_seq = guard.next_seq.saturating_sub(1);
+        let prev_tail_hash = guard.prev_hash.clone();
+        std::fs::rename(active_path, &archive_path)?;
+
+        let new_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(active_path)?;
+        guard.writer = BufWriter::new(new_file);
+        guard.next_seq = 1;
+        guard.prev_hash = GENESIS_PREV_HASH.to_string();
+        guard.current_bytes = 0;
+
+        let details = serde_json::json!({
+            "rotated_from_seq": prev_seq,
+            "rotated_from_hash": prev_tail_hash,
+            "archive_file": archive_name,
+        });
+        let checkpoint_hash = compute_entry_hash(
+            1,
+            now_ms,
+            "audit_log_rotated",
+            "ok",
+            None,
+            None,
+            &details,
+            GENESIS_PREV_HASH,
+        );
+        let checkpoint = AuditEntry {
+            seq: 1,
+            timestamp_unix_ms: now_ms,
+            event: "audit_log_rotated".to_string(),
+            outcome: "ok".to_string(),
+            actor_role: None,
+            actor_fingerprint: None,
+            details,
+            prev_hash: GENESIS_PREV_HASH.to_string(),
+            entry_hash: checkpoint_hash.clone(),
+        };
+        if let Ok(line) = serde_json::to_string(&checkpoint) {
+            writeln!(guard.writer, "{line}").and_then(|()| guard.writer.flush())?;
+            guard.current_bytes += (line.len() + 1) as u64;
+            guard.next_seq = 2;
+            guard.prev_hash = checkpoint_hash;
+        }
+        Ok(())
     }
 
     pub fn read_tail_and_verify(&self, limit: usize) -> AuditTailReport {
@@ -419,35 +556,24 @@ impl AuditSink {
             }
         }
 
-        let entries = match read_entries_from_file(path) {
-            Ok(list) => list,
-            Err(err) => {
-                return AuditTailReport {
-                    enabled: true,
-                    path: path_str,
-                    chain_valid: false,
-                    total_entries: 0,
-                    error: Some(err),
-                    entries: Vec::new(),
-                };
-            }
-        };
-
-        let total = entries.len();
-        let (chain_valid, error) = match verify_audit_chain(&entries) {
-            Ok(()) => (true, None),
-            Err(err) => (false, Some(err)),
-        };
-
         let capped = limit.clamp(1, 500);
-        let start = total.saturating_sub(capped);
-        AuditTailReport {
-            enabled: true,
-            path: path_str,
-            chain_valid,
-            total_entries: total,
-            error,
-            entries: entries[start..].to_vec(),
+        match verify_and_tail_audit_file(path, capped) {
+            Ok((total, entries)) => AuditTailReport {
+                enabled: true,
+                path: path_str,
+                chain_valid: true,
+                total_entries: total,
+                error: None,
+                entries,
+            },
+            Err(err) => AuditTailReport {
+                enabled: true,
+                path: path_str,
+                chain_valid: false,
+                total_entries: 0,
+                error: Some(err),
+                entries: Vec::new(),
+            },
         }
     }
 }
@@ -496,5 +622,58 @@ mod tests {
             .unwrap()
             .len()
             == 64);
+    }
+
+    #[test]
+    fn streaming_audit_verification_detects_tamper_and_rotation_links_segments() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("audit.ndjson");
+
+        // Trigger rotation with a small byte threshold (1 entry fits, second triggers rotation).
+        let sink = AuditSink::open(&path).unwrap().with_max_bytes(Some(250));
+        for i in 0..4 {
+            sink.record(
+                "test_event",
+                "ok",
+                None,
+                serde_json::json!({ "idx": i, "pad": "x".repeat(64) }),
+            );
+        }
+
+        // Archived segment(s) must exist and every segment must independently verify.
+        let mut rotated_files: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|d| d.path()))
+            .filter(|p| p != &path && p.extension().and_then(|s| s.to_str()) == Some("ndjson"))
+            .collect();
+        rotated_files.sort();
+        assert!(!rotated_files.is_empty(), "expected at least one rotated audit file");
+
+        for seg in &rotated_files {
+            verify_audit_file(seg).expect("archived audit segment must verify cleanly");
+        }
+        let active_report = sink.read_tail_and_verify(10);
+        assert!(active_report.chain_valid, "active segment must verify cleanly");
+        assert!(active_report
+            .entries
+            .iter()
+            .any(|e| e.event == "audit_log_rotated"));
+
+        // Verify the latest active rotation checkpoint links to an archived segment tail hash.
+        let first_active = &active_report.entries[0];
+        assert_eq!(first_active.event, "audit_log_rotated");
+        let archive_name = first_active.details["archive_file"].as_str().unwrap();
+        let archive_path = dir.path().join(archive_name);
+        let (_, archive_tail) = verify_and_tail_audit_file(&archive_path, 1).unwrap();
+        assert_eq!(
+            first_active.details["rotated_from_hash"].as_str().unwrap(),
+            archive_tail[0].entry_hash
+        );
+
+        // Tamper detection on streaming verification.
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let tampered = raw.replacen("audit_log_rotated", "audit_log_tamperd", 1);
+        std::fs::write(&path, tampered).unwrap();
+        assert!(verify_audit_file(&path).is_err());
     }
 }
