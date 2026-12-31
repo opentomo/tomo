@@ -1452,7 +1452,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("failed to initialize peer egress policy registry: {e}"))?,
     );
 
-    let server_config = ServerConfig {
+    let mut server_config = ServerConfig {
         api_token,
         read_tokens,
         annotate_tokens,
@@ -1482,6 +1482,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         ups_auto_enqueue,
         ups_auto_label,
         ups_worklist_path,
+        worklist: None,
         inference: crate::inference::InferenceConfig {
             remote_url: inference_url,
             remote_token: inference_token,
@@ -1518,6 +1519,16 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let store_arc = Arc::new(store);
     let metrics = Arc::new(AppMetrics::new());
+    let shared_worklist = Arc::new(
+        crate::ups::UpsWorklist::new(
+            server_config.ups_worklist_path.clone(),
+            server_config.ups_auto_enqueue,
+            server_config.ups_auto_label.clone(),
+            Arc::clone(&metrics),
+        )
+        .map_err(|e| format!("failed initializing shared UPS/MWL/MPPS worklist: {e}"))?,
+    );
+    server_config.worklist = Some(Arc::clone(&shared_worklist));
     let jobs = Arc::new(crate::jobs::JobManager::new());
     let audit = match &server_config.audit_log_path {
         Some(path) => Arc::new(
@@ -1614,6 +1625,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             ingest_mode,
             spooler: active_spooler.clone(),
             peer_registry: Some(Arc::clone(&peer_registry)),
+            worklist: Some(Arc::clone(&shared_worklist)),
             ..DimseConfig::default()
         };
         let d_audit = Arc::clone(&audit);

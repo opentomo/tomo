@@ -15409,3 +15409,306 @@ async fn dimse_storage_commitment_reverse_association_callback_and_staging_spool
     let _ = scp_task.await;
     spooler.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn dimse_ihe_swf_mwl_scp_and_mpps_n_create_n_set_sync_ups_worklist() {
+    use axum::extract::State;
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::Mutex;
+    use tokio::net::TcpListener;
+    use tomo::dimse::{
+        build_mpps_create_dataset, build_mpps_set_dataset, send_mpps_n_create, send_mpps_n_set,
+        send_mwl_find_to_destination, serve_dimse_scp_with_audit_and_shutdown, DimseConfig,
+    };
+    use tomo::mwl::{build_mwl_cfind_dataset, parse_mwl_cfind_response, MwlQueryRequest};
+    use tomo::ups::{MppsPerformedSeries, UpsWorklist};
+
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(tmp.path().join("lake")));
+    let metrics = Arc::new(AppMetrics::new());
+    let audit = Arc::new(tomo::audit::AuditSink::noop());
+    let jobs = Arc::new(tomo::jobs::JobManager::new());
+
+    // Local webhook sink verifying zero-PHI mpps.created and mpps.updated events.
+    let events: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let wh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wh_addr = wh_listener.local_addr().unwrap();
+    let wh_app = Router::new()
+        .route(
+            "/hook",
+            post(
+                |State(ev): State<Arc<Mutex<Vec<serde_json::Value>>>>,
+                 axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    ev.lock().unwrap().push(body);
+                    StatusCode::OK
+                },
+            ),
+        )
+        .with_state(Arc::clone(&events));
+    let wh_task = tokio::spawn(async move {
+        let _ = axum::serve(wh_listener, wh_app).await;
+    });
+    let webhooks = Arc::new(tomo::webhooks::WebhookDispatcher::new(
+        vec![tomo::webhooks::WebhookTargetConfig {
+            id: "mpps-wh".to_string(),
+            url: format!("http://{wh_addr}/hook"),
+            secret: None,
+            events: vec!["mpps.created".to_string(), "mpps.updated".to_string()],
+            max_retries: 1,
+            timeout_ms: 2_000,
+        }],
+        Arc::clone(&metrics),
+    ));
+
+    let shared_worklist = Arc::new(
+        UpsWorklist::new(
+            Some(tmp.path().join("ups_worklist.json")),
+            false,
+            "RAD_SWF".to_string(),
+            Arc::clone(&metrics),
+        )
+        .unwrap(),
+    );
+
+    let cfg = ServerConfig {
+        worklist: Some(Arc::clone(&shared_worklist)),
+        ..ServerConfig::default()
+    };
+    let app = tomo::api::build_router_with_gateway_services(
+        Arc::clone(&store),
+        None,
+        cfg,
+        Arc::clone(&metrics),
+        jobs,
+        Arc::clone(&audit),
+        Arc::clone(&webhooks),
+        None,
+    );
+
+    // 1. Seed two scheduled workitems (CT + MR) over HTTP.
+    let ct_study = "1.2.826.0.1.3680043.10.5432.77001";
+    let mr_study = "1.2.826.0.1.3680043.10.5432.77002";
+    let ct_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/workitems")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "workitem_uid": "2.25.77001",
+                        "study_instance_uid": ct_study,
+                        "patient_id": "PAT-CT-77",
+                        "patient_name": "Doe^Jane",
+                        "modality": "CT",
+                        "accession_number": "ACC-77001",
+                        "scheduled_date": "20261231",
+                        "assigned_to": "CT_SCANNER_1",
+                        "procedure_step_label": "Chest CT Contrast",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ct_create.status(), StatusCode::CREATED);
+
+    let mr_create = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/workitems")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "workitem_uid": "2.25.77002",
+                        "study_instance_uid": mr_study,
+                        "patient_id": "PAT-MR-77",
+                        "patient_name": "Smith^Bob",
+                        "modality": "MR",
+                        "accession_number": "ACC-77002",
+                        "scheduled_date": "20261231",
+                        "assigned_to": "MR_SCANNER_1",
+                        "procedure_step_label": "Brain MRI",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mr_create.status(), StatusCode::CREATED);
+
+    // 2. Start Tomo DIMSE SCP sharing the same UpsWorklist.
+    let dimse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dimse_addr = dimse_listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let dimse_cfg = DimseConfig {
+        ae_title: "TOMO".to_string(),
+        worklist: Some(Arc::clone(&shared_worklist)),
+        webhooks: Some(Arc::clone(&webhooks)),
+        ..DimseConfig::default()
+    };
+    let scp_task = tokio::spawn(async move {
+        let _ = serve_dimse_scp_with_audit_and_shutdown(
+            dimse_listener,
+            store,
+            dimse_cfg,
+            metrics,
+            audit,
+            shutdown_rx,
+        )
+        .await;
+    });
+
+    // 3. Query MWL SCP filtered to CT_SCANNER_1 / CT -> returns only the CT item.
+    let mwl_query = build_mwl_cfind_dataset(&MwlQueryRequest {
+        source_ae: "TOMO".to_string(),
+        scheduled_station_ae: Some("CT_SCANNER_1".to_string()),
+        modality: Some("CT".to_string()),
+        scheduled_date: Some("20261201-20261231".to_string()),
+        ..Default::default()
+    })
+    .unwrap();
+    let raw_matches = send_mwl_find_to_destination(
+        &dimse_addr.to_string(),
+        "CT_SCANNER_1",
+        "TOMO",
+        &mwl_query,
+        None,
+    )
+    .await
+    .expect("MWL C-FIND");
+    assert_eq!(raw_matches.len(), 1);
+    let mwl_item = parse_mwl_cfind_response(&raw_matches[0]);
+    assert_eq!(mwl_item.patient_id.as_deref(), Some("PAT-CT-77"));
+    assert_eq!(mwl_item.patient_name.as_deref(), Some("Doe^Jane"));
+    assert_eq!(mwl_item.study_instance_uid.as_deref(), Some(ct_study));
+    assert_eq!(mwl_item.accession_number.as_deref(), Some("ACC-77001"));
+    assert_eq!(mwl_item.modality.as_deref(), Some("CT"));
+    assert_eq!(mwl_item.scheduled_station_ae.as_deref(), Some("CT_SCANNER_1"));
+    assert_eq!(mwl_item.scheduled_start_date.as_deref(), Some("20261231"));
+
+    // 4. MPPS N-CREATE (IN PROGRESS) -> auto-transitions CT workitem to IN PROGRESS.
+    let mpps_uid = "2.25.77001.100";
+    let create_ds = build_mpps_create_dataset(
+        "CT_SCANNER_1",
+        "CT",
+        "PAT-CT-77",
+        "Doe^Jane",
+        ct_study,
+        "ACC-77001",
+        "2.25.77001",
+        "20261231",
+        "081500",
+    );
+    let created_uid = send_mpps_n_create(
+        dimse_addr,
+        "CT_SCANNER_1",
+        "TOMO",
+        Some(mpps_uid),
+        &create_ds,
+    )
+    .await
+    .expect("MPPS N-CREATE");
+    assert_eq!(created_uid, mpps_uid);
+    assert_eq!(
+        shared_worklist.get("2.25.77001").unwrap().state,
+        tomo::ups::UpsState::InProgress
+    );
+
+    // Duplicate N-CREATE must fail with 0x0111.
+    let dup_err = send_mpps_n_create(
+        dimse_addr,
+        "CT_SCANNER_1",
+        "TOMO",
+        Some(mpps_uid),
+        &create_ds,
+    )
+    .await
+    .unwrap_err();
+    assert!(dup_err.to_string().contains("0x0111"), "unexpected dup error: {dup_err}");
+
+    // 5. MPPS N-SET (COMPLETED) -> auto-transitions CT workitem to COMPLETED.
+    let set_ds = build_mpps_set_dataset(
+        "COMPLETED",
+        "20261231",
+        "082200",
+        &[MppsPerformedSeries {
+            series_instance_uid: format!("{ct_study}.1"),
+            series_description: Some("Axial Lung".to_string()),
+            protocol_name: Some("Chest_CT".to_string()),
+            performing_physician: Some("House^Gregory".to_string()),
+            referenced_instance_count: 3,
+        }],
+    );
+    send_mpps_n_set(dimse_addr, "CT_SCANNER_1", "TOMO", mpps_uid, &set_ds)
+        .await
+        .expect("MPPS N-SET COMPLETED");
+    assert_eq!(
+        shared_worklist.get("2.25.77001").unwrap().state,
+        tomo::ups::UpsState::Completed
+    );
+
+    // Subsequent N-SET on finalized MPPS must fail with 0x0110.
+    let final_err = send_mpps_n_set(dimse_addr, "CT_SCANNER_1", "TOMO", mpps_uid, &set_ds)
+        .await
+        .unwrap_err();
+    assert!(
+        final_err.to_string().contains("0x0110"),
+        "unexpected finalized error: {final_err}"
+    );
+
+    // 6. Inspect GET /api/gateway/mpps?status=COMPLETED.
+    let mpps_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/gateway/mpps?status=COMPLETED")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mpps_resp.status(), StatusCode::OK);
+    let mpps_json: serde_json::Value = serde_json::from_slice(
+        &mpps_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    assert_eq!(mpps_json["count"], 1);
+    assert_eq!(mpps_json["items"][0]["mpps_uid"], mpps_uid);
+    assert_eq!(
+        mpps_json["items"][0]["performed_series"][0]["referenced_instance_count"],
+        3
+    );
+
+    // Verify zero-PHI mpps.created & mpps.updated webhooks arrived.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if events.lock().unwrap().len() >= 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for mpps webhooks"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let captured = events.lock().unwrap().clone();
+    assert_eq!(captured.len(), 2);
+    for ev in &captured {
+        let s = ev.to_string();
+        assert!(!s.contains("PAT-CT-77"));
+        assert!(!s.contains("Doe^Jane"));
+        assert!(!s.contains("ACC-77001"));
+        assert!(!s.contains(ct_study));
+        assert!(!s.contains(mpps_uid));
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = scp_task.await;
+    wh_task.abort();
+}

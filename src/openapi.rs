@@ -948,6 +948,11 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/gateway/mpps",
+        json!({ "get": op("List Modality Performed Procedure Step (MPPS) records", "read", &["Gateway"], None) }),
+    );
+    add_path(
+        &mut paths,
         "/api/workitems",
         json!({
             "get": op("List workstation AI & clinical UPS workitems", "read", &["UPS-RS Worklist"], None),

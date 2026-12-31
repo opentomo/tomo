@@ -63,8 +63,15 @@ Tomo provides a pure-Rust asynchronous DICOM Upper Layer (`PS3.8`), `DIMSE-C` (`
 | Study Root Q/R Information Model — `FIND` | SCP / SCU | `STUDY_ROOT_QR_FIND_UID` | `1.2.840.10008.5.1.4.1.2.2.1` |
 | Study Root Q/R Information Model — `MOVE` | SCP / SCU | `STUDY_ROOT_QR_MOVE_UID` | `1.2.840.10008.5.1.4.1.2.2.2` |
 | Study Root Q/R Information Model — `GET` | SCP / SCU | `STUDY_ROOT_QR_GET_UID` | `1.2.840.10008.5.1.4.1.2.2.3` |
-| Modality Worklist Information Model — `FIND` | SCU | `MODALITY_WORKLIST_FIND_UID` | `1.2.840.10008.5.1.4.31` |
+| Modality Worklist Information Model — `FIND` | SCP / SCU | `MODALITY_WORKLIST_FIND_UID` | `1.2.840.10008.5.1.4.31` |
+| Modality Performed Procedure Step (`N-CREATE` / `N-SET`) | SCP / SCU | `MPPS_SOP_CLASS_UID` | `1.2.840.10008.3.1.2.3.3` |
 | Storage Commitment Push Model (`N-ACTION` / `N-EVENT-REPORT`) | SCP / SCU | `STORAGE_COMMITMENT_PUSH_MODEL_SOP_CLASS_UID` | `1.2.840.10008.1.20.1` |
+
+#### Modality Worklist (MWL) SCP & MPPS (`1.2.840.10008.5.1.4.31` / `1.2.840.10008.3.1.2.3.3`)
+
+- MWL SCP answers `C-FIND` queries directly from scheduled items in the shared `UpsWorklist` (supporting DICOM wildcard matching and date ranges inside `ScheduledProcedureStepSequence (0040,0100)`), returning `SpecificCharacterSet = ISO_IR 192`.
+- MPPS SCP handles `N-CREATE` (`IN PROGRESS`, rejecting duplicate UIDs with `0x0111`) and `N-SET` (`COMPLETED` / `DISCONTINUED`, rejecting post-finalization updates with `0x0110`), persisting records to `mpps_records.json` and automatically synchronizing linked `UpsWorklist` state (`SCHEDULED` -> `IN PROGRESS` -> `COMPLETED` / `CANCELED`).
+- Emits zero-PHI `dimse_command` audit entries, Prometheus counters (`n_create`, `n_set`, `c_find`), and `mpps.created` / `mpps.updated` webhook events; inspect via `GET /api/gateway/mpps`.
 
 #### Storage Commitment Push Model (`1.2.840.10008.1.20.1`)
 

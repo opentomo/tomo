@@ -96,6 +96,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
         }
         "/api/webhooks" => "/api/webhooks",
         "/api/gateway/status" => "/api/gateway/status",
+        "/api/gateway/mpps" => "/api/gateway/mpps",
         "/api/gateway/spool/flush" => "/api/gateway/spool/flush",
         "/api/gateway/peers" => "/api/gateway/peers",
         p if p.starts_with("/api/gateway/peers/") => {
