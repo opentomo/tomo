@@ -4,6 +4,23 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.28.0] - 2026-12-31
+
+### Added
+- **Native Object-Store Upload & Remote Read Fallback for `--staging-uri` (`#60`)**:
+  - Reuses `lance::io::ObjectStore` for native object-store upload and remote read fallback across `s3://`, `s3a://`, `gs://`, `az://`, `abfs://`, `abfss://`, `file://`, and `memory://` staging URIs while keeping `storage://` prefix-rewrite-only.
+  - Added `tomo_spool_staging_uploads_total{outcome="success"|"error"}` and `tomo_spool_staging_uploaded_bytes_total` Prometheus metrics, Helm/deployment documentation, and live MinIO integration coverage (`src/spool.rs`, `src/metrics.rs`, `src/cli.rs`, `src/grpc.rs`, `tests/s3_integration.rs`).
+- **DICOM Storage Commitment Push Model (`#61`)**:
+  - Implemented `1.2.840.10008.1.20.1` `N-ACTION` / `N-EVENT-REPORT` SCP and SCU helpers (`send_storage_commitment` / `send_storage_commitment_to_destination`) supporting both reverse-association (PS3.4 J.3.3.1.1) and same-association (PS3.4 J.3.3.1.2) callbacks.
+  - Backed commitments by durable `DicomLanceStore::find_committed_sops` and `StudySpooler::find_durable_sops` verification with zero-PHI audit/metrics and `storage.committed` webhooks (`src/dimse.rs`, `src/store.rs`, `src/spool.rs`).
+- **IHE RAD SWF.b Clinical DIMSE Services — MWL SCP & MPPS SCP/SCU (`#62`)**:
+  - Added Modality Worklist `C-FIND` SCP (`1.2.840.10008.5.1.4.31`) and Modality Performed Procedure Step `N-CREATE` / `N-SET` SCP & SCU (`1.2.840.10008.3.1.2.3.3`) synchronized with the shared `UpsWorklist` (`SCHEDULED` → `IN PROGRESS` → `COMPLETED`/`CANCELED`).
+  - Added durable `mpps_records.json` persistence, duplicate (`0x0111`) and finalized (`0x0110`) guards, read-only `GET /api/gateway/mpps`, and zero-PHI `mpps.created` / `mpps.updated` webhooks (`src/dimse.rs`, `src/ups.rs`, `src/api.rs`, `src/cli.rs`, `src/metrics.rs`, `src/openapi.rs`).
+- **Expanded PS3.15 Table E.1-1 De-Identification, CID 7050 & Strictly Opt-In Pixel PHI Redaction (`#63`)**:
+  - Expanded PS3.15 Table E.1-1 direct-PHI, Action `Z` (`ContentCreatorName`), and UID-remap coverage while preserving mandatory Type 1/2 IOD attributes, and emitted CID 7050 `DeidentificationMethodCodeSequence (0012,0064)`.
+  - Added optional repeating Curve (`50xx,xxxx`) and Overlay (`60xx,xxxx`) scrubbing (`scrub_overlays_and_curves`) and strictly opt-in uncompressed 8/16-bit grayscale/RGB pixel redaction (`--deid-mask-rect`, `--deid-mask-burned-in-pct` / `DEID_MASK_BURNED_IN_PCT`, policy JSON, and `POST /api/deid/preview` flags).
+  - Kept all de-identification (`enabled = false`) and pixel masking (`mask_pixel_rects = []`, `auto_mask_burned_in_banner_pct = None`) disabled by default (`src/deid.rs`, `src/api.rs`, `src/cli.rs`).
+
 ## [0.27.0] - 2026-12-30
 
 ### Added
