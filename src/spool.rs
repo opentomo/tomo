@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Cursor, Write};
@@ -10,6 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use dicom_dictionary_std::{tags, uids};
 use dicom_object::{FileDicomObject, FileMetaTableBuilder, InMemDicomObject, OpenFileOptions};
+use futures::stream::{self, StreamExt, TryStreamExt};
+use lance::io::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Notify};
@@ -106,6 +108,8 @@ pub enum SpoolError {
     Join(#[from] tokio::task::JoinError),
     #[error("spool backpressure: {0}")]
     Backpressure(String),
+    #[error("staging object-store error: {0}")]
+    StagingObjectStore(String),
 }
 
 impl From<dicom_object::ReadError> for SpoolError {
@@ -117,10 +121,17 @@ impl From<dicom_object::ReadError> for SpoolError {
 #[derive(Debug, Clone)]
 pub struct SpoolConfig {
     pub spool_dir: PathBuf,
-    /// Optional object-storage URI prefix (e.g. `storage://bucket/staging`) used
-    /// when emitting `manifest_claim_uri` on `study.assembled` webhooks. Defaults
-    /// to `file://<canonical_manifest_path>` when unset.
+    /// Optional object-storage URI prefix used when emitting `manifest_claim_uri`
+    /// on `study.assembled` webhooks. Direct object-store URIs (`s3://`, `s3a://`,
+    /// `gs://`, `az://`, `abfs://`, `abfss://`, `file://`, `memory://`) upload
+    /// staged Part-10 files and `manifest.json` natively and support remote read
+    /// fallback; logical `storage://` URIs rewrite `manifest_claim_uri` only.
+    /// Defaults to `file://<canonical_manifest_path>` when unset.
     pub staging_uri: Option<String>,
+    /// Optional object-store options (e.g. `aws_endpoint`, `aws_access_key_id`,
+    /// `aws_secret_access_key`, `aws_region`, `aws_allow_http`) used when
+    /// `staging_uri` points to a direct object-store backend.
+    pub staging_storage_options: HashMap<String, String>,
     pub ingest_mode: IngestMode,
     pub grace_ms: u64,
     pub idle_debounce_ms: u64,
@@ -136,6 +147,7 @@ impl Default for SpoolConfig {
         Self {
             spool_dir: PathBuf::from("./tomo-spool"),
             staging_uri: None,
+            staging_storage_options: HashMap::new(),
             ingest_mode: IngestMode::Lance,
             grace_ms: 500,
             idle_debounce_ms: 5_000,
@@ -145,6 +157,42 @@ impl Default for SpoolConfig {
             max_history_entries: 10_000,
             max_inflight_bytes: 512 * 1024 * 1024,
         }
+    }
+}
+
+const STAGING_UPLOAD_CONCURRENCY: usize = 8;
+const STAGING_UPLOAD_BACKOFFS_MS: [u64; 3] = [0, 100, 400];
+
+/// Returns `true` when `uri` uses a direct object-store scheme supported for
+/// native staging upload and remote read fallback (excluding symbolic `storage://`).
+pub fn is_object_store_staging_uri(uri: &str) -> bool {
+    let Some((scheme, _)) = uri.trim().split_once("://") else {
+        return false;
+    };
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "s3" | "s3a" | "gs" | "az" | "abfs" | "abfss" | "file" | "memory"
+    )
+}
+
+fn annotate_cloud_feature_hint(uri: &str, err: impl fmt::Display) -> String {
+    let msg = err.to_string();
+    let scheme = uri
+        .trim()
+        .split_once("://")
+        .map(|(s, _)| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match scheme.as_str() {
+        "s3" | "s3a" if cfg!(not(feature = "cloud-s3")) => {
+            format!("{msg} (rebuild tomo with --features cloud-s3)")
+        }
+        "gs" if cfg!(not(feature = "cloud-gcs")) => {
+            format!("{msg} (rebuild tomo with --features cloud-gcs)")
+        }
+        "az" | "abfs" | "abfss" if cfg!(not(feature = "cloud-azure")) => {
+            format!("{msg} (rebuild tomo with --features cloud-azure)")
+        }
+        _ => msg,
     }
 }
 
@@ -482,6 +530,8 @@ pub struct StudySpooler {
     store: Option<Arc<DicomLanceStore>>,
     webhooks: Option<Arc<WebhookDispatcher>>,
     metrics: Option<Arc<AppMetrics>>,
+    object_store_registry: Arc<ObjectStoreRegistry>,
+    staging_store_pin: Mutex<Option<Arc<ObjectStore>>>,
     state: Mutex<SpoolState>,
     journal_lock: Mutex<()>,
     flush_lock: Mutex<()>,
@@ -859,6 +909,8 @@ impl StudySpooler {
             store,
             webhooks,
             metrics,
+            object_store_registry: Arc::new(ObjectStoreRegistry::default()),
+            staging_store_pin: Mutex::new(None),
             state: Mutex::new(state),
             journal_lock: Mutex::new(()),
             flush_lock: Mutex::new(()),
@@ -917,6 +969,169 @@ impl StudySpooler {
         self.inflight_bytes.load(Ordering::Acquire) >= max_bytes
     }
 
+    fn resolve_staging_upload_base(&self) -> Option<String> {
+        self.config
+            .staging_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && is_object_store_staging_uri(s))
+            .map(|s| s.trim_end_matches('/').to_string())
+    }
+
+    fn staging_object_store_params(&self) -> ObjectStoreParams {
+        if self.config.staging_storage_options.is_empty() {
+            ObjectStoreParams::default()
+        } else {
+            ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(
+                        self.config.staging_storage_options.clone(),
+                    ),
+                )),
+                ..ObjectStoreParams::default()
+            }
+        }
+    }
+
+    async fn ensure_staging_store_pinned(&self, object_uri: &str) -> Result<(), SpoolError> {
+        let mut pin = self.staging_store_pin.lock().await;
+        if pin.is_none() {
+            let params = self.staging_object_store_params();
+            let (store, _) = ObjectStore::from_uri_and_params(
+                Arc::clone(&self.object_store_registry),
+                object_uri,
+                &params,
+            )
+            .await
+            .map_err(|e| {
+                SpoolError::StagingObjectStore(annotate_cloud_feature_hint(object_uri, e))
+            })?;
+            // Retain a strong Arc so weak ObjectStoreRegistry entries stay alive
+            // (required for memory:// stores and beneficial for reusing cloud HTTP pools).
+            *pin = Some(store);
+        }
+        Ok(())
+    }
+
+    async fn put_staging_object_with_retry(
+        &self,
+        object_uri: &str,
+        bytes: &[u8],
+        skip_if_exists: bool,
+    ) -> Result<bool, SpoolError> {
+        self.ensure_staging_store_pinned(object_uri).await?;
+        let params = self.staging_object_store_params();
+        let (store, obj_path) = ObjectStore::from_uri_and_params(
+            Arc::clone(&self.object_store_registry),
+            object_uri,
+            &params,
+        )
+        .await
+        .map_err(|e| SpoolError::StagingObjectStore(annotate_cloud_feature_hint(object_uri, e)))?;
+
+        if skip_if_exists && store.exists(&obj_path).await.unwrap_or(false) {
+            return Ok(false);
+        }
+
+        let mut last_err = None;
+        for (attempt, backoff_ms) in STAGING_UPLOAD_BACKOFFS_MS.iter().copied().enumerate() {
+            if attempt > 0 && backoff_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
+            match store.put(&obj_path, bytes).await {
+                Ok(_) => return Ok(true),
+                Err(err) => {
+                    tracing::warn!(
+                        attempt = attempt + 1,
+                        object_uri = %object_uri,
+                        error = %err,
+                        "staging object-store upload attempt failed"
+                    );
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        if let Some(m) = &self.metrics {
+            m.record_spool_staging_upload(false, 0, 0);
+        }
+        let err_msg = last_err
+            .map(|e| annotate_cloud_feature_hint(object_uri, e))
+            .unwrap_or_else(|| "unknown upload error".to_string());
+        Err(SpoolError::StagingObjectStore(format!(
+            "failed to upload {object_uri}: {err_msg}"
+        )))
+    }
+
+    async fn upload_staged_study_objects(
+        &self,
+        upload_base: &str,
+        short_study_hash: &str,
+        manifest: &StudyManifest,
+        manifest_bytes: &[u8],
+        ingest_mode: IngestMode,
+        is_duplicate_resend: bool,
+    ) -> Result<(usize, u64), SpoolError> {
+        let mut rel_paths = BTreeSet::new();
+        if ingest_mode.stages_part10() {
+            for series in &manifest.series {
+                for rel in &series.staged_part10_paths {
+                    // Reject any traversal path before touching local disk or remote storage.
+                    let _ = resolve_safe_staged_path(&self.config.spool_dir, rel)?;
+                    rel_paths.insert(rel.clone());
+                }
+            }
+        }
+
+        let upload_results: Vec<(usize, u64)> = stream::iter(rel_paths)
+            .map(|rel| async move {
+                let local_path = resolve_safe_staged_path(&self.config.spool_dir, &rel)?;
+                let bytes = tokio::fs::read(&local_path).await?;
+                let remote_uri = format!("{upload_base}/{rel}");
+                let uploaded = self
+                    .put_staging_object_with_retry(&remote_uri, &bytes, is_duplicate_resend)
+                    .await?;
+                if uploaded {
+                    Ok::<(usize, u64), SpoolError>((1, bytes.len() as u64))
+                } else {
+                    Ok::<(usize, u64), SpoolError>((0, 0))
+                }
+            })
+            .buffer_unordered(STAGING_UPLOAD_CONCURRENCY)
+            .try_collect()
+            .await?;
+
+        let mut total_objects = 0usize;
+        let mut total_bytes = 0u64;
+        for (obj_count, byte_count) in upload_results {
+            total_objects += obj_count;
+            total_bytes += byte_count;
+        }
+
+        // Upload manifest.json last as the commit marker; always overwrite on resend so
+        // receive_count / assembled_at_micros reflect the latest assembly.
+        let manifest_remote_uri = format!("{upload_base}/manifests/{short_study_hash}/manifest.json");
+        if self
+            .put_staging_object_with_retry(&manifest_remote_uri, manifest_bytes, false)
+            .await?
+        {
+            total_objects += 1;
+            total_bytes += manifest_bytes.len() as u64;
+        }
+
+        if let Some(m) = &self.metrics {
+            m.record_spool_staging_upload(true, total_objects, total_bytes);
+        }
+        tracing::info!(
+            staging_uri = %upload_base,
+            uploaded_objects = total_objects,
+            uploaded_bytes = total_bytes,
+            study_uid_sha256 = %manifest.study_uid_sha256,
+            "uploaded staged study objects to remote object storage"
+        );
+        Ok((total_objects, total_bytes))
+    }
+
     /// Loads a persisted `StudyManifest` by raw `StudyInstanceUID` or 64-hex `study_uid_sha256`.
     pub async fn load_staged_manifest(
         &self,
@@ -937,19 +1152,52 @@ impl StudySpooler {
             .join("manifests")
             .join(short_hash_16(&hash))
             .join("manifest.json");
-        if !manifest_path.exists() {
-            return Ok(None);
+        if manifest_path.exists() {
+            let expected_hash = hash.clone();
+            return tokio::task::spawn_blocking(move || {
+                let bytes = fs::read(&manifest_path)?;
+                let manifest: StudyManifest = serde_json::from_slice(&bytes)?;
+                if !manifest.study_uid_sha256.eq_ignore_ascii_case(&expected_hash) {
+                    return Ok(None);
+                }
+                Ok(Some(manifest))
+            })
+            .await?;
         }
-        let expected_hash = hash.clone();
-        tokio::task::spawn_blocking(move || {
-            let bytes = fs::read(&manifest_path)?;
-            let manifest: StudyManifest = serde_json::from_slice(&bytes)?;
-            if !manifest.study_uid_sha256.eq_ignore_ascii_case(&expected_hash) {
+
+        if let Some(upload_base) = self.resolve_staging_upload_base() {
+            let remote_uri = format!(
+                "{upload_base}/manifests/{}/manifest.json",
+                short_hash_16(&hash)
+            );
+            self.ensure_staging_store_pinned(&remote_uri).await?;
+            let params = self.staging_object_store_params();
+            let (store, obj_path) = ObjectStore::from_uri_and_params(
+                Arc::clone(&self.object_store_registry),
+                &remote_uri,
+                &params,
+            )
+            .await
+            .map_err(|e| {
+                SpoolError::StagingObjectStore(annotate_cloud_feature_hint(&remote_uri, e))
+            })?;
+            let exists = store.exists(&obj_path).await.map_err(|e| {
+                SpoolError::StagingObjectStore(annotate_cloud_feature_hint(&remote_uri, e))
+            })?;
+            if !exists {
                 return Ok(None);
             }
-            Ok(Some(manifest))
-        })
-        .await?
+            let bytes = store.read_one_all(&obj_path).await.map_err(|e| {
+                SpoolError::StagingObjectStore(annotate_cloud_feature_hint(&remote_uri, e))
+            })?;
+            let manifest: StudyManifest = serde_json::from_slice(&bytes)?;
+            if !manifest.study_uid_sha256.eq_ignore_ascii_case(&hash) {
+                return Ok(None);
+            }
+            return Ok(Some(manifest));
+        }
+
+        Ok(None)
     }
 
     /// Resolves a 64-hex `study_uid_sha256` to its local `StudyInstanceUID` using the
@@ -1007,16 +1255,33 @@ impl StudySpooler {
         if rel_paths.is_empty() {
             return Ok(Some((manifest.study_instance_uid, Vec::new())));
         }
-        let spool_dir = self.config.spool_dir.clone();
-        let files = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<u8>>, SpoolError> {
-            let mut out = Vec::with_capacity(rel_paths.len());
-            for rel in rel_paths {
-                let full = resolve_safe_staged_path(&spool_dir, &rel)?;
-                out.push(fs::read(&full)?);
+        let upload_base = self.resolve_staging_upload_base();
+        let params = self.staging_object_store_params();
+        let mut files = Vec::with_capacity(rel_paths.len());
+        for rel in rel_paths {
+            let full = resolve_safe_staged_path(&self.config.spool_dir, &rel)?;
+            if full.exists() {
+                files.push(tokio::fs::read(&full).await?);
+            } else if let Some(ref base) = upload_base {
+                let remote_uri = format!("{base}/{rel}");
+                self.ensure_staging_store_pinned(&remote_uri).await?;
+                let (store, obj_path) = ObjectStore::from_uri_and_params(
+                    Arc::clone(&self.object_store_registry),
+                    &remote_uri,
+                    &params,
+                )
+                .await
+                .map_err(|e| {
+                    SpoolError::StagingObjectStore(annotate_cloud_feature_hint(&remote_uri, e))
+                })?;
+                let bytes = store.read_one_all(&obj_path).await.map_err(|e| {
+                    SpoolError::StagingObjectStore(annotate_cloud_feature_hint(&remote_uri, e))
+                })?;
+                files.push(bytes.to_vec());
+            } else {
+                files.push(tokio::fs::read(&full).await?);
             }
-            Ok(out)
-        })
-        .await??;
+        }
         Ok(Some((manifest.study_instance_uid, files)))
     }
 
@@ -1623,10 +1888,23 @@ impl StudySpooler {
             .join("manifest.json");
         let manifest_path_clone = manifest_path.clone();
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+        let manifest_bytes_for_disk = manifest_bytes.clone();
         tokio::task::spawn_blocking(move || {
-            write_atomic_file_sync(&manifest_path_clone, &manifest_bytes)
+            write_atomic_file_sync(&manifest_path_clone, &manifest_bytes_for_disk)
         })
         .await??;
+
+        if let Some(upload_base) = self.resolve_staging_upload_base() {
+            self.upload_staged_study_objects(
+                &upload_base,
+                short_hash_16(&study_uid_sha256),
+                &manifest,
+                &manifest_bytes,
+                ingest_mode,
+                is_duplicate_resend,
+            )
+            .await?;
+        }
 
         let manifest_claim_uri = match self
             .config
@@ -2142,6 +2420,7 @@ mod tests {
         let cfg = SpoolConfig {
             spool_dir: dir.path().join("spool"),
             staging_uri: None,
+            staging_storage_options: HashMap::new(),
             ingest_mode: IngestMode::Staging,
             grace_ms: 5_000,
             idle_debounce_ms: 10_000,
@@ -2202,6 +2481,7 @@ mod tests {
         let cfg = SpoolConfig {
             spool_dir: dir.path().join("spool"),
             staging_uri: Some("storage://example-bucket/staging/".to_string()),
+            staging_storage_options: HashMap::new(),
             ingest_mode: IngestMode::Staging,
             grace_ms: 5_000,
             idle_debounce_ms: 10_000,
@@ -2286,6 +2566,7 @@ mod tests {
         let cfg = SpoolConfig {
             spool_dir: dir.path().join("spool"),
             staging_uri: None,
+            staging_storage_options: HashMap::new(),
             ingest_mode: IngestMode::Staging,
             grace_ms: 5_000,
             idle_debounce_ms: 10_000,
@@ -2338,6 +2619,250 @@ mod tests {
             assert_eq!(st.hash_to_study_uid.len(), 1);
             assert!(!st.hash_to_study_uid.contains_key(&hash_1));
         }
+
+        spooler.shutdown().await.expect("shutdown");
+    }
+
+    #[test]
+    fn is_object_store_staging_uri_distinguishes_direct_and_symbolic_schemes() {
+        for direct in [
+            "s3://bucket/prefix",
+            "S3A://bucket/prefix",
+            "gs://bucket/prefix",
+            "az://container/prefix",
+            "abfs://container@acct/prefix",
+            "abfss://container@acct/prefix",
+            "file:///tmp/staging",
+            "memory://tomo/staging",
+        ] {
+            assert!(
+                is_object_store_staging_uri(direct),
+                "expected direct object-store URI: {direct}"
+            );
+        }
+        for non_direct in [
+            "storage://example-bucket/staging",
+            "https://example.com/staging",
+            "/tmp/local/path",
+            "",
+        ] {
+            assert!(
+                !is_object_store_staging_uri(non_direct),
+                "expected non-direct URI: {non_direct}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn staging_uri_file_object_store_uploads_part10_and_manifest_and_reads_remote_fallback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_spool = dir.path().join("spool");
+        let remote_dir = dir.path().join("remote");
+        fs::create_dir_all(&remote_dir).expect("create remote dir");
+        let remote_base = format!("file://{}", remote_dir.display());
+        let metrics = Arc::new(AppMetrics::new());
+
+        let study_uid = "1.2.3.601";
+        let series_uid = "1.2.3.601.1";
+        let sop_1 = "1.2.3.601.1.1";
+        let sop_2 = "1.2.3.601.1.2";
+        let p10_1 = make_part10(study_uid, series_uid, sop_1, 8, true);
+        let p10_2 = make_part10(study_uid, series_uid, sop_2, 8, true);
+
+        let spooler = StudySpooler::open(
+            SpoolConfig {
+                spool_dir: local_spool.clone(),
+                staging_uri: Some(remote_base.clone()),
+                ingest_mode: IngestMode::Staging,
+                grace_ms: 5_000,
+                idle_debounce_ms: 10_000,
+                max_study_wait_ms: 60_000,
+                scan_interval_ms: 50,
+                ..SpoolConfig::default()
+            },
+            None,
+            None,
+            Some(Arc::clone(&metrics)),
+        )
+        .expect("open spooler");
+
+        for (sop_uid, payload) in [(sop_1, p10_1.clone()), (sop_2, p10_2.clone())] {
+            spooler
+                .accept_sop(SopEnvelope {
+                    sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+                    sop_instance_uid: sop_uid.to_string(),
+                    transfer_syntax_uid: uids::EXPLICIT_VR_LITTLE_ENDIAN.to_string(),
+                    study_instance_uid: None,
+                    series_instance_uid: None,
+                    calling_ae: Some("CT_01".to_string()),
+                    called_ae: Some("TOMO".to_string()),
+                    association_id: Some(1),
+                    payload: SpoolPayload::Part10Bytes(payload),
+                })
+                .await
+                .expect("accept");
+        }
+
+        let summary = spooler
+            .flush_all()
+            .await
+            .expect("flush")
+            .into_iter()
+            .next()
+            .expect("one summary");
+        let short_hash = short_hash_16(&summary.study_uid_sha256);
+        assert_eq!(
+            summary.manifest_claim_uri,
+            format!("{remote_base}/manifests/{short_hash}/manifest.json")
+        );
+
+        let remote_manifest_path = remote_dir
+            .join("manifests")
+            .join(short_hash)
+            .join("manifest.json");
+        assert!(remote_manifest_path.exists(), "remote manifest missing");
+        let remote_manifest: StudyManifest =
+            serde_json::from_slice(&fs::read(&remote_manifest_path).expect("read manifest"))
+                .expect("parse manifest");
+        assert_eq!(remote_manifest.receive_count, 1);
+
+        let mut remote_part10_bytes = BTreeSet::new();
+        for s in &remote_manifest.series {
+            for rel in &s.staged_part10_paths {
+                let remote_file = remote_dir.join(rel);
+                assert!(remote_file.exists(), "missing remote object {rel}");
+                remote_part10_bytes.insert(fs::read(&remote_file).expect("read remote dcm"));
+            }
+        }
+        assert_eq!(remote_part10_bytes.len(), 2);
+        assert!(remote_part10_bytes.contains(&p10_1.to_vec()));
+        assert!(remote_part10_bytes.contains(&p10_2.to_vec()));
+
+        let rendered_metrics = metrics.render_prometheus(None);
+        assert!(rendered_metrics.contains("tomo_spool_staging_uploads_total{outcome=\"success\"} 3"));
+        assert!(rendered_metrics.contains("tomo_spool_staging_uploaded_bytes_total "));
+        assert!(!rendered_metrics.contains("tomo_spool_staging_uploaded_bytes_total 0\n"));
+
+        // Wipe local staged files and manifest to verify transparent remote read fallback.
+        fs::remove_dir_all(local_spool.join("staging")).expect("remove local staging");
+        fs::remove_dir_all(local_spool.join("manifests")).expect("remove local manifests");
+
+        let recovered_manifest = spooler
+            .load_staged_manifest(&summary.study_uid_sha256)
+            .await
+            .expect("remote manifest load")
+            .expect("manifest exists remotely");
+        assert_eq!(recovered_manifest.study_instance_uid, study_uid);
+
+        let (recovered_uid, recovered_files) = spooler
+            .read_staged_part10_files(&summary.study_uid_sha256, None)
+            .await
+            .expect("remote part10 read")
+            .expect("part10 exists remotely");
+        assert_eq!(recovered_uid, study_uid);
+        let recovered_set: BTreeSet<Vec<u8>> = recovered_files.into_iter().collect();
+        assert_eq!(recovered_set, remote_part10_bytes);
+
+        // Duplicate resend should overwrite remote manifest with receive_count = 2.
+        for (sop_uid, payload) in [(sop_1, p10_1), (sop_2, p10_2)] {
+            spooler
+                .accept_sop(SopEnvelope {
+                    sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+                    sop_instance_uid: sop_uid.to_string(),
+                    transfer_syntax_uid: uids::EXPLICIT_VR_LITTLE_ENDIAN.to_string(),
+                    study_instance_uid: None,
+                    series_instance_uid: None,
+                    calling_ae: Some("CT_01".to_string()),
+                    called_ae: Some("TOMO".to_string()),
+                    association_id: Some(2),
+                    payload: SpoolPayload::Part10Bytes(payload),
+                })
+                .await
+                .expect("accept resend");
+        }
+        let summary2 = spooler
+            .flush_all()
+            .await
+            .expect("flush resend")
+            .into_iter()
+            .next()
+            .expect("one resend summary");
+        assert!(summary2.is_duplicate_resend);
+        assert_eq!(summary2.receive_count, 2);
+
+        let updated_manifest: StudyManifest =
+            serde_json::from_slice(&fs::read(&remote_manifest_path).expect("read updated manifest"))
+                .expect("parse updated manifest");
+        assert_eq!(updated_manifest.receive_count, 2);
+
+        spooler.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test]
+    async fn staging_uri_memory_object_store_uploads_and_reads_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_spool = dir.path().join("spool");
+        let metrics = Arc::new(AppMetrics::new());
+
+        let study_uid = "1.2.3.602";
+        let p10 = make_part10(study_uid, "1.2.3.602.1", "1.2.3.602.1.1", 8, true);
+
+        let spooler = StudySpooler::open(
+            SpoolConfig {
+                spool_dir: local_spool.clone(),
+                staging_uri: Some("memory://tomo-staging-unit/prefix".to_string()),
+                ingest_mode: IngestMode::Staging,
+                grace_ms: 5_000,
+                idle_debounce_ms: 10_000,
+                max_study_wait_ms: 60_000,
+                scan_interval_ms: 50,
+                ..SpoolConfig::default()
+            },
+            None,
+            None,
+            Some(Arc::clone(&metrics)),
+        )
+        .expect("open spooler");
+
+        spooler
+            .accept_sop(SopEnvelope {
+                sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+                sop_instance_uid: "1.2.3.602.1.1".to_string(),
+                transfer_syntax_uid: uids::EXPLICIT_VR_LITTLE_ENDIAN.to_string(),
+                study_instance_uid: None,
+                series_instance_uid: None,
+                calling_ae: Some("CT_01".to_string()),
+                called_ae: Some("TOMO".to_string()),
+                association_id: Some(1),
+                payload: SpoolPayload::Part10Bytes(p10.clone()),
+            })
+            .await
+            .expect("accept");
+
+        let summary = spooler
+            .flush_all()
+            .await
+            .expect("flush")
+            .into_iter()
+            .next()
+            .expect("summary");
+        assert!(summary
+            .manifest_claim_uri
+            .starts_with("memory://tomo-staging-unit/prefix/manifests/"));
+
+        fs::remove_dir_all(local_spool.join("staging")).expect("remove local staging");
+        fs::remove_dir_all(local_spool.join("manifests")).expect("remove local manifests");
+
+        let (uid, files) = spooler
+            .read_staged_part10_files(&summary.study_uid_sha256, None)
+            .await
+            .expect("remote memory read")
+            .expect("files exist");
+        assert_eq!(uid, study_uid);
+        assert_eq!(files, vec![p10.to_vec()]);
+
+        let rendered_metrics = metrics.render_prometheus(None);
+        assert!(rendered_metrics.contains("tomo_spool_staging_uploads_total{outcome=\"success\"} 2"));
 
         spooler.shutdown().await.expect("shutdown");
     }

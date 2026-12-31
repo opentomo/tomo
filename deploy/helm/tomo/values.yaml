@@ -89,6 +89,9 @@ dimse:
   stowDestinations: ""
   spool:
     dir: ""
+    # Direct object-store URIs (s3://, gs://, az://, file://) upload staged Part-10
+    # files and manifest.json natively using STORAGE_* / cloud env credentials, with
+    # remote read fallback on /route and /prefetch. Logical storage:// rewrites URI only.
     stagingUri: ""
     graceMs: 500
     idleMs: 5000

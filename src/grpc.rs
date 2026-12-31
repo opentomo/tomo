@@ -1378,6 +1378,7 @@ mod tests {
             SpoolConfig {
                 spool_dir: dir.path().join("spool"),
                 staging_uri: Some("storage://example-bucket/staging".to_string()),
+                staging_storage_options: Default::default(),
                 ingest_mode: IngestMode::Staging,
                 grace_ms: 5_000,
                 idle_debounce_ms: 10_000,

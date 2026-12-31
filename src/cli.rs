@@ -220,7 +220,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --dimse-allowed-calling-ae <AE[,AE]> Allowlisted Calling AE Titles (repeatable)\n  \
                        --ingest-mode <MODE>       DIMSE ingest mode: lance, header_only, staging, or both\n  \
                        --spool-dir <PATH>         WAL study spool & staging directory\n  \
-                       --staging-uri <URI>        Object-storage URI prefix for study.assembled manifest_claim_uri\n  \
+                       --staging-uri <URI>        Object-storage staging URI (s3://, gs://, az://, file:// upload natively; storage:// rewrites manifest_claim_uri)\n  \
                        --spool-grace-ms <N>       Post-release study debounce settle ms (default: 500)\n  \
                        --spool-idle-ms <N>        In-study idle debounce ms (default: 5000)\n  \
                        --spool-max-wait-ms <N>    Max study assembly wait cap ms (default: 60000)\n  \
@@ -1186,13 +1186,13 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
             wh_uri,
             &storage_scheme,
             tenant_slug.as_deref(),
-            storage_options,
+            storage_options.clone(),
             register_lance_namespace,
         )?
     } else {
         let resolved_dataset_uri = translate_storage_uri(&dataset_uri, &storage_scheme);
         let mut st = DicomLanceStore::from_uri(&resolved_dataset_uri)?
-            .with_storage_options(storage_options);
+            .with_storage_options(storage_options.clone());
         if register_lance_namespace {
             let root = format!("{}/lance", st.root_uri().trim_end_matches('/'));
             st = st.with_lance_namespace_registration(root, None);
@@ -1576,6 +1576,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 SpoolConfig {
                     spool_dir: resolved_spool_dir,
                     staging_uri: staging_uri.clone(),
+                    staging_storage_options: storage_options,
                     ingest_mode,
                     grace_ms: spool_grace_ms,
                     idle_debounce_ms: spool_idle_ms,
