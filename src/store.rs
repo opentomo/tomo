@@ -2535,6 +2535,59 @@ impl DicomLanceStore {
         Ok(out)
     }
 
+    /// Checks whether the given `SOPInstanceUID`s exist in `dicom_frames.lance` with zero pixel I/O.
+    /// Returns a map of `sop_instance_uid -> sop_class_uid` for every committed instance found.
+    pub async fn find_committed_sops(
+        &self,
+        sop_instance_uids: &[String],
+    ) -> Result<HashMap<String, String>, StoreError> {
+        let mut seen = HashSet::new();
+        let mut unique_uids = Vec::new();
+        for raw in sop_instance_uids {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                unique_uids.push(trimmed.to_string());
+            }
+        }
+        if unique_uids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let Some(frames_ds) = self.get_frames_dataset().await? else {
+            return Ok(HashMap::new());
+        };
+        if frames_ds.count_rows(None).await? == 0 {
+            return Ok(HashMap::new());
+        }
+
+        let mut found = HashMap::new();
+        for chunk in unique_uids.chunks(256) {
+            let mut quoted = Vec::with_capacity(chunk.len());
+            for uid in chunk {
+                let safe = validate_sql_literal(uid, "sop_instance_uid")?;
+                quoted.push(format!("'{safe}'"));
+            }
+            let filter = format!("sop_instance_uid IN ({})", quoted.join(", "));
+            let mut scanner = frames_ds.scan();
+            scanner.project(&["sop_instance_uid", "sop_class_uid"])?;
+            scanner.filter(&filter)?;
+            scanner.prefilter(true);
+
+            let batches: Vec<RecordBatch> = scanner.try_into_stream().await?.try_collect().await?;
+            for batch in batches {
+                let sops = batch["sop_instance_uid"].as_string::<i32>();
+                let classes = batch["sop_class_uid"].as_string::<i32>();
+                for i in 0..batch.num_rows() {
+                    found
+                        .entry(sops.value(i).to_string())
+                        .or_insert_with(|| classes.value(i).to_string());
+                }
+            }
+        }
+
+        Ok(found)
+    }
+
     pub async fn search_series_with_mode(
         &self,
         query: Option<&str>,
@@ -6134,5 +6187,45 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(40)).await;
         let s2 = reader.get_stats().await.unwrap();
         assert_eq!(s2.series_dataset.row_count, 2);
+    }
+
+    #[tokio::test]
+    async fn find_committed_sops_returns_matching_sop_class_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DicomLanceStore::new(dir.path().join("lake"));
+
+        // Empty input and missing dataset both return empty maps cleanly.
+        assert!(store.find_committed_sops(&[]).await.unwrap().is_empty());
+        assert!(store
+            .find_committed_sops(&["1.2.3.999".to_string()])
+            .await
+            .unwrap()
+            .is_empty());
+
+        let phantom_dir = dir.path().join("phantoms");
+        let files = crate::phantom::generate_phantom_dicom_files(&phantom_dir).unwrap();
+        let raw_bytes: Vec<bytes::Bytes> = files
+            .iter()
+            .take(2)
+            .map(|p| bytes::Bytes::from(std::fs::read(p).unwrap()))
+            .collect();
+        let parsed = crate::dicom_ingest::parse_dicom_instances_with_deid(&raw_bytes, None).unwrap();
+        let expected_sops: Vec<String> = parsed
+            .iter()
+            .flat_map(|s| s.frames.iter().map(|f| f.sop_instance_uid.clone()))
+            .collect();
+        let expected_class = parsed[0].frames[0].sop_class_uid.clone();
+        assert!(!expected_sops.is_empty());
+
+        store.ingest(&parsed).await.unwrap();
+
+        let mut query = expected_sops.clone();
+        query.push("1.2.3.999.does.not.exist".to_string());
+        let found = store.find_committed_sops(&query).await.unwrap();
+        assert_eq!(found.len(), expected_sops.len());
+        for sop in &expected_sops {
+            assert_eq!(found.get(sop), Some(&expected_class));
+        }
+        assert!(!found.contains_key("1.2.3.999.does.not.exist"));
     }
 }

@@ -1947,6 +1947,7 @@ fn pbt_dimse_pdu_and_command_round_trip(tc: TestCase) {
         number_of_completed_subops: None,
         number_of_failed_subops: None,
         number_of_warning_subops: None,
+        ..DimseCommand::default()
     };
     let cmd_wire = encode_dimse_command(&cmd);
     assert_eq!(parse_dimse_command(&cmd_wire).unwrap(), cmd);
@@ -1965,6 +1966,7 @@ fn pbt_dimse_pdu_and_command_round_trip(tc: TestCase) {
         number_of_completed_subops: Some(tc.draw(gs::integers::<u16>().max_value(500))),
         number_of_failed_subops: Some(tc.draw(gs::integers::<u16>().max_value(50))),
         number_of_warning_subops: Some(tc.draw(gs::integers::<u16>().max_value(50))),
+        ..DimseCommand::default()
     };
     assert_eq!(
         parse_dimse_command(&encode_dimse_command(&sub_cmd)).unwrap(),
@@ -2790,6 +2792,7 @@ fn pbt_zip_archive_round_trip_and_cmove_command_codec(tc: TestCase) {
         number_of_completed_subops: None,
         number_of_failed_subops: None,
         number_of_warning_subops: None,
+    ..DimseCommand::default()
     };
     let wire = encode_dimse_command(&move_cmd);
     assert_eq!(parse_dimse_command(&wire).unwrap(), move_cmd);
