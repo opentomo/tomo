@@ -197,16 +197,22 @@ On the SCU side (`C-FIND` / MWL), Tomo also recognizes `0xFF01` (pending with op
 
 ### 6.2 De-Identification Profiles (PS3.15 Annex E)
 
+All de-identification and pixel-redaction features are **strictly optional / opt-in** (disabled by default; nothing is scrubbed or masked unless explicitly enabled via `--deidentify` / `DEIDENTIFY=true`, `?anonymize=yes`, `?deidentify=true`, or `tomo deid`).
+
 Configured via `--deid-profile` / `DEID_PROFILE` and optional JSON policy file `--deid-policy` / `DEID_POLICY`:
 
 | Profile | Enum / Key | Behavior |
 | --- | --- | --- |
-| Basic Application Level Confidentiality Profile | `basic` | Strips direct PHI, observer/institution attributes, and private tags; generalizes dates to year (or strips); pseudonymizes `PatientID`, `PatientName`, and `AccessionNumber`; deterministically remaps Study/Series/SOP/FrameOfReference UIDs with salted SHA-256 (`2.25.<u128>`) preserving referential integrity. |
+| Basic Application Level Confidentiality Profile | `basic` | Strips expanded PS3.15 Table E.1-1 direct PHI (patient demographics/contact, staff, order/admission/visit/comments, device/procedure-step IDs, private tags, and optional repeating Curve `50xx` / Overlay `60xx` groups); replaces Action `Z` Type 2 attributes (`PatientBirthDate`, `PatientSex`, `StudyTime`, `ReferringPhysicianName`, `StudyID`, `ContentCreatorName`) with zero-length values; preserves mandatory Type 1/2 IOD attributes; generalizes dates to year (or strips); pseudonymizes `PatientID`, `PatientName`, and `AccessionNumber`; deterministically remaps Study/Series/SOP/FrameOfReference/Transaction/Fiducial/RT UIDs with salted SHA-256 (`2.25.<u128>`). |
 | Retain Longitudinal Temporal Information | `retain_longitudinal_dates` | Same as `basic`, plus applies a deterministic salted per-patient calendar shift (`shift_longitudinal`) preserving inter-study intervals. |
 | Retain Safe Private Option | `retain_safe_private` | Same as `basic`, while retaining private tag blocks belonging to configured safe private creator prefixes (e.g., `SIEMENS CSA`, `GEMS_ACQU_01`, `GEMS_PARM_01`, `PHILIPS IMAGING DD`, `TOMO_RESEARCH`, `TOMO SAFE`). |
-| Research Custom Policy | `research_custom` | Applies caller-supplied `keep_tags`, `remove_tags`, `date_strategy`, and `retain_safe_private_creators` JSON rules. |
+| Research Custom Policy | `research_custom` | Applies caller-supplied `keep_tags`, `remove_tags`, `date_strategy`, `retain_safe_private_creators`, `scrub_overlays_and_curves`, `mask_pixel_rects`, and `auto_mask_burned_in_banner_pct` JSON rules. |
 
-Dry-run previews are available via `POST /api/deid/preview` (`admin` role) and `tomo deid --dry-run`.
+- **CID 7050 `DeidentificationMethodCodeSequence (0012,0064)`**: Emitted at the root dataset when de-identification runs — `113100` (Basic Profile), `113101` (Clean Pixel Data Option — **only** when uncompressed pixel masking actually modified pixels), `113106` (Full Dates Retained), `113107` (Modified Longitudinal Dates), and `113111` (Retain Safe Private Option).
+- **Optional Repeating Group Scrubbing (`scrub_overlays_and_curves`)**: Removes even repeating Curve (`50xx,xxxx`) and Overlay (`60xx,xxxx`) groups when de-identification is active (default `true` when enabled; set `scrub_overlays_and_curves: false` in policy/preview or list specific tags in `keep_tags` to retain them).
+- **Opt-In Burned-In Pixel PHI Redaction**: Disabled by default (`mask_pixel_rects: []`, `auto_mask_burned_in_banner_pct: null`). Explicitly configure rectangular masks (`--deid-mask-rect X,Y,W,H` / `--mask-rect`) and/or top-and-bottom banner percentages (`--deid-mask-burned-in-pct 1..=50` / `DEID_MASK_BURNED_IN_PCT`, skipped when `BurnedInAnnotation (0028,0301)` is explicitly `NO`). Applies to uncompressed native 8-bit and 16-bit grayscale/RGB (`SamplesPerPixel` 1 or 3, interleaved or planar) across all frames, and sets `BurnedInAnnotation (0028,0301)` to `NO` plus CID 7050 `113101` only when pixels were actually masked. Encapsulated `PixelSequence` data is never silently re-encoded (logs a warning and skips masking).
+
+Dry-run previews are available via `POST /api/deid/preview` (`admin` role, including `burned_in_annotation_warning` and `pixel_redaction_configured`) and `tomo deid --dry-run`.
 
 ### 6.3 Outbound `PeerEgressPolicy`
 

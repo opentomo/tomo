@@ -6,7 +6,9 @@ use std::sync::Arc;
 use crate::api::{parse_cors_origins, ServerConfig};
 use crate::audit::AuditSink;
 use crate::auth::{OidcConfig, Role};
-use crate::deid::{DeidConfig, DeidPolicyFile, DeidProfile};
+use crate::deid::{
+    parse_pixel_mask_rect, DeidConfig, DeidPolicyFile, DeidProfile, PixelMaskRect,
+};
 use crate::dimse::{
     build_dimse_tls_acceptor, build_dimse_tls_connector, parse_move_destinations,
     serve_dimse_scp_with_audit_and_shutdown, validate_ae_title, DimseConfig,
@@ -257,6 +259,8 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                        --deidentify-salt <SALT>   HMAC/UID salt for deterministic de-identification\n  \
                        --deid-profile <PROFILE>   PS3.15 profile (basic, retain_longitudinal_dates, retain_safe_private, research_custom)\n  \
                        --deid-policy <PATH>       Optional JSON policy file defining custom keep/remove tags & private creators\n  \
+                       --deid-mask-rect <X,Y,W,H> Opt-in pixel PHI redaction rectangle (repeatable; uncompressed pixels only)\n  \
+                       --deid-mask-burned-in-pct <P> Opt-in top/bottom banner redaction percent 1..=50 (env: DEID_MASK_BURNED_IN_PCT)\n  \
                        --prefetch-auto            Auto-prefetch prior studies via C-FIND/C-MOVE on imaging ingest\n  \
                        --prefetch-source-ae <AE>  Peer AE registered in --dimse-move-dest to query/pull priors from\n  \
                        --prefetch-move-dest-ae <AE> Local C-MOVE destination AE (default: --dimse-ae-title)\n  \
@@ -438,6 +442,14 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let mut deid_mask_rects: Vec<PixelMaskRect> = Vec::new();
+    let mut deid_mask_burned_in_pct: Option<u8> = std::env::var("DEID_MASK_BURNED_IN_PCT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<u8>())
+        .transpose()
+        .map_err(|e| format!("invalid DEID_MASK_BURNED_IN_PCT: {e}"))?;
     let mut allow_dir_ingest_override = parse_bool_env("ALLOW_DIRECTORY_INGEST");
     let mut dimse_host: Option<IpAddr> = std::env::var("DIMSE_HOST")
         .ok()
@@ -869,6 +881,17 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+            "--deid-mask-rect" => {
+                if let Some(v) = args.next() {
+                    deid_mask_rects.push(parse_pixel_mask_rect(&v)?);
+                }
+            }
+            "--deid-mask-burned-in-pct" => {
+                if let Some(v) = args.next() {
+                    let pct: u8 = v.trim().parse()?;
+                    deid_mask_burned_in_pct = Some(pct);
+                }
+            }
             "--allow-directory-ingest" => {
                 allow_dir_ingest_override = Some(true);
             }
@@ -1154,8 +1177,17 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut deid = DeidConfig {
         enabled: deid_enabled,
         salt: deid_salt.unwrap_or(default_deid.salt),
+        mask_pixel_rects: deid_mask_rects,
+        auto_mask_burned_in_banner_pct: deid_mask_burned_in_pct,
         ..default_deid
     };
+    if let Some(pct) = deid.auto_mask_burned_in_banner_pct {
+        if !(1..=50).contains(&pct) {
+            return Err(
+                format!("invalid --deid-mask-burned-in-pct {pct}; expected 1..=50").into(),
+            );
+        }
+    }
     if let Some(profile_str) = deid_profile_raw {
         deid = deid.with_profile(DeidProfile::parse(&profile_str)?);
     }
@@ -3319,6 +3351,8 @@ pub struct DeidCliOptions {
     pub allow_default_salt: bool,
     pub dry_run: bool,
     pub json: bool,
+    pub mask_pixel_rects: Vec<PixelMaskRect>,
+    pub auto_mask_burned_in_banner_pct: Option<u8>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -3429,6 +3463,20 @@ fn build_deid_cli_config(opts: &DeidCliOptions) -> Result<DeidConfig, String> {
     if let Some(ref policy_path) = opts.policy_path {
         let policy = DeidPolicyFile::load_from_path(policy_path)?;
         policy.apply_to_config(&mut cfg)?;
+    }
+    for rect in &opts.mask_pixel_rects {
+        rect.validate()?;
+        if !cfg.mask_pixel_rects.contains(rect) {
+            cfg.mask_pixel_rects.push(*rect);
+        }
+    }
+    if let Some(pct) = opts.auto_mask_burned_in_banner_pct {
+        if !(1..=50).contains(&pct) {
+            return Err(format!(
+                "invalid --mask-burned-in-pct {pct}; expected 1..=50"
+            ));
+        }
+        cfg.auto_mask_burned_in_banner_pct = Some(pct);
     }
     if cfg.uses_default_salt() && !opts.allow_default_salt {
         return Err(
@@ -3647,6 +3695,8 @@ fn print_deid_usage() {
            --salt <SECRET>            Secret salt for deterministic UID/date pseudonymization (env: DEID_SALT)\n  \
            --uid-root <ROOT>          Custom remapped UID root (env: DEID_UID_ROOT)\n  \
            --allow-default-salt       Allow built-in default salt for non-production tests/demos\n  \
+           --mask-rect <X,Y,W,H>      Opt-in pixel PHI redaction rectangle (alias: --deid-mask-rect; repeatable)\n  \
+           --mask-burned-in-pct <P>   Opt-in top/bottom banner redaction percent 1..=50 (alias: --deid-mask-burned-in-pct)\n  \
            --dry-run                  Parse and de-identify in memory without writing any files\n  \
            --json                     Emit structured zero-PHI JSON report\n  \
            -h, --help                 Print help and exit",
@@ -3669,6 +3719,14 @@ async fn run_deid_subcommand(args: &[String]) -> Result<(), Box<dyn std::error::
         allow_default_salt: false,
         dry_run: false,
         json: false,
+        mask_pixel_rects: Vec::new(),
+        auto_mask_burned_in_banner_pct: std::env::var("DEID_MASK_BURNED_IN_PCT")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(|v| v.parse::<u8>())
+            .transpose()
+            .map_err(|e| format!("invalid DEID_MASK_BURNED_IN_PCT: {e}"))?,
     };
 
     let mut i = 0;
@@ -3710,6 +3768,20 @@ async fn run_deid_subcommand(args: &[String]) -> Result<(), Box<dyn std::error::
             }
             "--allow-default-salt" => {
                 opts.allow_default_salt = true;
+            }
+            "--mask-rect" | "--deid-mask-rect" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("missing value after --mask-rect / --deid-mask-rect")?;
+                opts.mask_pixel_rects.push(parse_pixel_mask_rect(raw)?);
+            }
+            "--mask-burned-in-pct" | "--deid-mask-burned-in-pct" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("missing value after --mask-burned-in-pct / --deid-mask-burned-in-pct")?;
+                opts.auto_mask_burned_in_banner_pct = Some(raw.trim().parse::<u8>()?);
             }
             "--dry-run" => {
                 opts.dry_run = true;
@@ -5471,6 +5543,8 @@ pub async fn run_ingest_offline(opts: &IngestCliOptions) -> IngestCliReport {
             allow_default_salt: opts.allow_default_salt,
             dry_run: true,
             json: opts.json,
+            mask_pixel_rects: Vec::new(),
+            auto_mask_burned_in_banner_pct: None,
         };
         match build_deid_cli_config(&deid_opts) {
             Ok(cfg) => Some(cfg),
@@ -6420,6 +6494,8 @@ mod tests {
             allow_default_salt: false,
             dry_run: false,
             json: true,
+            mask_pixel_rects: Vec::new(),
+            auto_mask_burned_in_banner_pct: None,
         });
         assert!(!missing_salt.ok);
         assert!(missing_salt.detail.contains("default salt"));
@@ -6440,6 +6516,8 @@ mod tests {
                 allow_default_salt: false,
                 dry_run: false,
                 json: true,
+                mask_pixel_rects: Vec::new(),
+                auto_mask_burned_in_banner_pct: None,
             });
             assert!(
                 !res.ok,
@@ -6475,6 +6553,8 @@ mod tests {
             allow_default_salt: true,
             dry_run: true,
             json: true,
+            mask_pixel_rects: Vec::new(),
+            auto_mask_burned_in_banner_pct: None,
         });
         assert!(dry_report.ok, "expected dry-run success: {dry_report:?}");
         assert!(dry_report.dry_run);
