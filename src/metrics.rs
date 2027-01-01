@@ -130,6 +130,10 @@ pub fn classify_http_route(path: &str) -> &'static str {
                 "/api/studies/{study}/documents"
             } else if p.ends_with("/pdf") {
                 "/api/studies/{study}/series/{series}/instances/{sop}/pdf"
+            } else if p.ends_with("/wsi/pyramid") {
+                "/api/studies/{study}/series/{series}/wsi/pyramid"
+            } else if p.contains("/wsi/tiles/") {
+                "/api/studies/{study}/series/{series}/wsi/tiles/{level}/{col}/{row}"
             } else if p.ends_with("/secondary-capture") {
                 "/api/studies/{study}/series/{series}/secondary-capture"
             } else if p.ends_with("/segmentations") {
@@ -323,6 +327,7 @@ pub struct AppMetrics {
     gsps_created_total: AtomicU64,
     rtstructs_created_total: AtomicU64,
     documents_created_total: AtomicU64,
+    wsi_tiles_served_total: AtomicU64,
     sc_created_total: AtomicU64,
     stow_pushes_total: RwLock<BTreeMap<&'static str, u64>>,
     study_complete_duration: LatencyHistogram,
@@ -388,6 +393,7 @@ impl AppMetrics {
             gsps_created_total: AtomicU64::new(0),
             rtstructs_created_total: AtomicU64::new(0),
             documents_created_total: AtomicU64::new(0),
+            wsi_tiles_served_total: AtomicU64::new(0),
             sc_created_total: AtomicU64::new(0),
             stow_pushes_total: RwLock::new(BTreeMap::new()),
             study_complete_duration: LatencyHistogram::default(),
@@ -575,6 +581,10 @@ impl AppMetrics {
 
     pub fn record_document_created(&self) {
         self.documents_created_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_wsi_tile_served(&self) {
+        self.wsi_tiles_served_total.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_sc_created(&self) {
@@ -1111,6 +1121,17 @@ impl AppMetrics {
             out,
             "tomo_documents_created_total {}",
             self.documents_created_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP tomo_wsi_tiles_served_total Total DICOM WSI pyramid tiles rendered and served."
+        );
+        let _ = writeln!(out, "# TYPE tomo_wsi_tiles_served_total counter");
+        let _ = writeln!(
+            out,
+            "tomo_wsi_tiles_served_total {}",
+            self.wsi_tiles_served_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(

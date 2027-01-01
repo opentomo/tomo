@@ -16038,3 +16038,119 @@ async fn test_encapsulated_pdf_upload_stream_wado_part10_roundtrip() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn test_wsi_pyramid_ingest_metadata_and_single_tile_rendering() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DicomLanceStore::new(dir.path().to_path_buf()));
+    let study_uid = "1.2.826.0.1.3680043.77.1";
+    let series_uid = "1.2.826.0.1.3680043.77.1.1";
+
+    let wsi_files = tomo::wsi::build_synthetic_wsi_pyramid_part10(
+        study_uid,
+        series_uid,
+        64,
+        &[(2, 2), (1, 1)],
+    )
+    .unwrap();
+    let raw_bytes: Vec<bytes::Bytes> = wsi_files.into_iter().map(bytes::Bytes::from).collect();
+    let parsed = tomo::dicom_ingest::parse_dicom_instances(&raw_bytes).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert!(!parsed[0].series.is_volumetric);
+    store.ingest(&parsed).await.unwrap();
+
+    let cfg = ServerConfig {
+        api_token: Some("wsi-token".to_string()),
+        ..Default::default()
+    };
+    let app = build_router_with_config(store.clone(), None, cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+
+    // 1. Fetch pyramid descriptor
+    let pyr_resp = client
+        .get(format!(
+            "http://{addr}/api/studies/{study_uid}/series/{series_uid}/wsi/pyramid"
+        ))
+        .header("Authorization", "Bearer wsi-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pyr_resp.status(), reqwest::StatusCode::OK);
+    let pyr: serde_json::Value = pyr_resp.json().await.unwrap();
+    assert_eq!(pyr["base_width"], 128);
+    assert_eq!(pyr["base_height"], 128);
+    assert_eq!(pyr["levels"].as_array().unwrap().len(), 2);
+    assert_eq!(pyr["levels"][0]["downsample"], 1.0);
+    assert_eq!(pyr["levels"][1]["downsample"], 2.0);
+
+    // 2. Render single high-res tile as PNG
+    let png_resp = client
+        .get(format!(
+            "http://{addr}/api/studies/{study_uid}/series/{series_uid}/wsi/tiles/0/1/1?format=png"
+        ))
+        .header("Authorization", "Bearer wsi-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(png_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        png_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    let png_bytes = png_resp.bytes().await.unwrap();
+    assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+    // 3. Render overview tile as JPEG
+    let jpg_resp = client
+        .get(format!(
+            "http://{addr}/api/studies/{study_uid}/series/{series_uid}/wsi/tiles/1/0/0?format=jpeg"
+        ))
+        .header("Authorization", "Bearer wsi-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(jpg_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        jpg_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/jpeg")
+    );
+    let jpg_bytes = jpg_resp.bytes().await.unwrap();
+    assert_eq!(&jpg_bytes[..2], b"\xFF\xD8");
+
+    // 4. Out-of-bounds tile returns 404
+    let oob = client
+        .get(format!(
+            "http://{addr}/api/studies/{study_uid}/series/{series_uid}/wsi/tiles/0/5/5"
+        ))
+        .header("Authorization", "Bearer wsi-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oob.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 5. Prometheus counter tracks served tiles
+    let metrics_text = client
+        .get(format!("http://{addr}/metrics"))
+        .header("Authorization", "Bearer wsi-token")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_text.contains("tomo_wsi_tiles_served_total 2"));
+
+    server.abort();
+}

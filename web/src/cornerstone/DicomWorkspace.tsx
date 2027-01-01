@@ -65,6 +65,7 @@ import {
   nextCineSliceIndex,
 } from './cine';
 import { extractDicomTagRows, filterDicomTagRows } from './dicomTags';
+import { WsiViewerPanel } from './WsiViewerPanel';
 import {
   computeIntensityHistogram,
   type IntensityHistogramResult,
@@ -624,7 +625,12 @@ export function DicomWorkspace({
   }, [series?.series_instance_uid, series?.study_instance_uid, series?.modality]);
 
   useEffect(() => {
-    if (!series || series.frame_count === 0 || series.modality === 'DOC') {
+    if (
+      !series ||
+      series.frame_count === 0 ||
+      series.modality === 'DOC' ||
+      series.modality === 'SM'
+    ) {
       return;
     }
 
@@ -2620,6 +2626,10 @@ export function DicomWorkspace({
         )}
       </section>
     );
+  }
+
+  if (series.modality === 'SM') {
+    return <WsiViewerPanel series={series} />;
   }
 
   if (series.modality === 'DOC') {

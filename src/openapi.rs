@@ -633,6 +633,20 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/studies/{study}/series/{series}/wsi/pyramid",
+        json!({
+            "get": op("Return multi-resolution pyramid metadata for a DICOM Whole-Slide Imaging (SM) series", "read", &["Studies"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/studies/{study}/series/{series}/wsi/tiles/{level}/{col}/{row}",
+        json!({
+            "get": op("Render and stream a single WSI pyramid tile (JPEG/PNG) via O(1) Lance Blob V2 lookup", "read", &["Studies"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/studies/{study}/series/{series}/secondary-capture",
         json!({
             "post": op("Render and ingest a DICOM Secondary Capture (SC) Part-10 RGB image with optional burned-in overlays", "annotate", &["Studies"], None)

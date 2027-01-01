@@ -58,6 +58,7 @@ use crate::fhir::{
 };
 use crate::gsps::{build_gsps_part10, CreateGspsRequest};
 use crate::rtstruct::{build_rtstruct_part10, CreateRtStructRequest};
+use crate::wsi::{parse_wsi_pyramid_from_wado_metadata, resolve_wsi_tile_frame_number};
 use crate::inference::{
     available_models, execute_inference, mask_u8_to_decoded_nifti, InferenceConfig,
     InferenceError, InferenceRequest, MODEL_RADIOMICS_QC,
@@ -1020,6 +1021,14 @@ pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> 
         .route(
             "/api/studies/{study}/series/{series}/instances/{sop}/pdf",
             get(get_encapsulated_pdf),
+        )
+        .route(
+            "/api/studies/{study}/series/{series}/wsi/pyramid",
+            get(get_wsi_pyramid),
+        )
+        .route(
+            "/api/studies/{study}/series/{series}/wsi/tiles/{level}/{col}/{row}",
+            get(get_wsi_tile),
         )
         .route(
             "/api/studies/{study}/series/{series}/secondary-capture",
@@ -4678,6 +4687,137 @@ async fn create_series_encapsulated_pdf(
         })),
     )
         .into_response())
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct WsiTileQuery {
+    #[serde(default)]
+    format: Option<String>,
+    #[serde(default)]
+    quality: Option<u8>,
+}
+
+async fn get_wsi_pyramid(
+    State(state): State<AppState>,
+    AxumPath((study, series)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let meta_list = state.store.get_series_wado_metadata(&study, &series).await?;
+    let Some(pyramid) = parse_wsi_pyramid_from_wado_metadata(&study, &series, &meta_list) else {
+        return Err(ApiError::NotFound(format!(
+            "WSI pyramid not found for series: {study}/{series}"
+        )));
+    };
+    Ok(Json(pyramid))
+}
+
+async fn get_wsi_tile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath((study, series, level, col, row)): AxumPath<(String, String, usize, u32, u32)>,
+    Query(query): Query<WsiTileQuery>,
+) -> Result<Response, ApiError> {
+    let meta_list = state.store.get_series_wado_metadata(&study, &series).await?;
+    let Some(pyramid) = parse_wsi_pyramid_from_wado_metadata(&study, &series, &meta_list) else {
+        return Err(ApiError::NotFound(format!(
+            "WSI pyramid not found for series: {study}/{series}"
+        )));
+    };
+    let Some(level_info) = pyramid.levels.get(level) else {
+        return Err(ApiError::NotFound(format!("WSI level {level} not found")));
+    };
+    if col >= level_info.tiles_x || row >= level_info.tiles_y {
+        return Err(ApiError::NotFound(format!(
+            "WSI tile ({col}, {row}) out of bounds for level {level} ({}x{})",
+            level_info.tiles_x, level_info.tiles_y
+        )));
+    }
+    let Some(instance_meta) = meta_list.iter().find(|m| {
+        m.get("00080018")
+            .and_then(|e| e.get("Value"))
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|s| s.as_str())
+            .is_some_and(|u| u.trim() == level_info.sop_instance_uid)
+    }) else {
+        return Err(ApiError::NotFound(format!(
+            "WSI instance metadata missing for level {level}"
+        )));
+    };
+
+    let Some(frame_number) = resolve_wsi_tile_frame_number(level_info, instance_meta, col, row)
+    else {
+        if level_info
+            .dimension_organization_type
+            .eq_ignore_ascii_case("TILED_SPARSE")
+        {
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+        return Err(ApiError::NotFound(format!(
+            "WSI tile ({col}, {row}) frame not found at level {level}"
+        )));
+    };
+
+    let format = match query
+        .format
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => RenderedImageFormat::Png,
+        Some("jpeg") | Some("jpg") => RenderedImageFormat::Jpeg,
+        _ => {
+            let accept = headers
+                .get(ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if accept.to_ascii_lowercase().contains("image/png")
+                && !accept.to_ascii_lowercase().contains("image/jpeg")
+            {
+                RenderedImageFormat::Png
+            } else {
+                RenderedImageFormat::Jpeg
+            }
+        }
+    };
+    let quality = parse_quality_param(Some(query.quality.unwrap_or(85)))
+        .map_err(ApiError::BadRequest)?;
+    let opts = RenderOptions {
+        window: None,
+        viewport: None,
+        quality,
+    };
+
+    let mut blobs = state
+        .store
+        .read_frames_for_render(
+            &study,
+            &series,
+            &level_info.sop_instance_uid,
+            &[frame_number],
+        )
+        .await?;
+    let Some(blob) = blobs.pop() else {
+        return Err(ApiError::NotFound(format!(
+            "WSI tile frame {frame_number} missing in store"
+        )));
+    };
+
+    let encoded = tokio::task::spawn_blocking(move || render_frame_blob(blob, format, &opts))
+        .await
+        .map_err(|e| ApiError::BadRequest(e.to_string()))?
+        .map_err(ApiError::BadRequest)?;
+
+    state.metrics.record_wsi_tile_served();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, format.content_type())
+        .header(
+            axum::http::header::CACHE_CONTROL,
+            "private, max-age=300",
+        )
+        .header(axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(encoded))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
 }
 
 async fn create_series_secondary_capture(
