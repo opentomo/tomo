@@ -4,74 +4,32 @@ import {
   ApiForbiddenError,
   type ApiRole,
   ApiUnauthorizedError,
-  type AuditTailReport,
-  buildAuditLogCsv,
   bulkUpdateSeriesTags,
   type BulkTagSeriesTarget,
-  cancelJob,
-  cancelWorkitem,
   type CohortExportFormat,
   type CohortScope,
-  compactDatasets,
   createSecondaryCapture,
   type CreateSecondaryCaptureResponse,
-  createWebhookTarget,
-  createWorkitem,
   type DatasetVersionsReport,
-  type DeidDateStrategy,
-  type DeidPreviewReport,
-  type DeidProfile,
   deleteSeries,
-  deleteGatewayPeer,
-  deleteGatewayPeerPolicy,
-  deleteSavedSqlQuery,
   deleteStudy,
-  deleteWebhookTarget,
-  deleteWorkitem,
   downloadCohortExport,
   downloadSeriesNifti,
   downloadSeriesZip,
   downloadStudyZip,
-  fetchAuditLog,
   fetchDatasetVersions,
-  fetchGatewayPeerPolicy,
-  fetchGatewayStatus,
   fetchInferenceModels,
-  fetchJobs,
-  fetchOutboundQueueStatus,
-  fetchSavedSqlQueries,
   fetchStats,
-  fetchWebhooks,
-  fetchWorkitems,
-  flushGatewaySpool,
-  type GatewayPeerTestResponse,
-  type GatewayStatusResponse,
   getAuthToken,
   importNiftiSegmentation,
   type InferenceModelDescriptor,
   type InferenceRunResponse,
   ingestDirectory,
-  type JobRecord,
-  type MwlQueryResponse,
-  type OutboundQueueStatus,
   parseTagListInput,
-  type PeerEgressPolicy,
   prefetchStudyPriors,
   type PrefetchExecutionReport,
-  previewDeidPolicy,
-  queryGatewayMwl,
-  reembedDatasets,
-  registerGatewayPeer,
-  replaceGatewayCallingAes,
-  type RetentionReport,
-  retryOutboundJob,
   routeStudyToPacs,
-  runLakehouseSql,
-  runRetentionPolicy,
   runSeriesInference,
-  testGatewayPeer,
-  type SavedSqlQuery,
-  saveSqlQuery,
   type ScBoundingBox,
   searchByImage,
   type SearchFacetFilters,
@@ -80,29 +38,13 @@ import {
   seedPhantoms,
   setAuthToken,
   type SimilarFrameHit,
-  type SqlQueryResponse,
-  startCompactJob,
-  startReembedJob,
   subscribeServerEvents,
-  testWebhookTarget,
-  transitionWorkitemState,
   uploadDicomFiles,
-  upsertGatewayPeerPolicy,
-  type UpsPriority,
-  type UpsState,
   type UpsWorkitem,
   type SeriesSummary,
   type StoreStats,
-  type WebhooksListResponse,
   type StudySummary,
-  type WorkitemsListResponse,
 } from './api/client';
-import {
-  buildSqlCsvContent,
-  formatSqlCellValue,
-  SQL_LAKEHOUSE_PRESETS,
-} from './api/sqlPresets';
-import { computeCohortAnalytics } from './cornerstone/cohortCharts';
 import { DicomWorkspace } from './cornerstone/DicomWorkspace';
 import { purgeCornerstoneMemory } from './cornerstone/init';
 import { INITIAL_CATALOG_STATUS, resolveStatusAfterRefresh } from './statusMessage';
@@ -112,6 +54,15 @@ import {
   pickBestPriorForStudy,
 } from './cornerstone/priorPairing';
 import { isEditableEventTarget, WORKSTATION_SHORTCUTS } from './cornerstone/workstationShortcuts';
+import { AnalyticsModal, type AnalyticsModalHandle } from './components/AnalyticsModal';
+import { AuditLogModal, type AuditLogModalHandle } from './components/AuditLogModal';
+import { DeidPreviewModal, type DeidPreviewModalHandle } from './components/DeidPreviewModal';
+import { triggerBlobDownload } from './components/dialogUtils';
+import { GatewayModal, type GatewayModalHandle } from './components/GatewayModal';
+import { MaintenanceModal, type MaintenanceModalHandle } from './components/MaintenanceModal';
+import { SqlExplorerModal, type SqlExplorerModalHandle } from './components/SqlExplorerModal';
+import { WebhooksModal, type WebhooksModalHandle } from './components/WebhooksModal';
+import { WorklistModal, type WorklistModalHandle } from './components/WorklistModal';
 
 const MODALITY_FILTERS = ['ALL', 'CT', 'MR', 'SR', 'SEG'];
 const SEARCH_MODES: { id: SearchMode; label: string }[] = [
@@ -119,18 +70,6 @@ const SEARCH_MODES: { id: SearchMode; label: string }[] = [
   { id: 'bm25', label: 'BM25' },
   { id: 'vector', label: 'Vector' },
 ];
-
-function triggerBlobDownload(blob: Blob, filename: string): void {
-  const objectUrl = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = objectUrl;
-  link.download = filename;
-  link.style.display = 'none';
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(objectUrl), 0);
-}
 
 function SeriesThumbnail({ url, modality }: { url: string | null; modality: string }) {
   const hasToken = Boolean(getAuthToken());
@@ -224,21 +163,16 @@ export function App() {
   const [exportTag, setExportTag] = useState('');
   const [exportLimit, setExportLimit] = useState('');
 
-  const maintDialogRef = useRef<HTMLDialogElement | null>(null);
-  const [reembedScope, setReembedScope] = useState<'all' | 'study'>('all');
-  const [reembedStudyUid, setReembedStudyUid] = useState('');
-  const [reembedBatchSize, setReembedBatchSize] = useState('32');
-  const [reembedOnlyStale, setReembedOnlyStale] = useState(false);
-  const [compactRetainVersions, setCompactRetainVersions] = useState('1');
-  const [compactDeleteUnverified, setCompactDeleteUnverified] = useState(false);
-  const [retentionCutoffDate, setRetentionCutoffDate] = useState('2025-01-01');
-  const [retentionExcludeTags, setRetentionExcludeTags] = useState('validated,baseline');
-  const [retentionCompactAfter, setRetentionCompactAfter] = useState(true);
-  const [retentionPreview, setRetentionPreview] = useState<RetentionReport | null>(null);
-  const [retentionBusy, setRetentionBusy] = useState(false);
-  const [jobs, setJobs] = useState<JobRecord[]>([]);
+  const maintModalRef = useRef<MaintenanceModalHandle | null>(null);
+  const auditModalRef = useRef<AuditLogModalHandle | null>(null);
+  const deidModalRef = useRef<DeidPreviewModalHandle | null>(null);
+  const webhooksModalRef = useRef<WebhooksModalHandle | null>(null);
+  const sqlModalRef = useRef<SqlExplorerModalHandle | null>(null);
+  const analyticsModalRef = useRef<AnalyticsModalHandle | null>(null);
+  const worklistModalRef = useRef<WorklistModalHandle | null>(null);
+  const gatewayModalRef = useRef<GatewayModalHandle | null>(null);
+
   const [activeJobCount, setActiveJobCount] = useState(0);
-  const seenTerminalJobIdsRef = useRef<Set<string>>(new Set());
 
   const imageSearchDialogRef = useRef<HTMLDialogElement | null>(null);
   const visualFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -256,54 +190,6 @@ export function App() {
   const [bulkIncludeNonImaging, setBulkIncludeNonImaging] = useState(false);
   const [bulkTagError, setBulkTagError] = useState<string | null>(null);
   const [bulkTagBusy, setBulkTagBusy] = useState(false);
-
-  const auditDialogRef = useRef<HTMLDialogElement | null>(null);
-  const [auditReport, setAuditReport] = useState<AuditTailReport | null>(null);
-  const [auditLoading, setAuditLoading] = useState(false);
-  const [auditError, setAuditError] = useState<string | null>(null);
-  const [auditFilterQuery, setAuditFilterQuery] = useState('');
-  const [auditFilterOutcome, setAuditFilterOutcome] = useState('ALL');
-  const [auditFilterRole, setAuditFilterRole] = useState('ALL');
-
-  const deidDialogRef = useRef<HTMLDialogElement | null>(null);
-  const [deidSourceMode, setDeidSourceMode] = useState<'series' | 'json'>('json');
-  const [deidProfile, setDeidProfile] = useState<DeidProfile>('basic');
-  const [deidDateStrategy, setDeidDateStrategy] = useState<DeidDateStrategy>('generalize_year');
-  const [deidSaltInput, setDeidSaltInput] = useState('');
-  const [deidKeepStudyYear, setDeidKeepStudyYear] = useState(true);
-  const [deidKeepTagsInput, setDeidKeepTagsInput] = useState('');
-  const [deidRemoveTagsInput, setDeidRemoveTagsInput] = useState('');
-  const [deidSafeCreatorsInput, setDeidSafeCreatorsInput] = useState('');
-  const [deidCustomJsonInput, setDeidCustomJsonInput] = useState(
-    JSON.stringify(
-      {
-        '00100010': { vr: 'PN', Value: [{ Alphabetic: 'Doe^Jane' }] },
-        '00100020': { vr: 'LO', Value: ['PAT-12345'] },
-        '00080020': { vr: 'DA', Value: ['20260415'] },
-        '00080060': { vr: 'CS', Value: ['CT'] },
-      },
-      null,
-      2,
-    ),
-  );
-  const [deidBusy, setDeidBusy] = useState(false);
-  const [deidError, setDeidError] = useState<string | null>(null);
-  const [deidReport, setDeidReport] = useState<DeidPreviewReport | null>(null);
-
-  const webhooksDialogRef = useRef<HTMLDialogElement | null>(null);
-  const [webhooksData, setWebhooksData] = useState<WebhooksListResponse | null>(null);
-  const [webhooksLoading, setWebhooksLoading] = useState(false);
-  const [webhooksError, setWebhooksError] = useState<string | null>(null);
-  const [webhookUrlInput, setWebhookUrlInput] = useState('');
-  const [webhookSecretInput, setWebhookSecretInput] = useState('');
-  const [webhookSelectedEvents, setWebhookSelectedEvents] = useState<string[]>([
-    'study.ingested',
-    'sr.created',
-    'study.deleted',
-    'series.deleted',
-    'retention.completed',
-  ]);
-  const [webhookBusy, setWebhookBusy] = useState(false);
 
   const routeDialogRef = useRef<HTMLDialogElement | null>(null);
   const [routeStudy, setRouteStudy] = useState<StudySummary | null>(null);
@@ -325,17 +211,6 @@ export function App() {
   const [prefetchReport, setPrefetchReport] = useState<PrefetchExecutionReport | null>(null);
   const shortcutsDialogRef = useRef<HTMLDialogElement | null>(null);
 
-  const sqlDialogRef = useRef<HTMLDialogElement | null>(null);
-  const [sqlText, setSqlText] = useState(SQL_LAKEHOUSE_PRESETS[0].sql);
-  const [sqlMaxRows, setSqlMaxRows] = useState('500');
-  const [sqlBusy, setSqlBusy] = useState(false);
-  const [sqlError, setSqlError] = useState<string | null>(null);
-  const [sqlResult, setSqlResult] = useState<SqlQueryResponse | null>(null);
-  const [savedSqlQueries, setSavedSqlQueries] = useState<SavedSqlQuery[]>([]);
-  const [savedSqlName, setSavedSqlName] = useState('');
-  const [savedSqlBusy, setSavedSqlBusy] = useState(false);
-  const [savedSqlNotice, setSavedSqlNotice] = useState<string | null>(null);
-  const analyticsDialogRef = useRef<HTMLDialogElement | null>(null);
 
   const niftiDialogRef = useRef<HTMLDialogElement | null>(null);
   const niftiFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -346,15 +221,6 @@ export function App() {
   const [niftiBusy, setNiftiBusy] = useState(false);
   const [niftiError, setNiftiError] = useState<string | null>(null);
 
-  const worklistDialogRef = useRef<HTMLDialogElement | null>(null);
-  const [worklistData, setWorklistData] = useState<WorkitemsListResponse | null>(null);
-  const [worklistFilterState, setWorklistFilterState] = useState<UpsState | 'ALL'>('ALL');
-  const [worklistLoading, setWorklistLoading] = useState(false);
-  const [worklistBusy, setWorklistBusy] = useState(false);
-  const [worklistError, setWorklistError] = useState<string | null>(null);
-  const [workitemStepLabel, setWorkitemStepLabel] = useState('Clinical & AI Nodule Review');
-  const [workitemLabelInput, setWorkitemLabelInput] = useState('AI_TRIAGE');
-  const [workitemPriority, setWorkitemPriority] = useState<UpsPriority>('HIGH');
   const [sseConnected, setSseConnected] = useState(false);
 
   const inferenceDialogRef = useRef<HTMLDialogElement | null>(null);
@@ -386,359 +252,6 @@ export function App() {
   const [scBusy, setScBusy] = useState(false);
   const [scError, setScError] = useState<string | null>(null);
   const [scResult, setScResult] = useState<CreateSecondaryCaptureResponse | null>(null);
-
-  const gatewayDialogRef = useRef<HTMLDialogElement | null>(null);
-  const [gatewayStatus, setGatewayStatus] = useState<GatewayStatusResponse | null>(null);
-  const [gatewayLoading, setGatewayLoading] = useState(false);
-  const [gatewayError, setGatewayError] = useState<string | null>(null);
-  const [gatewayPeerTesting, setGatewayPeerTesting] = useState<Record<string, boolean>>({});
-  const [gatewayPeerResults, setGatewayPeerResults] = useState<
-    Record<string, GatewayPeerTestResponse>
-  >({});
-  const [gatewayFlushing, setGatewayFlushing] = useState(false);
-  const [gatewayActionStatus, setGatewayActionStatus] = useState<string | null>(null);
-  const [gatewayNewPeerAe, setGatewayNewPeerAe] = useState('');
-  const [gatewayNewPeerEndpoint, setGatewayNewPeerEndpoint] = useState('');
-  const [gatewayPeerSaving, setGatewayPeerSaving] = useState(false);
-  const [gatewayPeerDeleting, setGatewayPeerDeleting] = useState<Record<string, boolean>>({});
-  const [outboundStatus, setOutboundStatus] = useState<OutboundQueueStatus | null>(null);
-  const [outboundRetrying, setOutboundRetrying] = useState<Record<string, boolean>>({});
-  const [callingAesInput, setCallingAesInput] = useState('');
-  const [callingAesSaving, setCallingAesSaving] = useState(false);
-  const [editingPolicyAe, setEditingPolicyAe] = useState<string | null>(null);
-  const [policyTransferSyntax, setPolicyTransferSyntax] = useState('');
-  const [policyStripPrivate, setPolicyStripPrivate] = useState(false);
-  const [policyStripTagsInput, setPolicyStripTagsInput] = useState('');
-  const [policyTagOverridesInput, setPolicyTagOverridesInput] = useState('');
-  const [policyConfigured, setPolicyConfigured] = useState(false);
-  const [policyBusy, setPolicyBusy] = useState(false);
-  const [mwlSourceAe, setMwlSourceAe] = useState('');
-  const [mwlModality, setMwlModality] = useState('');
-  const [mwlDate, setMwlDate] = useState('');
-  const [mwlAccession, setMwlAccession] = useState('');
-  const [mwlPatientId, setMwlPatientId] = useState('');
-  const [mwlBusy, setMwlBusy] = useState(false);
-  const [mwlResult, setMwlResult] = useState<MwlQueryResponse | null>(null);
-
-  const loadGatewayStatus = useCallback(async () => {
-    setGatewayLoading(true);
-    setGatewayError(null);
-    try {
-      const next = await fetchGatewayStatus();
-      setGatewayStatus(next);
-      setCallingAesInput(next.dimse_allowed_calling_aes.join(', '));
-      setMwlSourceAe((prev) => {
-        if (prev && next.peers.some((p) => p.ae_title === prev && p.supports_prefetch)) {
-          return prev;
-        }
-        const firstDimse = next.peers.find((p) => p.supports_prefetch);
-        return firstDimse ? firstDimse.ae_title : '';
-      });
-      void fetchOutboundQueueStatus()
-        .then(setOutboundStatus)
-        .catch(() => setOutboundStatus(null));
-    } catch (err) {
-      if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
-        setGatewayError(err.message);
-      } else {
-        setGatewayError(err instanceof Error ? err.message : 'Failed to load gateway status.');
-      }
-    } finally {
-      setGatewayLoading(false);
-    }
-  }, []);
-
-  const handleSaveCallingAes = useCallback(
-    async (e: FormEvent<HTMLFormElement>) => {
-      e.preventDefault();
-      setGatewayError(null);
-      setGatewayActionStatus(null);
-      setCallingAesSaving(true);
-      try {
-        const list = callingAesInput
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean);
-        const res = await replaceGatewayCallingAes(list);
-        setGatewayActionStatus(
-          res.enforced
-            ? `Updated calling-AE allowlist (${res.allowed_calling_aes.join(', ')}).`
-            : 'Cleared runtime calling-AE allowlist (any calling AE permitted).',
-        );
-        await loadGatewayStatus();
-      } catch (err) {
-        setGatewayError(
-          err instanceof Error ? err.message : 'Failed updating calling-AE allowlist.',
-        );
-      } finally {
-        setCallingAesSaving(false);
-      }
-    },
-    [callingAesInput, loadGatewayStatus],
-  );
-
-  const handleOpenPolicyEditor = useCallback(async (aeTitle: string) => {
-    setGatewayError(null);
-    setGatewayActionStatus(null);
-    setEditingPolicyAe(aeTitle);
-    setPolicyBusy(true);
-    try {
-      const resp = await fetchGatewayPeerPolicy(aeTitle);
-      setPolicyConfigured(resp.configured);
-      setPolicyTransferSyntax(resp.policy.target_transfer_syntax ?? '');
-      setPolicyStripPrivate(Boolean(resp.policy.strip_private_tags));
-      setPolicyStripTagsInput((resp.policy.strip_tags ?? []).join(', '));
-      setPolicyTagOverridesInput(
-        Object.entries(resp.policy.tag_overrides ?? {})
-          .map(([k, v]) => `${k}=${v}`)
-          .join('\n'),
-      );
-    } catch (err) {
-      setGatewayError(
-        err instanceof Error ? err.message : `Failed loading policy for ${aeTitle}.`,
-      );
-    } finally {
-      setPolicyBusy(false);
-    }
-  }, []);
-
-  const handleSavePeerPolicy = useCallback(
-    async (e: FormEvent<HTMLFormElement>) => {
-      e.preventDefault();
-      if (!editingPolicyAe) return;
-      setGatewayError(null);
-      setGatewayActionStatus(null);
-      const tagOverrides: Record<string, string> = {};
-      for (const rawLine of policyTagOverridesInput.split('\n')) {
-        const line = rawLine.trim();
-        if (!line) continue;
-        const eqIdx = line.indexOf('=');
-        if (eqIdx <= 0) {
-          setGatewayError(`Invalid tag override "${line}": expected GGGGEEEE=VALUE.`);
-          return;
-        }
-        tagOverrides[line.slice(0, eqIdx).trim()] = line.slice(eqIdx + 1).trim();
-      }
-      const stripTags = policyStripTagsInput
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const payload: PeerEgressPolicy = {
-        target_transfer_syntax: policyTransferSyntax.trim() || null,
-        tag_overrides: tagOverrides,
-        strip_tags: stripTags,
-        strip_private_tags: policyStripPrivate,
-      };
-      setPolicyBusy(true);
-      try {
-        await upsertGatewayPeerPolicy(editingPolicyAe, payload);
-        setPolicyConfigured(true);
-        setGatewayActionStatus(`Saved egress policy for ${editingPolicyAe}.`);
-        await loadGatewayStatus();
-      } catch (err) {
-        setGatewayError(
-          err instanceof Error ? err.message : `Failed saving policy for ${editingPolicyAe}.`,
-        );
-      } finally {
-        setPolicyBusy(false);
-      }
-    },
-    [
-      editingPolicyAe,
-      policyStripPrivate,
-      policyStripTagsInput,
-      policyTagOverridesInput,
-      policyTransferSyntax,
-      loadGatewayStatus,
-    ],
-  );
-
-  const handleDeletePeerPolicy = useCallback(async () => {
-    if (!editingPolicyAe) return;
-    setGatewayError(null);
-    setGatewayActionStatus(null);
-    setPolicyBusy(true);
-    try {
-      await deleteGatewayPeerPolicy(editingPolicyAe);
-      setGatewayActionStatus(`Removed egress policy for ${editingPolicyAe}.`);
-      setEditingPolicyAe(null);
-      await loadGatewayStatus();
-    } catch (err) {
-      setGatewayError(
-        err instanceof Error ? err.message : `Failed removing policy for ${editingPolicyAe}.`,
-      );
-    } finally {
-      setPolicyBusy(false);
-    }
-  }, [editingPolicyAe, loadGatewayStatus]);
-
-  const handleRetryOutboundJob = useCallback(
-    async (jobId: string) => {
-      setGatewayError(null);
-      setGatewayActionStatus(null);
-      setOutboundRetrying((prev) => ({ ...prev, [jobId]: true }));
-      try {
-        await retryOutboundJob(jobId);
-        setGatewayActionStatus(`Queued retry for outbound job ${jobId}.`);
-        await loadGatewayStatus();
-      } catch (err) {
-        setGatewayError(
-          err instanceof Error ? err.message : `Failed retrying outbound job ${jobId}.`,
-        );
-      } finally {
-        setOutboundRetrying((prev) => ({ ...prev, [jobId]: false }));
-      }
-    },
-    [loadGatewayStatus],
-  );
-
-  const handleQueryMwl = useCallback(
-    async (e: FormEvent<HTMLFormElement>) => {
-      e.preventDefault();
-      if (!mwlSourceAe.trim()) {
-        setGatewayError('Select a DIMSE peer to query MWL.');
-        return;
-      }
-      setGatewayError(null);
-      setGatewayActionStatus(null);
-      setMwlBusy(true);
-      try {
-        const res = await queryGatewayMwl({
-          source_ae: mwlSourceAe.trim(),
-          modality: mwlModality.trim() || undefined,
-          scheduled_date: mwlDate.trim() || undefined,
-          accession_number: mwlAccession.trim() || undefined,
-          patient_id: mwlPatientId.trim() || undefined,
-          limit: 50,
-        });
-        setMwlResult(res);
-        setGatewayActionStatus(`MWL query against ${res.source_ae}: ${res.count} item(s).`);
-      } catch (err) {
-        setGatewayError(err instanceof Error ? err.message : 'MWL query failed.');
-      } finally {
-        setMwlBusy(false);
-      }
-    },
-    [mwlAccession, mwlDate, mwlModality, mwlPatientId, mwlSourceAe],
-  );
-
-  const handleTestGatewayPeer = useCallback(async (aeTitle: string) => {
-    setGatewayError(null);
-    setGatewayActionStatus(null);
-    setGatewayPeerTesting((prev) => ({ ...prev, [aeTitle]: true }));
-    try {
-      const res = await testGatewayPeer(aeTitle);
-      setGatewayPeerResults((prev) => ({ ...prev, [aeTitle]: res }));
-      setGatewayActionStatus(
-        res.ok
-          ? `Peer ${aeTitle}: reachable (${res.latency_ms}ms)`
-          : `Peer ${aeTitle}: failed (${res.detail})`,
-      );
-    } catch (err) {
-      if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
-        setGatewayError(err.message);
-      } else {
-        setGatewayError(err instanceof Error ? err.message : `Failed testing peer ${aeTitle}.`);
-      }
-    } finally {
-      setGatewayPeerTesting((prev) => ({ ...prev, [aeTitle]: false }));
-    }
-  }, []);
-
-  const handleFlushGatewaySpool = useCallback(
-    async (studyUidHash?: string) => {
-      setGatewayError(null);
-      setGatewayActionStatus(null);
-      setGatewayFlushing(true);
-      try {
-        const res = await flushGatewaySpool(studyUidHash);
-        const noun = res.flushed_studies === 1 ? 'study' : 'studies';
-        setGatewayActionStatus(
-          `Flushed ${res.flushed_studies} ${noun} (${res.total_sops} SOPs).`,
-        );
-        await loadGatewayStatus();
-      } catch (err) {
-        if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
-          setGatewayError(err.message);
-        } else {
-          setGatewayError(err instanceof Error ? err.message : 'Failed to flush spool.');
-        }
-      } finally {
-        setGatewayFlushing(false);
-      }
-    },
-    [loadGatewayStatus],
-  );
-
-  const handleRegisterGatewayPeer = useCallback(
-    async (e: FormEvent<HTMLFormElement>) => {
-      e.preventDefault();
-      const ae = gatewayNewPeerAe.trim();
-      const endpoint = gatewayNewPeerEndpoint.trim();
-      if (!ae || !endpoint) {
-        setGatewayError('AE title and endpoint URI are required.');
-        return;
-      }
-      setGatewayError(null);
-      setGatewayActionStatus(null);
-      setGatewayPeerSaving(true);
-      try {
-        const created = await registerGatewayPeer(ae, endpoint);
-        setGatewayNewPeerAe('');
-        setGatewayNewPeerEndpoint('');
-        setGatewayActionStatus(`Registered peer ${created.ae_title} (${created.protocol}).`);
-        await loadGatewayStatus();
-        void fetchStats()
-          .then(setStats)
-          .catch(() => undefined);
-      } catch (err) {
-        if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
-          setGatewayError(err.message);
-        } else {
-          setGatewayError(err instanceof Error ? err.message : `Failed registering peer ${ae}.`);
-        }
-      } finally {
-        setGatewayPeerSaving(false);
-      }
-    },
-    [gatewayNewPeerAe, gatewayNewPeerEndpoint, loadGatewayStatus],
-  );
-
-  const handleDeleteGatewayPeer = useCallback(
-    async (aeTitle: string) => {
-      setGatewayError(null);
-      setGatewayActionStatus(null);
-      setGatewayPeerDeleting((prev) => ({ ...prev, [aeTitle]: true }));
-      try {
-        await deleteGatewayPeer(aeTitle);
-        setGatewayPeerResults((prev) => {
-          const next = { ...prev };
-          delete next[aeTitle];
-          return next;
-        });
-        setGatewayActionStatus(`Removed peer ${aeTitle}.`);
-        await loadGatewayStatus();
-        void fetchStats()
-          .then(setStats)
-          .catch(() => undefined);
-      } catch (err) {
-        if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
-          setGatewayError(err.message);
-        } else {
-          setGatewayError(err instanceof Error ? err.message : `Failed removing peer ${aeTitle}.`);
-        }
-      } finally {
-        setGatewayPeerDeleting((prev) => ({ ...prev, [aeTitle]: false }));
-      }
-    },
-    [loadGatewayStatus],
-  );
-
-  const openGatewayDialog = useCallback(() => {
-    setGatewayActionStatus(null);
-    gatewayDialogRef.current?.showModal();
-    void loadGatewayStatus();
-  }, [loadGatewayStatus]);
 
   const bulkTargetSeries = useMemo<BulkTagSeriesTarget[]>(() => {
     const targets: BulkTagSeriesTarget[] = [];
@@ -773,6 +286,12 @@ export function App() {
   const currentRole: ApiRole = stats?.current_role ?? 'admin';
   const canAnnotate = currentRole === 'annotate' || currentRole === 'admin';
   const canAdmin = currentRole === 'admin';
+
+  const refreshStatsQuiet = useCallback(() => {
+    void fetchStats()
+      .then(setStats)
+      .catch(() => undefined);
+  }, []);
 
   const refreshData = useCallback(
     async (
@@ -840,9 +359,7 @@ export function App() {
           ev.event === 'gateway.calling_aes_updated' ||
           ev.event === 'gateway.peer_policy_updated'
         ) {
-          if (gatewayDialogRef.current?.open) {
-            void loadGatewayStatus();
-          }
+          gatewayModalRef.current?.refreshIfOpen();
           void fetchStats()
             .then(setStats)
             .catch(() => undefined);
@@ -871,11 +388,8 @@ export function App() {
               `Prefetch completed from ${String(ev.data.source_ae ?? 'PACS')}: moved ${ev.data.priors_moved} prior(s).`,
             );
           }
-          if (
-            (ev.event === 'study.assembled' || ev.event === 'prefetch.completed') &&
-            gatewayDialogRef.current?.open
-          ) {
-            void loadGatewayStatus();
+          if (ev.event === 'study.assembled' || ev.event === 'prefetch.completed') {
+            gatewayModalRef.current?.refreshIfOpen();
           }
           if (refreshTimer !== null) {
             window.clearTimeout(refreshTimer);
@@ -916,7 +430,6 @@ export function App() {
     studyDateTo,
     cohortTag,
     refreshData,
-    loadGatewayStatus,
   ]);
 
   // Progressive fallback for browsers without native <dialog closedby="any">
@@ -925,22 +438,14 @@ export function App() {
     const dialogs = [
       uploadDialogRef.current,
       exportDialogRef.current,
-      maintDialogRef.current,
       imageSearchDialogRef.current,
       bulkTagDialogRef.current,
-      auditDialogRef.current,
-      webhooksDialogRef.current,
       routeDialogRef.current,
       prefetchDialogRef.current,
-      sqlDialogRef.current,
       shortcutsDialogRef.current,
       niftiDialogRef.current,
-      worklistDialogRef.current,
-      deidDialogRef.current,
       inferenceDialogRef.current,
       scDialogRef.current,
-      analyticsDialogRef.current,
-      gatewayDialogRef.current,
     ].filter((d): d is HTMLDialogElement => d !== null);
     if (dialogs.length === 0) return;
 
@@ -972,96 +477,6 @@ export function App() {
     };
   }, []);
 
-  const executeSqlQuery = useCallback(async (querySql: string, maxRowsRaw: string) => {
-    setSqlBusy(true);
-    setSqlError(null);
-    try {
-      const parsedMax = Number.parseInt(maxRowsRaw, 10);
-      const maxRows = Number.isFinite(parsedMax) && parsedMax >= 1 ? parsedMax : 500;
-      const res = await runLakehouseSql({ sql: querySql, max_rows: maxRows });
-      setSqlResult(res);
-    } catch (err) {
-      if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
-        handleApiError(err, 'SQL query denied');
-      }
-      setSqlError(err instanceof Error ? err.message : 'SQL query failed');
-    } finally {
-      setSqlBusy(false);
-    }
-  }, [handleApiError]);
-
-  const refreshSavedSqlQueries = useCallback(async () => {
-    try {
-      const list = await fetchSavedSqlQueries();
-      setSavedSqlQueries(list);
-    } catch {
-      // ignore on read failure
-    }
-  }, []);
-
-  const openSqlDialog = useCallback(() => {
-    setSqlError(null);
-    setSavedSqlNotice(null);
-    sqlDialogRef.current?.showModal();
-    void refreshSavedSqlQueries();
-  }, [refreshSavedSqlQueries]);
-
-  const handleSaveCurrentSql = async () => {
-    const cleanName = savedSqlName.trim();
-    if (!cleanName || !sqlText.trim() || savedSqlBusy) {
-      setSqlError('Enter a name and non-empty SQL query before saving.');
-      return;
-    }
-    setSavedSqlBusy(true);
-    setSqlError(null);
-    setSavedSqlNotice(null);
-    try {
-      const created = await saveSqlQuery({
-        name: cleanName,
-        sql: sqlText.trim(),
-      });
-      setSavedSqlQueries((prev) => [created, ...prev.filter((q) => q.id !== created.id)]);
-      setSavedSqlName('');
-      setSavedSqlNotice(`Saved "${created.name}" to server storage.`);
-    } catch (err) {
-      if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
-        handleApiError(err, 'Save SQL query denied');
-      }
-      setSqlError(err instanceof Error ? err.message : 'Failed to save SQL query');
-    } finally {
-      setSavedSqlBusy(false);
-    }
-  };
-
-  const handleDeleteSavedSql = async (id: string, name: string) => {
-    if (savedSqlBusy) return;
-    setSavedSqlBusy(true);
-    setSqlError(null);
-    setSavedSqlNotice(null);
-    try {
-      await deleteSavedSqlQuery(id);
-      setSavedSqlQueries((prev) => prev.filter((q) => q.id !== id));
-      setSavedSqlNotice(`Deleted "${name}".`);
-    } catch (err) {
-      if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
-        handleApiError(err, 'Delete saved SQL denied');
-      }
-      setSqlError(err instanceof Error ? err.message : 'Failed to delete saved SQL query');
-    } finally {
-      setSavedSqlBusy(false);
-    }
-  };
-
-  const openAnalyticsDialog = useCallback(() => {
-    const dlg = analyticsDialogRef.current;
-    if (dlg) {
-      dlg.returnValue = '';
-      dlg.showModal();
-    }
-  }, []);
-
-  const cohortAnalytics = useMemo(() => computeCohortAnalytics(studies), [studies]);
-
   // Toggle Keyboard Shortcuts (`?`) and SQL Explorer (`Q`) outside editable controls
   useEffect(() => {
     const onKeyDown = (evt: KeyboardEvent) => {
@@ -1081,15 +496,13 @@ export function App() {
       }
       if ((evt.key === 'q' || evt.key === 'Q') && !authRequired) {
         if (isEditableEventTarget(evt.target)) return;
-        const dialog = sqlDialogRef.current;
-        if (!dialog || dialog.open) return;
         evt.preventDefault();
-        openSqlDialog();
+        sqlModalRef.current?.toggle();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [authRequired, openSqlDialog]);
+  }, [authRequired]);
 
   const currentFacetFilters = (): SearchFacetFilters => ({
     bodyPart,
@@ -1362,139 +775,6 @@ export function App() {
     imageSearchDialogRef.current?.close();
   };
 
-  const openMaintenanceDialog = () => {
-    if (!reembedStudyUid && studies.length > 0) {
-      setReembedStudyUid(studies[0].study_instance_uid);
-    }
-    const dialog = maintDialogRef.current;
-    if (dialog && !dialog.open) {
-      dialog.showModal();
-    }
-    void fetchJobs(20)
-      .then((res) => {
-        for (const j of res.jobs) {
-          if (j.status === 'succeeded' || j.status === 'failed' || j.status === 'cancelled') {
-            seenTerminalJobIdsRef.current.add(j.id);
-          }
-        }
-        setJobs(res.jobs);
-        setActiveJobCount(res.active_count);
-      })
-      .catch(() => {
-        // Optional background job history may not be present in minimal mocks
-      });
-  };
-
-  useEffect(() => {
-    if (activeJobCount === 0 || authRequired) return;
-    let cancelled = false;
-    const timer = window.setInterval(() => {
-      void fetchJobs(20)
-        .then(async (res) => {
-          if (cancelled) return;
-          setJobs(res.jobs);
-          setActiveJobCount(res.active_count);
-          for (const job of res.jobs) {
-            const isTerminal =
-              job.status === 'succeeded' ||
-              job.status === 'failed' ||
-              job.status === 'cancelled';
-            if (!isTerminal || seenTerminalJobIdsRef.current.has(job.id)) continue;
-            seenTerminalJobIdsRef.current.add(job.id);
-            if (job.status === 'succeeded') {
-              await refreshData(query, modality, searchMode, {
-                bodyPart,
-                studyDateFrom,
-                studyDateTo,
-              });
-              setStatusMessage(`Background ${job.kind} job ${job.id} completed.`);
-            } else if (job.status === 'failed') {
-              setStatusMessage(
-                `Background ${job.kind} job ${job.id} failed: ${job.error ?? 'unknown error'}`,
-              );
-            } else if (job.status === 'cancelled') {
-              setStatusMessage(`Background ${job.kind} job ${job.id} cancelled.`);
-            }
-          }
-        })
-        .catch(() => {
-          // Transient poll failures will retry next tick
-        });
-    }, 400);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [activeJobCount, authRequired, bodyPart, modality, query, refreshData, searchMode, studyDateFrom, studyDateTo]);
-
-  const handleStartAsyncReembed = async () => {
-    setBusy(true);
-    try {
-      const parsedBatch = Number.parseInt(reembedBatchSize.trim(), 10);
-      const batchSize =
-        Number.isFinite(parsedBatch) && parsedBatch >= 1 ? Math.min(256, parsedBatch) : 32;
-      const targetStudy = reembedScope === 'study' ? reembedStudyUid.trim() || null : null;
-      const job = await startReembedJob({
-        ...(targetStudy ? { study_uid: targetStudy } : {}),
-        batch_size: batchSize,
-        only_stale: reembedOnlyStale,
-      });
-      setJobs((prev) => [job, ...prev.filter((existing) => existing.id !== job.id)]);
-      if (job.status === 'queued' || job.status === 'running') {
-        setActiveJobCount((prev) => Math.max(prev, 1));
-      }
-      setStatusMessage(`Started background re-embedding job ${job.id}.`);
-    } catch (err) {
-      handleApiError(err, 'Async re-embedding failed');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleStartAsyncCompact = async () => {
-    setBusy(true);
-    try {
-      const parsedRetain = Number.parseInt(compactRetainVersions.trim(), 10);
-      const retainVersions =
-        Number.isFinite(parsedRetain) && parsedRetain >= 1 ? parsedRetain : 1;
-      const job = await startCompactJob({
-        retain_versions: retainVersions,
-        delete_unverified: compactDeleteUnverified,
-      });
-      setJobs((prev) => [job, ...prev.filter((existing) => existing.id !== job.id)]);
-      if (job.status === 'queued' || job.status === 'running') {
-        setActiveJobCount((prev) => Math.max(prev, 1));
-      }
-      setStatusMessage(`Started background compaction job ${job.id}.`);
-    } catch (err) {
-      handleApiError(err, 'Async compaction failed');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleCancelJob = async (jobId: string) => {
-    try {
-      const updated = await cancelJob(jobId);
-      setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)));
-      if (updated.status === 'cancelled') {
-        seenTerminalJobIdsRef.current.add(updated.id);
-        setStatusMessage(`Cancelled job ${updated.id}.`);
-      } else {
-        setStatusMessage(`Cancellation requested for job ${updated.id}.`);
-      }
-    } catch (err) {
-      handleApiError(err, 'Cancel job failed');
-    }
-  };
-
-  const handleMaintDialogClose = () => {
-    const dialog = maintDialogRef.current;
-    if (dialog) {
-      dialog.returnValue = '';
-    }
-  };
-
   const openBulkTagDialog = () => {
     setBulkAddTagsInput('');
     setBulkRemoveTagsInput('');
@@ -1571,85 +851,6 @@ export function App() {
     }
   };
 
-  const refreshAuditLog = async () => {
-    setAuditLoading(true);
-    setAuditError(null);
-    try {
-      const report = await fetchAuditLog(100);
-      setAuditReport(report);
-    } catch (err) {
-      if (err instanceof ApiUnauthorizedError) {
-        auditDialogRef.current?.close();
-        handleApiError(err, 'Audit inspection requires admin authentication');
-      } else {
-        setAuditError(err instanceof Error ? err.message : 'Failed loading audit log');
-      }
-    } finally {
-      setAuditLoading(false);
-    }
-  };
-
-  const openAuditDialog = async () => {
-    setAuditError(null);
-    auditDialogRef.current?.showModal();
-    await refreshAuditLog();
-  };
-
-  const handleAuditDialogClose = () => {
-    const dialog = auditDialogRef.current;
-    if (dialog) {
-      dialog.returnValue = '';
-    }
-  };
-
-  const filteredAuditEntries = useMemo(() => {
-    const raw = auditReport?.entries ?? [];
-    const q = auditFilterQuery.trim().toLowerCase();
-    return raw
-      .filter((entry) => {
-        if (auditFilterOutcome !== 'ALL' && entry.outcome.toLowerCase() !== auditFilterOutcome) {
-          return false;
-        }
-        if (auditFilterRole !== 'ALL' && (entry.actor_role ?? '').toLowerCase() !== auditFilterRole) {
-          return false;
-        }
-        if (!q) return true;
-        const haystack = [
-          String(entry.seq),
-          entry.event,
-          entry.outcome,
-          entry.actor_role ?? '',
-          entry.actor_fingerprint ?? '',
-          JSON.stringify(entry.details ?? {}),
-        ]
-          .join(' ')
-          .toLowerCase();
-        return haystack.includes(q);
-      })
-      .slice()
-      .reverse();
-  }, [auditReport, auditFilterQuery, auditFilterOutcome, auditFilterRole]);
-
-  const handleExportAuditCsv = () => {
-    if (filteredAuditEntries.length === 0) return;
-    const csv = buildAuditLogCsv(filteredAuditEntries);
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-    triggerBlobDownload(blob, 'tomo-audit-log.csv');
-  };
-
-  const openDeidDialog = () => {
-    setDeidError(null);
-    setDeidSourceMode(selectedSeries ? 'series' : 'json');
-    deidDialogRef.current?.showModal();
-  };
-
-  const handleDeidDialogClose = () => {
-    const dialog = deidDialogRef.current;
-    if (dialog) {
-      dialog.returnValue = '';
-    }
-  };
-
   const openInferenceDialog = async (workitem?: UpsWorkitem) => {
     setInferenceError(null);
     setInferenceResult(null);
@@ -1664,9 +865,7 @@ export function App() {
         setSelectedSeries(targetSeries);
       }
       setInferenceWorkitemUid(workitem.workitem_uid);
-      if (worklistDialogRef.current?.open) {
-        worklistDialogRef.current.close();
-      }
+      worklistModalRef.current?.closeIfOpen();
     } else {
       setInferenceWorkitemUid('');
     }
@@ -1843,153 +1042,6 @@ export function App() {
     }
   };
 
-  const handleRunDeidPreview = async (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    setDeidBusy(true);
-    setDeidError(null);
-    try {
-      let dicomJson: Record<string, unknown> | undefined;
-      if (deidSourceMode === 'json' || !selectedSeries) {
-        try {
-          const parsed = JSON.parse(deidCustomJsonInput) as unknown;
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-            throw new Error('Custom DICOM JSON must be a JSON object.');
-          }
-          dicomJson = parsed as Record<string, unknown>;
-        } catch (err) {
-          setDeidError(err instanceof Error ? err.message : 'Invalid DICOM JSON input');
-          setDeidBusy(false);
-          return;
-        }
-      }
-
-      const report = await previewDeidPolicy({
-        ...(deidSourceMode === 'series' && selectedSeries
-          ? {
-              study_uid: selectedSeries.study_instance_uid,
-              series_uid: selectedSeries.series_instance_uid,
-            }
-          : { dicom_json: dicomJson }),
-        profile: deidProfile,
-        date_strategy: deidDateStrategy,
-        ...(deidSaltInput.trim() ? { salt: deidSaltInput.trim() } : {}),
-        keep_study_date_year: deidKeepStudyYear,
-        keep_tags: parseTagListInput(deidKeepTagsInput),
-        remove_tags: parseTagListInput(deidRemoveTagsInput),
-        retain_safe_private_creators: parseTagListInput(deidSafeCreatorsInput),
-      });
-      setDeidReport(report);
-    } catch (err) {
-      if (err instanceof ApiUnauthorizedError || err instanceof ApiForbiddenError) {
-        deidDialogRef.current?.close();
-        handleApiError(err, 'De-ID preview requires admin authentication');
-      } else {
-        setDeidError(err instanceof Error ? err.message : 'Failed running De-ID preview');
-      }
-    } finally {
-      setDeidBusy(false);
-    }
-  };
-
-  const refreshWebhooks = async () => {
-    setWebhooksLoading(true);
-    setWebhooksError(null);
-    try {
-      const data = await fetchWebhooks();
-      setWebhooksData(data);
-    } catch (err) {
-      if (err instanceof ApiUnauthorizedError) {
-        webhooksDialogRef.current?.close();
-        handleApiError(err, 'Webhook management requires admin authentication');
-      } else {
-        setWebhooksError(err instanceof Error ? err.message : 'Failed loading webhooks');
-      }
-    } finally {
-      setWebhooksLoading(false);
-    }
-  };
-
-  const openWebhooksDialog = async () => {
-    setWebhooksError(null);
-    webhooksDialogRef.current?.showModal();
-    await refreshWebhooks();
-  };
-
-  const handleWebhooksDialogClose = () => {
-    const dialog = webhooksDialogRef.current;
-    if (dialog) {
-      dialog.returnValue = '';
-    }
-  };
-
-  const toggleWebhookEvent = (ev: string) => {
-    setWebhookSelectedEvents((prev) =>
-      prev.includes(ev) ? prev.filter((item) => item !== ev) : [...prev, ev],
-    );
-  };
-
-  const handleAddWebhook = async (e: FormEvent) => {
-    e.preventDefault();
-    setWebhookBusy(true);
-    setWebhooksError(null);
-    try {
-      const created = await createWebhookTarget({
-        url: webhookUrlInput.trim(),
-        secret: webhookSecretInput.trim() || undefined,
-        events: webhookSelectedEvents,
-      });
-      setWebhookUrlInput('');
-      setWebhookSecretInput('');
-      setStatusMessage(`Registered webhook ${created.id} (${created.url}).`);
-      await refreshWebhooks();
-      const s = await fetchStats();
-      setStats(s);
-    } catch (err) {
-      if (err instanceof ApiUnauthorizedError) {
-        webhooksDialogRef.current?.close();
-        handleApiError(err, 'Webhook registration requires admin authentication');
-      } else {
-        setWebhooksError(err instanceof Error ? err.message : 'Failed registering webhook');
-      }
-    } finally {
-      setWebhookBusy(false);
-    }
-  };
-
-  const handleTestWebhook = async (id: string) => {
-    setWebhookBusy(true);
-    setWebhooksError(null);
-    try {
-      const rec = await testWebhookTarget(id);
-      setStatusMessage(
-        rec.ok
-          ? `Webhook ${id} test succeeded (HTTP ${rec.status_code ?? 200}, ${rec.attempts} attempt(s)).`
-          : `Webhook ${id} test failed (${rec.error ?? `HTTP ${rec.status_code ?? 'error'}`}).`,
-      );
-      await refreshWebhooks();
-    } catch (err) {
-      setWebhooksError(err instanceof Error ? err.message : 'Failed testing webhook');
-    } finally {
-      setWebhookBusy(false);
-    }
-  };
-
-  const handleDeleteWebhook = async (id: string) => {
-    setWebhookBusy(true);
-    setWebhooksError(null);
-    try {
-      await deleteWebhookTarget(id);
-      setStatusMessage(`Removed webhook ${id}.`);
-      await refreshWebhooks();
-      const s = await fetchStats();
-      setStats(s);
-    } catch (err) {
-      setWebhooksError(err instanceof Error ? err.message : 'Failed removing webhook');
-    } finally {
-      setWebhookBusy(false);
-    }
-  };
-
   const handleDownloadStudyZip = async (study: StudySummary, deidentify = false) => {
     setBusy(true);
     try {
@@ -2080,137 +1132,6 @@ export function App() {
     const dialog = niftiDialogRef.current;
     if (dialog) {
       dialog.returnValue = '';
-    }
-  };
-
-  const refreshWorklist = useCallback(async (nextState: UpsState | 'ALL' = worklistFilterState) => {
-    setWorklistLoading(true);
-    setWorklistError(null);
-    try {
-      const data = await fetchWorkitems(nextState);
-      setWorklistData(data);
-    } catch (err) {
-      if (err instanceof ApiUnauthorizedError) {
-        worklistDialogRef.current?.close();
-        handleApiError(err, 'Worklist requires authentication');
-      } else {
-        setWorklistError(err instanceof Error ? err.message : 'Failed loading worklist');
-      }
-    } finally {
-      setWorklistLoading(false);
-    }
-  }, [handleApiError, worklistFilterState]);
-
-  const openWorklistDialog = async () => {
-    setWorklistError(null);
-    worklistDialogRef.current?.showModal();
-    await refreshWorklist(worklistFilterState);
-  };
-
-  const handleWorklistDialogClose = () => {
-    const dialog = worklistDialogRef.current;
-    if (dialog) {
-      dialog.returnValue = '';
-    }
-  };
-
-  const handleCreateWorkitem = async (e: FormEvent) => {
-    e.preventDefault();
-    const studyUid = selectedSeries?.study_instance_uid ?? studies[0]?.study_instance_uid;
-    if (!studyUid) {
-      setWorklistError('Select or ingest a study first.');
-      return;
-    }
-    setWorklistBusy(true);
-    setWorklistError(null);
-    try {
-      await createWorkitem({
-        study_instance_uid: studyUid,
-        series_instance_uid: selectedSeries?.series_instance_uid,
-        priority: workitemPriority,
-        procedure_step_label: workitemStepLabel.trim() || 'Clinical & AI Review',
-        worklist_label: workitemLabelInput.trim() || 'AI_TRIAGE',
-        patient_id: selectedSeries?.patient_id,
-        patient_name: selectedSeries?.patient_name,
-        modality: selectedSeries?.modality,
-      });
-      await Promise.all([
-        refreshWorklist(worklistFilterState),
-        fetchStats().then(setStats).catch(() => undefined),
-      ]);
-      setStatusMessage('Created UPS-RS worklist item.');
-    } catch (err) {
-      setWorklistError(err instanceof Error ? err.message : 'Failed creating workitem');
-    } finally {
-      setWorklistBusy(false);
-    }
-  };
-
-  const handleWorkitemTransition = async (item: UpsWorkitem, nextState: UpsState) => {
-    setWorklistBusy(true);
-    setWorklistError(null);
-    try {
-      await transitionWorkitemState(item.workitem_uid, {
-        state: nextState,
-        transaction_uid: item.transaction_uid ?? undefined,
-        output_summary:
-          nextState === 'COMPLETED' ? 'Reviewed in Tomo Workstation' : undefined,
-      });
-      await Promise.all([
-        refreshWorklist(worklistFilterState),
-        fetchStats().then(setStats).catch(() => undefined),
-      ]);
-    } catch (err) {
-      setWorklistError(err instanceof Error ? err.message : 'Workitem transition failed');
-    } finally {
-      setWorklistBusy(false);
-    }
-  };
-
-  const handleCancelWorkitem = async (item: UpsWorkitem) => {
-    setWorklistBusy(true);
-    setWorklistError(null);
-    try {
-      await cancelWorkitem(item.workitem_uid, 'Canceled in Tomo Workstation');
-      await Promise.all([
-        refreshWorklist(worklistFilterState),
-        fetchStats().then(setStats).catch(() => undefined),
-      ]);
-    } catch (err) {
-      setWorklistError(err instanceof Error ? err.message : 'Workitem cancel failed');
-    } finally {
-      setWorklistBusy(false);
-    }
-  };
-
-  const handleDeleteWorkitem = async (item: UpsWorkitem) => {
-    setWorklistBusy(true);
-    setWorklistError(null);
-    try {
-      await deleteWorkitem(item.workitem_uid);
-      await Promise.all([
-        refreshWorklist(worklistFilterState),
-        fetchStats().then(setStats).catch(() => undefined),
-      ]);
-    } catch (err) {
-      setWorklistError(err instanceof Error ? err.message : 'Workitem delete failed');
-    } finally {
-      setWorklistBusy(false);
-    }
-  };
-
-  const handleOpenWorkitemStudy = (item: UpsWorkitem) => {
-    const study = studies.find((st) => st.study_instance_uid === item.study_instance_uid);
-    if (study) {
-      const targetSeries =
-        study.series.find((s) => s.series_instance_uid === item.series_instance_uid) ??
-        study.series.find((s) => s.frame_count > 0 && s.modality !== 'SEG') ??
-        study.series[0];
-      if (targetSeries) {
-        setSelectedSeries(targetSeries);
-        worklistDialogRef.current?.close();
-        setStatusMessage(`Opened workitem study ${study.patient_name}.`);
-      }
     }
   };
 
@@ -2364,107 +1285,6 @@ export function App() {
     }
   };
 
-  const handleReembedSubmit = async (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    setBusy(true);
-    try {
-      const parsedBatch = Number.parseInt(reembedBatchSize.trim(), 10);
-      const batchSize =
-        Number.isFinite(parsedBatch) && parsedBatch >= 1 ? Math.min(256, parsedBatch) : 32;
-      const targetStudy = reembedScope === 'study' ? reembedStudyUid.trim() || null : null;
-      const report = await reembedDatasets({
-        ...(targetStudy ? { study_uid: targetStudy } : {}),
-        batch_size: batchSize,
-        only_stale: reembedOnlyStale,
-      });
-      await refreshData(query, modality, searchMode, currentFacetFilters());
-      maintDialogRef.current?.close();
-      const skippedS = report.series_skipped ?? 0;
-      const skippedF = report.frames_skipped ?? 0;
-      const skipNote =
-        skippedS > 0 || skippedF > 0 ? ` (${skippedS} series, ${skippedF} frames skipped)` : '';
-      setStatusMessage(
-        `Re-embedded ${report.series_reembedded} series (${report.frames_reembedded} frames) with ${report.embedder} in ${report.duration_ms} ms.${skipNote}`,
-      );
-    } catch (err) {
-      handleApiError(err, 'Re-embedding failed');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleCompactSubmit = async (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    setBusy(true);
-    try {
-      const parsedRetain = Number.parseInt(compactRetainVersions.trim(), 10);
-      const retainVersions =
-        Number.isFinite(parsedRetain) && parsedRetain >= 1 ? parsedRetain : 1;
-      const report = await compactDatasets({
-        retain_versions: retainVersions,
-        delete_unverified: compactDeleteUnverified,
-      });
-      await refreshData(query, modality, searchMode, currentFacetFilters());
-      maintDialogRef.current?.close();
-      const totalReclaimed = report.series.bytes_removed + report.frames.bytes_removed;
-      setStatusMessage(
-        `Compacted Lance datasets (series v${report.series.version}, frames v${report.frames.version}, ${totalReclaimed} bytes reclaimed).`,
-      );
-    } catch (err) {
-      handleApiError(err, 'Compaction failed');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleRetentionDryRun = async (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (!retentionCutoffDate.trim()) {
-      setStatusMessage('Select a retention cutoff date.');
-      return;
-    }
-    setRetentionBusy(true);
-    try {
-      const report = await runRetentionPolicy({
-        older_than_date: retentionCutoffDate.trim(),
-        exclude_tags: parseTagListInput(retentionExcludeTags),
-        dry_run: true,
-        compact_after: retentionCompactAfter,
-      });
-      setRetentionPreview(report);
-      setStatusMessage(
-        `Retention dry-run (${report.cutoff_date}): ${report.matched_studies} study candidate(s), ${report.protected_by_tags} protected by tags.`,
-      );
-    } catch (err) {
-      handleApiError(err, 'Retention preview failed');
-    } finally {
-      setRetentionBusy(false);
-    }
-  };
-
-  const handleRetentionApply = async () => {
-    if (!retentionCutoffDate.trim()) return;
-    setRetentionBusy(true);
-    try {
-      const report = await runRetentionPolicy({
-        older_than_date: retentionCutoffDate.trim(),
-        exclude_tags: parseTagListInput(retentionExcludeTags),
-        dry_run: false,
-        compact_after: retentionCompactAfter,
-      });
-      setRetentionPreview(null);
-      await refreshData(query, modality, searchMode, currentFacetFilters());
-      maintDialogRef.current?.close();
-      setStatusMessage(
-        `Retention applied (${report.cutoff_date}): deleted ${report.deleted_studies} studies (${report.deleted_frames} frames)${report.compacted ? ' and compacted storage' : ''}.`,
-      );
-    } catch (err) {
-      handleApiError(err, 'Retention apply failed');
-    } finally {
-      setRetentionBusy(false);
-    }
-  };
-
   const handleExportSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setBusy(true);
@@ -2563,9 +1383,6 @@ export function App() {
   const staleSeriesCount = stats?.embedding_provenance?.stale_series_count ?? 0;
   const staleFramesCount = stats?.embedding_provenance?.stale_frames_count ?? 0;
   const totalStaleVectors = staleSeriesCount + staleFramesCount;
-  const provenanceSeriesSummary = Object.entries(stats?.embedding_provenance?.series_by_model ?? {})
-    .map(([model, count]) => `${model}: ${count}`)
-    .join(', ');
 
   return (
     <div className="app-shell">
@@ -2719,7 +1536,7 @@ export function App() {
             className="btn"
             disabled={authRequired}
             title="Run read-only Apache DataFusion SQL queries (Q)"
-            onClick={openSqlDialog}
+            onClick={() => sqlModalRef.current?.open()}
           >
             SQL Explorer
           </button>
@@ -2728,7 +1545,7 @@ export function App() {
             className="btn"
             disabled={authRequired}
             title="Inspect cohort modality, anatomy, and year distributions"
-            onClick={openAnalyticsDialog}
+            onClick={() => analyticsModalRef.current?.open()}
           >
             Analytics
           </button>
@@ -2737,7 +1554,7 @@ export function App() {
             className="btn"
             disabled={authRequired}
             title="DICOMweb UPS-RS AI & Clinical Worklist"
-            onClick={() => void openWorklistDialog()}
+            onClick={() => void worklistModalRef.current?.open()}
           >
             Worklist{stats?.ups_open_workitems ? ` (${stats.ups_open_workitems})` : ''}
           </button>
@@ -2746,7 +1563,7 @@ export function App() {
             className="btn"
             disabled={authRequired}
             title="Inspect live DIMSE SCP, WAL study spooler, and configured PACS/STOW-RS peers"
-            onClick={openGatewayDialog}
+            onClick={() => gatewayModalRef.current?.open()}
           >
             Gateway
           </button>
@@ -2779,7 +1596,7 @@ export function App() {
             className="btn"
             disabled={authRequired || !canAdmin}
             title={!canAdmin ? 'Requires admin role' : undefined}
-            onClick={openMaintenanceDialog}
+            onClick={() => maintModalRef.current?.open()}
           >
             Maintenance
           </button>
@@ -2788,7 +1605,7 @@ export function App() {
             className="btn"
             disabled={authRequired || !canAdmin}
             title={!canAdmin ? 'Requires admin role' : undefined}
-            onClick={() => void openAuditDialog()}
+            onClick={() => void auditModalRef.current?.open()}
           >
             Audit Log
           </button>
@@ -2797,7 +1614,7 @@ export function App() {
             className="btn"
             disabled={authRequired || !canAdmin}
             title={!canAdmin ? 'Requires admin role' : undefined}
-            onClick={openDeidDialog}
+            onClick={() => deidModalRef.current?.open()}
           >
             De-ID Preview
           </button>
@@ -2806,7 +1623,7 @@ export function App() {
             className="btn"
             disabled={authRequired || !canAdmin}
             title={!canAdmin ? 'Requires admin role' : undefined}
-            onClick={() => void openWebhooksDialog()}
+            onClick={() => void webhooksModalRef.current?.open()}
           >
             Webhooks{stats?.webhooks_configured ? ` (${stats.webhooks_configured})` : ''}
           </button>
@@ -3877,366 +2694,6 @@ export function App() {
         )}
       </dialog>
 
-      <dialog
-        ref={maintDialogRef}
-        className="upload-dialog maintenance-dialog"
-        aria-labelledby="maint-dialog-title"
-        onClose={handleMaintDialogClose}
-        {...({ closedby: 'any' } as Record<string, string>)}
-      >
-        <h2 id="maint-dialog-title">Lance Maintenance &amp; Embeddings</h2>
-
-        <dl className="maint-stats-grid" aria-label="Lance Maintenance Summary">
-          <div className="maint-stat-cell">
-            <dt>Active Embedder</dt>
-            <dd>{stats?.embedder ?? 'local-multimodal-768'}</dd>
-          </div>
-          <div className="maint-stat-cell">
-            <dt>Series Dataset</dt>
-            <dd>
-              v{stats?.series_dataset.version ?? 0} · {stats?.series_dataset.row_count ?? 0} rows
-            </dd>
-          </div>
-          <div className="maint-stat-cell">
-            <dt>Frames Dataset</dt>
-            <dd>
-              v{stats?.frames_dataset.version ?? 0} · {stats?.frames_dataset.row_count ?? 0} rows
-            </dd>
-          </div>
-          <div className="maint-stat-cell">
-            <dt>Vector Provenance</dt>
-            <dd>
-              {totalStaleVectors === 0
-                ? 'All fresh'
-                : `${staleSeriesCount} stale series · ${staleFramesCount} stale frames`}
-              {provenanceSeriesSummary ? ` (${provenanceSeriesSummary})` : ''}
-            </dd>
-          </div>
-        </dl>
-
-        <form
-          className="dialog-form maint-section"
-          action="/api/maintenance/reembed"
-          method="POST"
-          aria-labelledby="maint-reembed-heading"
-          onSubmit={(e) => void handleReembedSubmit(e)}
-        >
-          <h3 id="maint-reembed-heading" className="maint-section-title">
-            In-Place Re-Embedding (Zero Blob Rewrite)
-          </h3>
-
-          <fieldset className="radio-fieldset">
-            <legend>Re-embed scope</legend>
-            <div className="radio-row">
-              <span className="radio-option">
-                <input
-                  id="reembed-scope-all"
-                  name="reembed_scope"
-                  type="radio"
-                  value="all"
-                  className="radio-input"
-                  checked={reembedScope === 'all'}
-                  autoFocus
-                  onChange={() => setReembedScope('all')}
-                />
-                <label htmlFor="reembed-scope-all">All studies</label>
-              </span>
-              <span className="radio-option">
-                <input
-                  id="reembed-scope-study"
-                  name="reembed_scope"
-                  type="radio"
-                  value="study"
-                  className="radio-input"
-                  checked={reembedScope === 'study'}
-                  onChange={() => {
-                    setReembedScope('study');
-                    if (!reembedStudyUid && studies.length > 0) {
-                      setReembedStudyUid(studies[0].study_instance_uid);
-                    }
-                  }}
-                />
-                <label htmlFor="reembed-scope-study">Single study</label>
-              </span>
-            </div>
-          </fieldset>
-
-          {reembedScope === 'study' && (
-            <div className="field-group">
-              <label htmlFor="maint-study-select">Target study</label>
-              <select
-                id="maint-study-select"
-                name="study_uid"
-                className="text-input"
-                value={reembedStudyUid}
-                onChange={(e) => setReembedStudyUid(e.target.value)}
-              >
-                {studies.map((st) => (
-                  <option key={st.study_instance_uid} value={st.study_instance_uid}>
-                    {st.patient_name} — {st.study_description || st.study_instance_uid}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          <div className="field-group">
-            <label htmlFor="maint-batch-size">Frame batch size (1–256)</label>
-            <input
-              id="maint-batch-size"
-              name="batch_size"
-              type="text"
-              inputMode="numeric"
-              pattern="[0-9]*"
-              className="text-input"
-              value={reembedBatchSize}
-              onChange={(e) => setReembedBatchSize(e.target.value)}
-            />
-          </div>
-
-          <div className="checkbox-row">
-            <input
-              id="maint-only-stale"
-              name="only_stale"
-              type="checkbox"
-              className="deid-checkbox"
-              checked={reembedOnlyStale}
-              onChange={(e) => setReembedOnlyStale(e.target.checked)}
-            />
-            <label htmlFor="maint-only-stale">
-              Only re-embed stale vectors (skip rows matching active embedder)
-            </label>
-          </div>
-
-          <div className="dialog-actions">
-            <button
-              type="button"
-              className="btn"
-              disabled={busy}
-              onClick={() => void handleStartAsyncReembed()}
-            >
-              Run in Background
-            </button>
-            <button type="submit" className="btn btn-primary" disabled={busy}>
-              Re-embed Vectors
-            </button>
-          </div>
-        </form>
-
-        <form
-          className="dialog-form maint-section"
-          action="/api/maintenance/compact"
-          method="POST"
-          aria-labelledby="maint-compact-heading"
-          onSubmit={(e) => void handleCompactSubmit(e)}
-        >
-          <h3 id="maint-compact-heading" className="maint-section-title">
-            Compaction &amp; Version Cleanup
-          </h3>
-
-          <div className="field-group">
-            <label htmlFor="maint-retain-versions">Retain latest versions</label>
-            <input
-              id="maint-retain-versions"
-              name="retain_versions"
-              type="text"
-              inputMode="numeric"
-              pattern="[0-9]*"
-              className="text-input"
-              value={compactRetainVersions}
-              onChange={(e) => setCompactRetainVersions(e.target.value)}
-            />
-          </div>
-
-          <div className="checkbox-row">
-            <input
-              id="maint-delete-unverified"
-              name="delete_unverified"
-              type="checkbox"
-              className="deid-checkbox"
-              checked={compactDeleteUnverified}
-              onChange={(e) => setCompactDeleteUnverified(e.target.checked)}
-            />
-            <label htmlFor="maint-delete-unverified">
-              Prune unverified superseded blobs immediately
-            </label>
-          </div>
-
-          <div className="dialog-actions">
-            <button
-              type="button"
-              className="btn"
-              onClick={() => maintDialogRef.current?.close()}
-            >
-              Close
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={busy}
-              onClick={() => void handleStartAsyncCompact()}
-            >
-              Compact in Background
-            </button>
-            <button type="submit" className="btn" disabled={busy}>
-              Compact Storage
-            </button>
-          </div>
-        </form>
-
-        <form
-          className="dialog-form maint-section"
-          action="/api/maintenance/retention"
-          method="POST"
-          aria-labelledby="maint-retention-heading"
-          onSubmit={(e) => void handleRetentionDryRun(e)}
-        >
-          <h3 id="maint-retention-heading" className="maint-section-title">
-            Study Retention Policy
-          </h3>
-
-          <div className="field-group">
-            <label htmlFor="maint-retention-date">Delete studies older than date</label>
-            <input
-              id="maint-retention-date"
-              name="older_than_date"
-              type="date"
-              className="text-input"
-              value={retentionCutoffDate}
-              onChange={(e) => {
-                setRetentionCutoffDate(e.target.value);
-                setRetentionPreview(null);
-              }}
-            />
-          </div>
-
-          <div className="field-group">
-            <label htmlFor="maint-retention-exclude-tags">
-              Protect studies with cohort tags (comma-separated)
-            </label>
-            <input
-              id="maint-retention-exclude-tags"
-              name="exclude_tags"
-              type="text"
-              className="text-input"
-              placeholder="e.g. validated,baseline"
-              value={retentionExcludeTags}
-              onChange={(e) => {
-                setRetentionExcludeTags(e.target.value);
-                setRetentionPreview(null);
-              }}
-            />
-          </div>
-
-          <div className="checkbox-row">
-            <input
-              id="maint-retention-compact"
-              name="compact_after"
-              type="checkbox"
-              className="deid-checkbox"
-              checked={retentionCompactAfter}
-              onChange={(e) => setRetentionCompactAfter(e.target.checked)}
-            />
-            <label htmlFor="maint-retention-compact">
-              Compact Lance storage after retention deletion
-            </label>
-          </div>
-
-          {retentionPreview && (
-            <div className="maint-stat-cell" role="status" aria-live="polite">
-              <div>
-                <strong>Dry-Run Preview (&lt; {retentionPreview.cutoff_date}):</strong>{' '}
-                {retentionPreview.matched_studies} eligible · {retentionPreview.protected_by_tags}{' '}
-                protected by tags
-              </div>
-              {retentionPreview.candidates.length > 0 && (
-                <ul className="job-list" aria-label="Retention candidates">
-                  {retentionPreview.candidates.map((cand) => (
-                    <li key={cand.study_instance_uid} className="study-meta">
-                      {cand.patient_id} ({cand.study_date}) · {cand.modalities.join(', ')} ·{' '}
-                      {cand.series_count} series / {cand.frame_count} frames
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
-
-          <div className="dialog-actions">
-            <button type="submit" className="btn" disabled={busy || retentionBusy}>
-              {retentionBusy ? 'Evaluating...' : 'Preview Retention (Dry Run)'}
-            </button>
-            <button
-              type="button"
-              className="btn btn-danger-outline"
-              disabled={
-                busy ||
-                retentionBusy ||
-                !retentionPreview ||
-                !retentionPreview.dry_run ||
-                retentionPreview.matched_studies === 0
-              }
-              onClick={() => void handleRetentionApply()}
-            >
-              Apply Retention
-            </button>
-          </div>
-        </form>
-
-        <section className="maint-section" aria-labelledby="maint-jobs-heading">
-          <h3 id="maint-jobs-heading" className="maint-section-title">
-            Background Jobs
-          </h3>
-          {jobs.length === 0 ? (
-            <p className="study-meta">No background maintenance jobs recorded yet.</p>
-          ) : (
-            <ul className="job-list" aria-label="Maintenance background jobs">
-              {jobs.map((job) => {
-                const isActive = job.status === 'queued' || job.status === 'running';
-                const showProgress = isActive || job.status === 'succeeded';
-                const progressLabel = `${job.progress.phase}${
-                  job.progress.total > 0
-                    ? ` (${job.progress.completed}/${job.progress.total})`
-                    : ''
-                }`;
-                return (
-                  <li key={job.id} className="job-card">
-                    <div className="job-header">
-                      <span className="job-title">
-                        {job.id} · {job.kind}
-                      </span>
-                      <span className={isActive ? 'pill pill-warn' : 'pill'}>{job.status}</span>
-                    </div>
-                    <label htmlFor={`job-progress-${job.id}`} className="job-progress-label">
-                      {progressLabel}
-                    </label>
-                    {showProgress && (
-                      <progress
-                        id={`job-progress-${job.id}`}
-                        className="job-progress"
-                        max={100}
-                        value={job.progress.percent ?? undefined}
-                      />
-                    )}
-                    {isActive && (
-                      <div className="dialog-actions">
-                        <button
-                          type="button"
-                          className="btn btn-danger-outline"
-                          onClick={() => void handleCancelJob(job.id)}
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    )}
-                    {job.error && <p className="study-meta">{job.error}</p>}
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </section>
-      </dialog>
 
       <dialog
         ref={bulkTagDialogRef}
@@ -4343,387 +2800,7 @@ export function App() {
         </form>
       </dialog>
 
-      <dialog
-        ref={auditDialogRef}
-        className="upload-dialog audit-dialog"
-        aria-labelledby="audit-dialog-title"
-        onClose={handleAuditDialogClose}
-        {...({ closedby: 'any' } as Record<string, string>)}
-      >
-        <h2 id="audit-dialog-title">Security Audit Log</h2>
-        {auditError && (
-          <div role="alert" className="bulk-tag-error">
-            {auditError}
-          </div>
-        )}
-        {auditReport && !auditReport.enabled && (
-          <p className="study-meta">
-            Durable audit sink is disabled. Set <code>AUDIT_LOG_PATH</code> or{' '}
-            <code>--audit-log</code> to persist tamper-evident SHA-256 hash-chained records.
-          </p>
-        )}
-        {auditReport && auditReport.enabled && !auditReport.chain_valid && (
-          <div role="alert" className="bulk-tag-error">
-            Audit Chain Integrity Error: {auditReport.error || 'Hash verification failed'}
-          </div>
-        )}
-        {auditReport && auditReport.enabled && auditReport.chain_valid && (
-          <div className="audit-summary-row">
-            <span className="pill">
-              SHA-256 Chain Verified ({auditReport.total_entries} entries)
-            </span>
-            <span className="study-meta">
-              Showing {filteredAuditEntries.length} of {auditReport.entries.length} loaded rows
-            </span>
-          </div>
-        )}
 
-        <div className="audit-filters" role="search" aria-label="Filter security audit log">
-          <input
-            type="search"
-            className="text-input"
-            aria-label="Filter audit events"
-            placeholder="Filter by event, actor, seq, or details..."
-            value={auditFilterQuery}
-            onChange={(e) => setAuditFilterQuery(e.target.value)}
-          />
-          <select
-            aria-label="Filter audit outcome"
-            className="select-input"
-            value={auditFilterOutcome}
-            onChange={(e) => setAuditFilterOutcome(e.target.value)}
-          >
-            <option value="ALL">All outcomes</option>
-            {Array.from(
-              new Set([
-                'ok',
-                'success',
-                'denied',
-                'error',
-                ...(auditReport?.entries ?? []).map((entry) => entry.outcome.toLowerCase()),
-              ]),
-            ).map((outcomeVal) => (
-              <option key={outcomeVal} value={outcomeVal}>
-                {outcomeVal}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label="Filter audit role"
-            className="select-input"
-            value={auditFilterRole}
-            onChange={(e) => setAuditFilterRole(e.target.value)}
-          >
-            <option value="ALL">All roles</option>
-            {Array.from(
-              new Set([
-                'admin',
-                'annotate',
-                'read',
-                'anonymous',
-                ...(auditReport?.entries ?? [])
-                  .map((entry) => (entry.actor_role ?? '').toLowerCase())
-                  .filter(Boolean),
-              ]),
-            ).map((roleVal) => (
-              <option key={roleVal} value={roleVal}>
-                {roleVal}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div
-          tabIndex={0}
-          role="region"
-          aria-labelledby="audit-table-caption"
-          className="audit-table-wrap scroller"
-        >
-          <table className="audit-table">
-            <caption id="audit-table-caption" className="audit-table-caption">
-              Recent security and lifecycle audit events
-            </caption>
-            <thead>
-              <tr>
-                <th scope="col">Seq</th>
-                <th scope="col">Time (UTC)</th>
-                <th scope="col">Event</th>
-                <th scope="col">Outcome</th>
-                <th scope="col">Role</th>
-                <th scope="col">Actor</th>
-                <th scope="col">Details</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filteredAuditEntries.map((entry) => (
-                <tr key={`${entry.seq}-${entry.entry_hash}`}>
-                  <th scope="row">#{entry.seq}</th>
-                  <td>{new Date(entry.timestamp_unix_ms).toISOString()}</td>
-                  <td>{entry.event}</td>
-                  <td>{entry.outcome}</td>
-                  <td>{entry.actor_role ?? '-'}</td>
-                  <td>{entry.actor_fingerprint ?? '-'}</td>
-                  <td className="audit-details-cell">
-                    <code>{JSON.stringify(entry.details)}</code>
-                  </td>
-                </tr>
-              ))}
-              {filteredAuditEntries.length === 0 && (
-                <tr>
-                  <td colSpan={7}>
-                    {auditLoading
-                      ? 'Loading audit log...'
-                      : auditReport && auditReport.entries.length > 0
-                        ? 'No audit entries match the active filters.'
-                        : 'No durable audit entries recorded yet.'}
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-
-        <div className="dialog-actions">
-          <button
-            type="button"
-            className="btn"
-            disabled={filteredAuditEntries.length === 0}
-            onClick={handleExportAuditCsv}
-          >
-            Export CSV
-          </button>
-          <button
-            type="button"
-            className="btn"
-            disabled={auditLoading}
-            onClick={() => void refreshAuditLog()}
-          >
-            {auditLoading ? 'Refreshing...' : 'Refresh'}
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            autoFocus
-            onClick={() => auditDialogRef.current?.close()}
-          >
-            Close
-          </button>
-        </div>
-      </dialog>
-
-      <dialog
-        ref={webhooksDialogRef}
-        className="upload-dialog audit-dialog webhooks-dialog"
-        aria-labelledby="webhooks-dialog-title"
-        onClose={handleWebhooksDialogClose}
-        {...({ closedby: 'any' } as Record<string, string>)}
-      >
-        <h2 id="webhooks-dialog-title">Event-Driven AI Pipeline Webhooks</h2>
-        <p className="study-meta">
-          Register HTTP/HTTPS endpoints to receive signed <code>X-Tomo-Signature-256</code> HMAC-SHA256
-          JSON events when studies, SRs, deletions, or retention runs complete.
-        </p>
-
-        {webhooksError && (
-          <div role="alert" className="bulk-tag-error">
-            {webhooksError}
-          </div>
-        )}
-
-        <form className="webhooks-form" onSubmit={(e) => void handleAddWebhook(e)}>
-          <div className="webhooks-input-row">
-            <div className="webhooks-field">
-              <label htmlFor="webhook-url-input" className="search-label">
-                Endpoint URL (http:// or https://)
-              </label>
-              <input
-                id="webhook-url-input"
-                type="url"
-                className="text-input"
-                required
-                placeholder="https://ai-worker.example.org/hooks/tomo"
-                value={webhookUrlInput}
-                onChange={(e) => setWebhookUrlInput(e.target.value)}
-              />
-            </div>
-            <div className="webhooks-field">
-              <label htmlFor="webhook-secret-input" className="search-label">
-                HMAC-SHA256 Secret (optional)
-              </label>
-              <input
-                id="webhook-secret-input"
-                type="password"
-                className="text-input"
-                autoComplete="off"
-                placeholder="Shared signing secret"
-                value={webhookSecretInput}
-                onChange={(e) => setWebhookSecretInput(e.target.value)}
-              />
-            </div>
-          </div>
-
-          <fieldset className="webhooks-events-fieldset">
-            <legend className="search-label">Subscribed Events</legend>
-            <div className="webhooks-events-grid">
-              {(
-                webhooksData?.supported_events ?? [
-                  'study.ingested',
-                  'study.assembled',
-                  'prefetch.completed',
-                  'sr.created',
-                  'sc.created',
-                  'study.deleted',
-                  'series.deleted',
-                  'retention.completed',
-                  'webhook.test',
-                ]
-              ).map((ev) => (
-                <label key={ev} className="webhook-event-chip">
-                  <input
-                    type="checkbox"
-                    checked={webhookSelectedEvents.includes(ev)}
-                    onChange={() => toggleWebhookEvent(ev)}
-                  />
-                  <span>{ev}</span>
-                </label>
-              ))}
-            </div>
-          </fieldset>
-
-          <div className="webhooks-form-actions">
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={webhookBusy || !webhookUrlInput.trim()}
-            >
-              {webhookBusy ? 'Saving...' : 'Register Webhook'}
-            </button>
-          </div>
-        </form>
-
-        <div
-          tabIndex={0}
-          role="region"
-          aria-labelledby="webhooks-targets-caption"
-          className="audit-table-wrap scroller"
-        >
-          <table className="audit-table webhooks-targets-table">
-            <caption id="webhooks-targets-caption" className="audit-table-caption">
-              Registered webhook targets
-            </caption>
-            <thead>
-              <tr>
-                <th scope="col">ID</th>
-                <th scope="col">URL</th>
-                <th scope="col">Signing</th>
-                <th scope="col">Events</th>
-                <th scope="col">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(webhooksData?.targets ?? []).map((target) => (
-                <tr key={target.id}>
-                  <th scope="row">{target.id}</th>
-                  <td className="audit-details-cell">
-                    <code>{target.url}</code>
-                  </td>
-                  <td>{target.has_secret ? 'HMAC-SHA256' : 'Unsigned'}</td>
-                  <td>{target.events.join(', ')}</td>
-                  <td>
-                    <div className="webhook-row-actions">
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={webhookBusy}
-                        onClick={() => void handleTestWebhook(target.id)}
-                      >
-                        Test
-                      </button>
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={webhookBusy}
-                        onClick={() => void handleDeleteWebhook(target.id)}
-                      >
-                        Remove
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
-              {(!webhooksData || webhooksData.targets.length === 0) && (
-                <tr>
-                  <td colSpan={5}>
-                    {webhooksLoading
-                      ? 'Loading webhook targets...'
-                      : 'No webhook endpoints registered.'}
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-
-        <div
-          tabIndex={0}
-          role="region"
-          aria-labelledby="webhooks-deliveries-caption"
-          className="audit-table-wrap scroller"
-        >
-          <table className="audit-table webhooks-deliveries-table">
-            <caption id="webhooks-deliveries-caption" className="audit-table-caption">
-              Recent delivery attempts
-            </caption>
-            <thead>
-              <tr>
-                <th scope="col">Delivery</th>
-                <th scope="col">Target</th>
-                <th scope="col">Event</th>
-                <th scope="col">Outcome</th>
-                <th scope="col">Attempts</th>
-                <th scope="col">Details</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(webhooksData?.deliveries ?? []).map((rec) => (
-                <tr key={rec.delivery_id}>
-                  <th scope="row">{rec.delivery_id}</th>
-                  <td>{rec.target_id}</td>
-                  <td>{rec.event}</td>
-                  <td>{rec.ok ? `OK (${rec.status_code ?? 200})` : `ERR (${rec.status_code ?? 'net'})`}</td>
-                  <td>{rec.attempts}</td>
-                  <td className="audit-details-cell">
-                    {rec.error ?? new Date(rec.timestamp_unix_secs * 1000).toISOString()}
-                  </td>
-                </tr>
-              ))}
-              {(!webhooksData || webhooksData.deliveries.length === 0) && (
-                <tr>
-                  <td colSpan={6}>No webhook deliveries dispatched yet.</td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-
-        <div className="dialog-actions">
-          <button
-            type="button"
-            className="btn"
-            disabled={webhooksLoading}
-            onClick={() => void refreshWebhooks()}
-          >
-            {webhooksLoading ? 'Refreshing...' : 'Refresh'}
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => webhooksDialogRef.current?.close()}
-          >
-            Close
-          </button>
-        </div>
-      </dialog>
 
       <dialog
         ref={routeDialogRef}
@@ -5011,712 +3088,7 @@ export function App() {
         </form>
       </dialog>
 
-      <dialog
-        ref={sqlDialogRef}
-        className="upload-dialog sql-dialog"
-        aria-labelledby="sql-dialog-title"
-        {...({ closedby: 'any' } as Record<string, string>)}
-      >
-        <form
-          className="dialog-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void executeSqlQuery(sqlText, sqlMaxRows);
-          }}
-        >
-          <h2 id="sql-dialog-title">Lakehouse SQL Explorer</h2>
-          <p className="study-meta">
-            Read-only Apache DataFusion SQL across <code>dicom_series</code> and{' '}
-            <code>dicom_frames</code> (zero <code>pixel_frame_blob</code> reads unless projected).
-          </p>
 
-          <div className="sql-presets-row" role="group" aria-label="SQL query presets">
-            {SQL_LAKEHOUSE_PRESETS.map((preset) => (
-              <button
-                key={preset.id}
-                type="button"
-                className="btn sql-preset-btn"
-                title={preset.description}
-                onClick={() => {
-                  setSqlText(preset.sql);
-                  setSqlError(null);
-                }}
-              >
-                {preset.label}
-              </button>
-            ))}
-          </div>
-
-          <div className="field-group">
-            <label htmlFor="sql-query-input">SQL Statement (Ctrl/Cmd + Enter to run)</label>
-            <textarea
-              id="sql-query-input"
-              className="text-input sql-textarea"
-              rows={5}
-              spellCheck={false}
-              value={sqlText}
-              onChange={(e) => setSqlText(e.target.value)}
-              onKeyDown={(e) => {
-                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                  e.preventDefault();
-                  void executeSqlQuery(sqlText, sqlMaxRows);
-                }
-              }}
-            />
-          </div>
-
-          <div className="sql-controls-row">
-            <div className="sql-limit-group">
-              <label htmlFor="sql-max-rows-select">Max rows</label>
-              <select
-                id="sql-max-rows-select"
-                className="text-input sql-max-rows-select"
-                value={sqlMaxRows}
-                onChange={(e) => setSqlMaxRows(e.target.value)}
-              >
-                <option value="100">100</option>
-                <option value="500">500</option>
-                <option value="1000">1000</option>
-              </select>
-            </div>
-            <div className="sql-action-buttons">
-              <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={sqlBusy || !sqlText.trim()}
-              >
-                {sqlBusy ? 'Running...' : 'Run Query'}
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={!sqlResult || sqlResult.columns.length === 0}
-                onClick={() => {
-                  if (!sqlResult) return;
-                  const csv = buildSqlCsvContent(sqlResult.columns, sqlResult.rows);
-                  triggerBlobDownload(
-                    new Blob([csv], { type: 'text/csv;charset=utf-8' }),
-                    'tomo-sql-result.csv',
-                  );
-                }}
-              >
-                Download CSV
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={!sqlResult}
-                onClick={() => {
-                  if (!sqlResult) return;
-                  triggerBlobDownload(
-                    new Blob([JSON.stringify(sqlResult, null, 2)], {
-                      type: 'application/json;charset=utf-8',
-                    }),
-                    'tomo-sql-result.json',
-                  );
-                }}
-              >
-                Download JSON
-              </button>
-            </div>
-          </div>
-
-          <div className="saved-sql-save-row">
-            <label htmlFor="saved-sql-name">Save Query Name</label>
-            <input
-              id="saved-sql-name"
-              type="text"
-              maxLength={80}
-              className="text-input"
-              placeholder="e.g. CT Thoracic Cohort"
-              value={savedSqlName}
-              onChange={(e) => setSavedSqlName(e.target.value)}
-            />
-            <button
-              type="button"
-              className="btn"
-              disabled={!canAnnotate || savedSqlBusy || !sqlText.trim()}
-              title={!canAnnotate ? 'Requires annotate or admin role' : undefined}
-              onClick={() => void handleSaveCurrentSql()}
-            >
-              {savedSqlBusy ? 'Saving...' : 'Save Query'}
-            </button>
-          </div>
-
-          {savedSqlNotice && (
-            <div role="status" aria-live="polite" className="study-meta">
-              {savedSqlNotice}
-            </div>
-          )}
-
-          {savedSqlQueries.length > 0 && (
-            <section className="saved-sql-section" aria-label="Saved SQL Queries">
-              <h3 className="saved-sql-heading">Saved Server Queries</h3>
-              <ul className="saved-sql-list">
-                {savedSqlQueries.map((sq) => (
-                  <li key={sq.id} className="saved-sql-item">
-                    <div className="saved-sql-item-meta">
-                      <strong>{sq.name}</strong>
-                      <code className="saved-sql-code">{sq.sql}</code>
-                    </div>
-                    <div className="saved-sql-item-actions">
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() => {
-                          setSqlText(sq.sql);
-                          setSqlError(null);
-                        }}
-                      >
-                        Load
-                      </button>
-                      {canAdmin && (
-                        <button
-                          type="button"
-                          className="btn"
-                          disabled={savedSqlBusy}
-                          onClick={() => void handleDeleteSavedSql(sq.id, sq.name)}
-                        >
-                          Delete
-                        </button>
-                      )}
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
-
-          {sqlError && (
-            <div role="alert" className="bulk-tag-error">
-              {sqlError}
-            </div>
-          )}
-
-          {sqlResult && (
-            <>
-              <div className="audit-summary-row" aria-live="polite">
-                <span className="pill">
-                  {sqlResult.row_count} {sqlResult.row_count === 1 ? 'row' : 'rows'} in{' '}
-                  {sqlResult.elapsed_ms} ms
-                  {sqlResult.truncated ? ' (truncated)' : ''}
-                </span>
-              </div>
-
-              <div
-                tabIndex={0}
-                role="region"
-                aria-labelledby="sql-results-caption"
-                className="sql-table-wrap scroller"
-              >
-                <table className="sql-table">
-                  <caption id="sql-results-caption" className="sr-only">
-                    Lakehouse DataFusion SQL query results
-                  </caption>
-                  <thead>
-                    <tr>
-                      {sqlResult.columns.map((col) => (
-                        <th key={col.name} scope="col" title={col.data_type}>
-                          {col.name}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {sqlResult.rows.length === 0 ? (
-                      <tr>
-                        <td
-                          colSpan={Math.max(1, sqlResult.columns.length)}
-                          className="sql-empty-cell"
-                        >
-                          Query returned 0 rows.
-                        </td>
-                      </tr>
-                    ) : (
-                      sqlResult.rows.map((row, rowIdx) => (
-                        <tr key={`sql-row-${rowIdx}`}>
-                          {row.map((cell, colIdx) => {
-                            const colName = sqlResult.columns[colIdx]?.name ?? `col_${colIdx}`;
-                            const formatted = formatSqlCellValue(cell);
-                            if (colIdx === 0) {
-                              return (
-                                <th key={`sql-cell-${rowIdx}-${colIdx}`} scope="row">
-                                  {formatted}
-                                </th>
-                              );
-                            }
-                            return (
-                              <td
-                                key={`sql-cell-${rowIdx}-${colIdx}`}
-                                data-col-label={colName}
-                              >
-                                {formatted}
-                              </td>
-                            );
-                          })}
-                        </tr>
-                      ))
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            </>
-          )}
-
-          <div className="dialog-actions">
-            <button
-              type="button"
-              className="btn"
-              onClick={() => sqlDialogRef.current?.close()}
-            >
-              Close
-            </button>
-          </div>
-        </form>
-      </dialog>
-
-      <dialog
-        ref={analyticsDialogRef}
-        className="upload-dialog analytics-dialog"
-        aria-labelledby="analytics-dialog-title"
-        {...({ closedby: 'any' } as Record<string, string>)}
-        onClose={() => {
-          if (analyticsDialogRef.current) analyticsDialogRef.current.returnValue = '';
-        }}
-      >
-        <div className="dialog-form">
-          <h2 id="analytics-dialog-title">Cohort Lakehouse Analytics</h2>
-          <p className="study-meta">
-            Interactive distribution summary across loaded Lance studies with one-click modality pivots and columnar exports.
-          </p>
-
-          <div className="analytics-kpis" role="region" aria-label="Cohort Totals">
-            <div className="analytics-kpi-card">
-              <span className="analytics-kpi-label">Studies</span>
-              <strong className="analytics-kpi-value">{cohortAnalytics.totalStudies}</strong>
-            </div>
-            <div className="analytics-kpi-card">
-              <span className="analytics-kpi-label">Series</span>
-              <strong className="analytics-kpi-value">{cohortAnalytics.totalSeries}</strong>
-            </div>
-            <div className="analytics-kpi-card">
-              <span className="analytics-kpi-label">Frames</span>
-              <strong className="analytics-kpi-value">
-                {cohortAnalytics.totalFrames.toLocaleString()}
-              </strong>
-            </div>
-            <div className="analytics-kpi-card">
-              <span className="analytics-kpi-label">3D Volumes</span>
-              <strong className="analytics-kpi-value">{cohortAnalytics.volumetricSeries}</strong>
-            </div>
-            {cohortAnalytics.sliceThicknessSummary && (
-              <div className="analytics-kpi-card">
-                <span className="analytics-kpi-label">Median Slice</span>
-                <strong className="analytics-kpi-value">
-                  {cohortAnalytics.sliceThicknessSummary.median} mm
-                </strong>
-              </div>
-            )}
-            {cohortAnalytics.ctdiVolSummary && (
-              <div className="analytics-kpi-card">
-                <span className="analytics-kpi-label">Median CTDIvol</span>
-                <strong className="analytics-kpi-value">
-                  {cohortAnalytics.ctdiVolSummary.median} mGy
-                </strong>
-              </div>
-            )}
-          </div>
-
-          {cohortAnalytics.modalities.length === 0 ? (
-            <p className="study-meta">
-              No studies match the current search filters. Seed phantoms or clear filters to inspect cohort distributions.
-            </p>
-          ) : (
-            <>
-              <div className="analytics-chart-grid">
-                <section className="analytics-chart-card" aria-label="Modality Distribution">
-                  <h3>Series by Modality</h3>
-                  <svg
-                    className="analytics-svg"
-                    viewBox={`0 0 360 ${Math.max(48, cohortAnalytics.modalities.length * 30 + 16)}`}
-                    role="img"
-                    aria-label={`Series by modality: ${cohortAnalytics.modalities
-                      .map((m) => `${m.label} ${m.count} series`)
-                      .join(', ')}`}
-                  >
-                    {(() => {
-                      const maxCnt = Math.max(1, ...cohortAnalytics.modalities.map((m) => m.count));
-                      return cohortAnalytics.modalities.map((bin, idx) => {
-                        const y = 8 + idx * 30;
-                        const barWidth = Math.max(4, Math.round((bin.count / maxCnt) * 200));
-                        return (
-                          <g key={bin.label}>
-                            <text x={4} y={y + 16} fill="#e2e8f0" fontSize="12" fontWeight="600">
-                              {bin.label}
-                            </text>
-                            <rect
-                              x={72}
-                              y={y + 4}
-                              width={barWidth}
-                              height={18}
-                              rx={4}
-                              fill="#38bdf8"
-                            />
-                            <text x={282} y={y + 16} fill="#cbd5e1" fontSize="12">
-                              {bin.count} ({bin.sharePct}%)
-                            </text>
-                          </g>
-                        );
-                      });
-                    })()}
-                  </svg>
-                  <div className="analytics-pivots" role="group" aria-label="Filter by Modality">
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => {
-                        void handleModalitySelect('ALL');
-                        analyticsDialogRef.current?.close();
-                      }}
-                    >
-                      All Modalities
-                    </button>
-                    {cohortAnalytics.modalities.map((m) => (
-                      <button
-                        key={m.label}
-                        type="button"
-                        className="btn"
-                        onClick={() => {
-                          void handleModalitySelect(m.label);
-                          analyticsDialogRef.current?.close();
-                        }}
-                      >
-                        Filter {m.label} ({m.count})
-                      </button>
-                    ))}
-                  </div>
-                </section>
-
-                <section className="analytics-chart-card" aria-label="Body Part & Study Year Breakdown">
-                  <h3>Top Body Parts</h3>
-                  <svg
-                    className="analytics-svg"
-                    viewBox={`0 0 360 ${Math.max(48, cohortAnalytics.bodyParts.length * 30 + 16)}`}
-                    role="img"
-                    aria-label={`Series by body part: ${cohortAnalytics.bodyParts
-                      .map((b) => `${b.label} ${b.count}`)
-                      .join(', ')}`}
-                  >
-                    {(() => {
-                      const maxCnt = Math.max(1, ...cohortAnalytics.bodyParts.map((b) => b.count));
-                      return cohortAnalytics.bodyParts.map((bin, idx) => {
-                        const y = 8 + idx * 30;
-                        const barWidth = Math.max(4, Math.round((bin.count / maxCnt) * 185));
-                        return (
-                          <g key={bin.label}>
-                            <text x={4} y={y + 16} fill="#e2e8f0" fontSize="11">
-                              {bin.label.slice(0, 12)}
-                            </text>
-                            <rect
-                              x={105}
-                              y={y + 4}
-                              width={barWidth}
-                              height={18}
-                              rx={4}
-                              fill="#34d399"
-                            />
-                            <text x={300} y={y + 16} fill="#cbd5e1" fontSize="12">
-                              {bin.count}
-                            </text>
-                          </g>
-                        );
-                      });
-                    })()}
-                  </svg>
-                  {cohortAnalytics.years.length > 0 && (
-                    <p className="study-meta">
-                      Study Years:{' '}
-                      {cohortAnalytics.years.map((y) => `${y.label} (${y.count})`).join(' · ')}
-                    </p>
-                  )}
-                </section>
-              </div>
-
-              <div tabIndex={0} role="region" aria-labelledby="analytics-table-caption" className="sql-table-wrap scroller">
-                <table className="sql-table">
-                  <caption id="analytics-table-caption" className="sr-only">
-                    Modality breakdown across loaded studies
-                  </caption>
-                  <thead>
-                    <tr>
-                      <th scope="col">Modality</th>
-                      <th scope="col">Series</th>
-                      <th scope="col">Frames</th>
-                      <th scope="col">Share</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {cohortAnalytics.modalities.map((m) => (
-                      <tr key={m.label}>
-                        <th scope="row">{m.label}</th>
-                        <td>{m.count}</td>
-                        <td>{m.frameCount.toLocaleString()}</td>
-                        <td>{m.sharePct}%</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-
-              {(cohortAnalytics.manufacturers.length > 0 ||
-                cohortAnalytics.protocols.length > 0) && (
-                <div className="analytics-chart-grid">
-                  {cohortAnalytics.manufacturers.length > 0 && (
-                    <section
-                      className="analytics-chart-card"
-                      aria-label="Scanner Manufacturer Distribution"
-                    >
-                      <h3>Series by Manufacturer</h3>
-                      <svg
-                        className="analytics-svg"
-                        viewBox={`0 0 360 ${Math.max(48, cohortAnalytics.manufacturers.length * 30 + 16)}`}
-                        role="img"
-                        aria-label={`Series by manufacturer: ${cohortAnalytics.manufacturers
-                          .map((m) => `${m.label} ${m.count} series`)
-                          .join(', ')}`}
-                      >
-                        {(() => {
-                          const maxCnt = Math.max(
-                            1,
-                            ...cohortAnalytics.manufacturers.map((m) => m.count),
-                          );
-                          return cohortAnalytics.manufacturers.map((bin, idx) => {
-                            const y = 8 + idx * 30;
-                            const barWidth = Math.max(4, Math.round((bin.count / maxCnt) * 145));
-                            return (
-                              <g key={bin.label}>
-                                <text x={4} y={y + 16} fill="#e2e8f0" fontSize="11">
-                                  {bin.label.slice(0, 18)}
-                                </text>
-                                <rect
-                                  x={135}
-                                  y={y + 4}
-                                  width={barWidth}
-                                  height={18}
-                                  rx={4}
-                                  fill="#a78bfa"
-                                />
-                                <text x={288} y={y + 16} fill="#cbd5e1" fontSize="11">
-                                  {bin.count} ({bin.sharePct}%)
-                                </text>
-                              </g>
-                            );
-                          });
-                        })()}
-                      </svg>
-                      <div className="analytics-pivots" role="group" aria-label="Filter by Manufacturer">
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() => {
-                            setManufacturerFilter('');
-                            void refreshData(query, modality, searchMode, {
-                              ...currentFacetFilters(),
-                              manufacturer: '',
-                            });
-                            analyticsDialogRef.current?.close();
-                          }}
-                        >
-                          All Scanners
-                        </button>
-                        {cohortAnalytics.manufacturers.map((m) => (
-                          <button
-                            key={m.label}
-                            type="button"
-                            className="btn"
-                            onClick={() => {
-                              setManufacturerFilter(m.label);
-                              void refreshData(query, modality, searchMode, {
-                                ...currentFacetFilters(),
-                                manufacturer: m.label,
-                              });
-                              analyticsDialogRef.current?.close();
-                            }}
-                          >
-                            Filter {m.label} ({m.count})
-                          </button>
-                        ))}
-                      </div>
-                    </section>
-                  )}
-
-                  {cohortAnalytics.protocols.length > 0 && (
-                    <section
-                      className="analytics-chart-card"
-                      aria-label="Protocol and Kernel Breakdown"
-                    >
-                      <h3>Top Protocols &amp; Kernels</h3>
-                      <svg
-                        className="analytics-svg"
-                        viewBox={`0 0 360 ${Math.max(48, cohortAnalytics.protocols.length * 30 + 16)}`}
-                        role="img"
-                        aria-label={`Series by protocol: ${cohortAnalytics.protocols
-                          .map((p) => `${p.label} ${p.count}`)
-                          .join(', ')}`}
-                      >
-                        {(() => {
-                          const maxCnt = Math.max(
-                            1,
-                            ...cohortAnalytics.protocols.map((p) => p.count),
-                          );
-                          return cohortAnalytics.protocols.map((bin, idx) => {
-                            const y = 8 + idx * 30;
-                            const barWidth = Math.max(4, Math.round((bin.count / maxCnt) * 145));
-                            return (
-                              <g key={bin.label}>
-                                <text x={4} y={y + 16} fill="#e2e8f0" fontSize="11">
-                                  {bin.label.slice(0, 18)}
-                                </text>
-                                <rect
-                                  x={145}
-                                  y={y + 4}
-                                  width={barWidth}
-                                  height={18}
-                                  rx={4}
-                                  fill="#fbbf24"
-                                />
-                                <text x={298} y={y + 16} fill="#cbd5e1" fontSize="11">
-                                  {bin.count}
-                                </text>
-                              </g>
-                            );
-                          });
-                        })()}
-                      </svg>
-                      <div className="analytics-pivots" role="group" aria-label="Filter by Protocol">
-                        {cohortAnalytics.protocols.map((p) => (
-                          <button
-                            key={p.label}
-                            type="button"
-                            className="btn"
-                            onClick={() => {
-                              setProtocolFilter(p.label);
-                              void refreshData(query, modality, searchMode, {
-                                ...currentFacetFilters(),
-                                protocol: p.label,
-                              });
-                              analyticsDialogRef.current?.close();
-                            }}
-                          >
-                            Filter {p.label} ({p.count})
-                          </button>
-                        ))}
-                      </div>
-                      {(cohortAnalytics.kernels.length > 0 ||
-                        cohortAnalytics.institutions.length > 0) && (
-                        <p className="study-meta">
-                          {cohortAnalytics.kernels.length > 0 && (
-                            <>
-                              Kernels:{' '}
-                              {cohortAnalytics.kernels
-                                .map((k) => `${k.label} (${k.count})`)
-                                .join(' · ')}
-                            </>
-                          )}
-                          {cohortAnalytics.kernels.length > 0 &&
-                            cohortAnalytics.institutions.length > 0 &&
-                            ' | '}
-                          {cohortAnalytics.institutions.length > 0 && (
-                            <>
-                              Institutions:{' '}
-                              {cohortAnalytics.institutions
-                                .map((i) => `${i.label} (${i.count})`)
-                                .join(' · ')}
-                            </>
-                          )}
-                        </p>
-                      )}
-                    </section>
-                  )}
-                </div>
-              )}
-
-              {cohortAnalytics.acquisitionRows.length > 0 && (
-                <div
-                  tabIndex={0}
-                  role="region"
-                  aria-labelledby="analytics-acq-table-caption"
-                  className="sql-table-wrap responsive-table-wrap scroller"
-                >
-                  <table className="sql-table responsive-acq-table">
-                    <caption id="analytics-acq-table-caption">
-                      Acquisition Parameters by Scanner &amp; Protocol
-                    </caption>
-                    <thead>
-                      <tr>
-                        <th scope="col">Manufacturer</th>
-                        <th scope="col">Protocol</th>
-                        <th scope="col">Kernel</th>
-                        <th scope="col">Series</th>
-                        <th scope="col">Slice (mm)</th>
-                        <th scope="col">CTDIvol (mGy)</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {cohortAnalytics.acquisitionRows.map((row) => (
-                        <tr key={row.key}>
-                          <th scope="row">{row.manufacturer}</th>
-                          <td>{row.protocol}</td>
-                          <td>{row.kernel}</td>
-                          <td>{row.seriesCount}</td>
-                          <td>{row.medianSliceMm !== null ? row.medianSliceMm : '—'}</td>
-                          <td>{row.medianCtdiVol !== null ? row.medianCtdiVol : '—'}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </>
-          )}
-
-          <div className="dialog-actions">
-            <button
-              type="button"
-              className="btn"
-              onClick={() => {
-                void downloadCohortExport({
-                  scope: 'series',
-                  format: 'arrow',
-                  modality,
-                }).then((dl) => triggerBlobDownload(dl.blob, dl.filename));
-              }}
-            >
-              Export Arrow IPC (.arrow)
-            </button>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => {
-                void downloadCohortExport({
-                  scope: 'series',
-                  format: 'parquet',
-                  modality,
-                }).then((dl) => triggerBlobDownload(dl.blob, dl.filename));
-              }}
-            >
-              Export Parquet (.parquet)
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => analyticsDialogRef.current?.close()}
-            >
-              Close
-            </button>
-          </div>
-        </div>
-      </dialog>
 
       <dialog
         ref={shortcutsDialogRef}
@@ -5833,430 +3205,7 @@ export function App() {
         </form>
       </dialog>
 
-      <dialog
-        ref={worklistDialogRef}
-        className="modal-dialog sql-dialog"
-        aria-labelledby="worklist-dialog-title"
-        onClose={handleWorklistDialogClose}
-        {...({ closedby: 'any' } as Record<string, string>)}
-      >
-        <div className="dialog-form">
-          <h2 id="worklist-dialog-title">DICOMweb UPS-RS AI & Clinical Worklist</h2>
-          <p className="dialog-help">
-            Manage PS3.18 worklist procedures (SCHEDULED → IN PROGRESS → COMPLETED / CANCELED).
-            {worklistData?.auto_enqueue
-              ? ` Auto-enqueue is active (${worklistData.auto_label}).`
-              : ''}
-          </p>
 
-          <div className="tag-action-row" role="group" aria-label="Filter worklist by state">
-            {(['ALL', 'SCHEDULED', 'IN PROGRESS', 'COMPLETED', 'CANCELED'] as const).map((st) => (
-              <button
-                key={st}
-                type="button"
-                className="btn"
-                aria-pressed={worklistFilterState === st}
-                disabled={worklistLoading}
-                onClick={() => {
-                  setWorklistFilterState(st);
-                  void refreshWorklist(st);
-                }}
-              >
-                {st}
-              </button>
-            ))}
-          </div>
-
-          {canAnnotate && (
-            <form className="search-form" onSubmit={(e) => void handleCreateWorkitem(e)}>
-              <div className="facet-grid">
-                <div className="field-group">
-                  <label htmlFor="workitem-step-label">Procedure Step Label</label>
-                  <input
-                    id="workitem-step-label"
-                    type="text"
-                    className="text-input"
-                    value={workitemStepLabel}
-                    onChange={(e) => setWorkitemStepLabel(e.target.value)}
-                  />
-                </div>
-                <div className="field-group">
-                  <label htmlFor="workitem-queue-label">Worklist Label</label>
-                  <input
-                    id="workitem-queue-label"
-                    type="text"
-                    className="text-input"
-                    value={workitemLabelInput}
-                    onChange={(e) => setWorkitemLabelInput(e.target.value)}
-                  />
-                </div>
-                <div className="field-group">
-                  <label htmlFor="workitem-priority">Priority</label>
-                  <select
-                    id="workitem-priority"
-                    className="text-input"
-                    value={workitemPriority}
-                    onChange={(e) => setWorkitemPriority(e.target.value as UpsPriority)}
-                  >
-                    <option value="HIGH">HIGH</option>
-                    <option value="MEDIUM">MEDIUM</option>
-                    <option value="LOW">LOW</option>
-                  </select>
-                </div>
-              </div>
-              <div className="tag-action-row">
-                <button
-                  type="submit"
-                  className="btn btn-primary"
-                  disabled={worklistBusy || (!selectedSeries && studies.length === 0)}
-                >
-                  {worklistBusy ? 'Working...' : 'Enqueue Selected Study'}
-                </button>
-              </div>
-            </form>
-          )}
-
-          {worklistError && (
-            <div role="alert" className="bulk-tag-error">
-              {worklistError}
-            </div>
-          )}
-
-          <div
-            tabIndex={0}
-            role="region"
-            aria-labelledby="worklist-table-caption"
-            className="sql-table-wrap scroller"
-          >
-            <table className="sql-table">
-              <caption id="worklist-table-caption" className="sr-only">
-                DICOMweb UPS-RS worklist tasks
-              </caption>
-              <thead>
-                <tr>
-                  <th scope="col">Patient / Study</th>
-                  <th scope="col">Step &amp; Queue</th>
-                  <th scope="col">Priority</th>
-                  <th scope="col">State</th>
-                  <th scope="col">Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {worklistLoading ? (
-                  <tr>
-                    <td colSpan={5} className="sql-empty-cell">
-                      Loading worklist...
-                    </td>
-                  </tr>
-                ) : !worklistData || worklistData.workitems.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="sql-empty-cell">
-                      No workitems match the active filter.
-                    </td>
-                  </tr>
-                ) : (
-                  worklistData.workitems.map((item) => (
-                    <tr key={item.workitem_uid}>
-                      <th scope="row">
-                        {item.patient_name || item.patient_id || item.study_instance_uid} ({item.modality})
-                      </th>
-                      <td data-col-label="Step">
-                        {item.procedure_step_label} [{item.worklist_label}]
-                      </td>
-                      <td data-col-label="Priority">{item.priority}</td>
-                      <td data-col-label="State">{item.state}</td>
-                      <td data-col-label="Actions">
-                        <div className="tag-action-row">
-                          <button
-                            type="button"
-                            className="btn series-action-btn"
-                            onClick={() => handleOpenWorkitemStudy(item)}
-                          >
-                            Open
-                          </button>
-                          {canAnnotate && (item.state === 'SCHEDULED' || item.state === 'IN PROGRESS') && (
-                            <button
-                              type="button"
-                              className="btn series-action-btn"
-                              disabled={worklistBusy}
-                              onClick={() => void openInferenceDialog(item)}
-                            >
-                              Run AI
-                            </button>
-                          )}
-                          {canAnnotate && item.state === 'SCHEDULED' && (
-                            <button
-                              type="button"
-                              className="btn series-action-btn"
-                              disabled={worklistBusy}
-                              onClick={() => void handleWorkitemTransition(item, 'IN PROGRESS')}
-                            >
-                              Claim
-                            </button>
-                          )}
-                          {canAnnotate && item.state === 'IN PROGRESS' && (
-                            <button
-                              type="button"
-                              className="btn btn-primary series-action-btn"
-                              disabled={worklistBusy}
-                              onClick={() => void handleWorkitemTransition(item, 'COMPLETED')}
-                            >
-                              Complete
-                            </button>
-                          )}
-                          {canAnnotate && (item.state === 'SCHEDULED' || item.state === 'IN PROGRESS') && (
-                            <button
-                              type="button"
-                              className="btn series-action-btn"
-                              disabled={worklistBusy}
-                              onClick={() => void handleCancelWorkitem(item)}
-                            >
-                              Cancel
-                            </button>
-                          )}
-                          {canAdmin && (
-                            <button
-                              type="button"
-                              className="btn btn-danger-outline series-action-btn"
-                              disabled={worklistBusy}
-                              onClick={() => void handleDeleteWorkitem(item)}
-                            >
-                              Delete
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-
-          <div className="dialog-actions">
-            <button
-              type="button"
-              className="btn"
-              onClick={() => worklistDialogRef.current?.close()}
-            >
-              Close
-            </button>
-          </div>
-        </div>
-      </dialog>
-
-      <dialog
-        ref={deidDialogRef}
-        className="upload-dialog audit-dialog"
-        aria-labelledby="deid-dialog-title"
-        onClose={handleDeidDialogClose}
-        {...({ closedby: 'any' } as Record<string, string>)}
-      >
-        <h2 id="deid-dialog-title">De-Identification Policy Preview</h2>
-        <p className="study-meta">
-          Simulate DICOM PS3.15 tag removal, date shifting, and deterministic UID remapping without
-          mutating stored studies.
-        </p>
-
-        <form className="dialog-form" onSubmit={(e) => void handleRunDeidPreview(e)}>
-          <div className="webhooks-input-row">
-            <div className="field-group">
-              <label htmlFor="deid-source-select">Input Source</label>
-              <select
-                id="deid-source-select"
-                className="select-input"
-                value={selectedSeries ? deidSourceMode : 'json'}
-                onChange={(e) => setDeidSourceMode(e.target.value as 'series' | 'json')}
-              >
-                {selectedSeries && (
-                  <option value="series">
-                    Selected Series ({selectedSeries.modality} ·{' '}
-                    {selectedSeries.series_description || selectedSeries.series_instance_uid.slice(-10)})
-                  </option>
-                )}
-                <option value="json">Custom PS3.18 DICOM JSON</option>
-              </select>
-            </div>
-            <div className="field-group">
-              <label htmlFor="deid-profile-select">PS3.15 Profile</label>
-              <select
-                id="deid-profile-select"
-                className="select-input"
-                value={deidProfile}
-                onChange={(e) => setDeidProfile(e.target.value as DeidProfile)}
-              >
-                <option value="basic">basic</option>
-                <option value="retain_longitudinal_dates">retain_longitudinal_dates</option>
-                <option value="retain_safe_private">retain_safe_private</option>
-                <option value="research_custom">research_custom</option>
-              </select>
-            </div>
-            <div className="field-group">
-              <label htmlFor="deid-date-strategy">Date Strategy</label>
-              <select
-                id="deid-date-strategy"
-                className="select-input"
-                value={deidDateStrategy}
-                onChange={(e) => setDeidDateStrategy(e.target.value as DeidDateStrategy)}
-              >
-                <option value="generalize_year">generalize_year</option>
-                <option value="strip">strip</option>
-                <option value="shift_longitudinal">shift_longitudinal</option>
-                <option value="retain">retain</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="webhooks-input-row">
-            <div className="field-group">
-              <label htmlFor="deid-salt-input">Salt Override (optional)</label>
-              <input
-                id="deid-salt-input"
-                type="text"
-                className="text-input"
-                placeholder="Uses server default salt if blank"
-                value={deidSaltInput}
-                onChange={(e) => setDeidSaltInput(e.target.value)}
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="deid-keep-tags">Keep Tags (comma-separated hex)</label>
-              <input
-                id="deid-keep-tags"
-                type="text"
-                className="text-input"
-                placeholder="e.g. 00100040, 00101010"
-                value={deidKeepTagsInput}
-                onChange={(e) => setDeidKeepTagsInput(e.target.value)}
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="deid-remove-tags">Extra Remove Tags</label>
-              <input
-                id="deid-remove-tags"
-                type="text"
-                className="text-input"
-                placeholder="e.g. 0008103E"
-                value={deidRemoveTagsInput}
-                onChange={(e) => setDeidRemoveTagsInput(e.target.value)}
-              />
-            </div>
-          </div>
-
-          <div className="webhooks-input-row">
-            <div className="field-group">
-              <label htmlFor="deid-safe-creators">Safe Private Creators</label>
-              <input
-                id="deid-safe-creators"
-                type="text"
-                className="text-input"
-                placeholder="e.g. SIEMENS CSA, TOMO_RESEARCH"
-                value={deidSafeCreatorsInput}
-                onChange={(e) => setDeidSafeCreatorsInput(e.target.value)}
-              />
-            </div>
-            <label className="webhook-event-chip">
-              <input
-                type="checkbox"
-                checked={deidKeepStudyYear}
-                onChange={(e) => setDeidKeepStudyYear(e.target.checked)}
-              />
-              Keep StudyDate Year
-            </label>
-          </div>
-
-          {(deidSourceMode === 'json' || !selectedSeries) && (
-            <div className="field-group">
-              <label htmlFor="deid-json-textarea">PS3.18 DICOM JSON Payload</label>
-              <textarea
-                id="deid-json-textarea"
-                className="measurement-textarea"
-                rows={5}
-                value={deidCustomJsonInput}
-                onChange={(e) => setDeidCustomJsonInput(e.target.value)}
-              />
-            </div>
-          )}
-
-          {deidError && (
-            <div role="alert" className="bulk-tag-error">
-              {deidError}
-            </div>
-          )}
-
-          <div className="dialog-actions">
-            <button type="submit" className="btn btn-primary" disabled={deidBusy}>
-              {deidBusy ? 'Simulating...' : 'Run Preview'}
-            </button>
-            <button
-              type="button"
-              className="btn"
-              onClick={() => deidDialogRef.current?.close()}
-            >
-              Close
-            </button>
-          </div>
-        </form>
-
-        {deidReport && (
-          <>
-            <div className="audit-summary-row">
-              <span className="pill">Total: {deidReport.total_input_tags}</span>
-              <span className="pill">Removed: {deidReport.removed_count}</span>
-              <span className="pill">Modified: {deidReport.modified_count}</span>
-              <span className="pill">Retained: {deidReport.retained_count}</span>
-              <span className="study-meta">{deidReport.deidentification_method}</span>
-            </div>
-
-            <div
-              tabIndex={0}
-              role="region"
-              aria-labelledby="deid-table-caption"
-              className="audit-table-wrap scroller"
-            >
-              <table className="audit-table deid-diff-table">
-                <caption id="deid-table-caption" className="audit-table-caption">
-                  De-identification tag simulation results ({deidReport.profile} /{' '}
-                  {deidReport.date_strategy})
-                </caption>
-                <thead>
-                  <tr>
-                    <th scope="col">Tag</th>
-                    <th scope="col">Action</th>
-                    <th scope="col">Before</th>
-                    <th scope="col">After</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {deidReport.entries.map((row) => (
-                    <tr key={`${row.tag}-${row.action}`}>
-                      <th scope="row">
-                        <code>{row.tag}</code>
-                      </th>
-                      <td>
-                        <span className={`deid-action-badge action-${row.action.toLowerCase()}`}>
-                          {row.action}
-                        </span>
-                      </td>
-                      <td className="audit-details-cell">
-                        <code>{row.before}</code>
-                      </td>
-                      <td className="audit-details-cell">
-                        <code>{row.after ?? '(removed)'}</code>
-                      </td>
-                    </tr>
-                  ))}
-                  {deidReport.entries.length === 0 && (
-                    <tr>
-                      <td colSpan={4}>No tag diffs produced for input dataset.</td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </>
-        )}
-      </dialog>
 
       <dialog
         ref={inferenceDialogRef}
@@ -6678,850 +3627,103 @@ export function App() {
         </form>
       </dialog>
 
-      <dialog
-        ref={gatewayDialogRef}
-        className="upload-dialog analytics-dialog"
-        aria-labelledby="gateway-dialog-title"
-        {...({ closedby: 'any' } as Record<string, string>)}
-      >
-        <div className="dialog-form">
-          <div className="similar-panel-header">
-            <h2 id="gateway-dialog-title">Gateway &amp; Spool Observability</h2>
-            <div className="header-inspector-actions">
-              <button
-                type="button"
-                className="btn"
-                disabled={gatewayLoading}
-                onClick={() => void loadGatewayStatus()}
-              >
-                {gatewayLoading ? 'Refreshing...' : 'Refresh'}
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => gatewayDialogRef.current?.close()}
-              >
-                Close
-              </button>
-            </div>
-          </div>
-          <p className="study-meta">
-            Zero-PHI live status across the DIMSE SCP listener, durable WAL study spooler, and configured DIMSE / STOW-RS peers.
-          </p>
+      <MaintenanceModal
+        ref={maintModalRef}
+        stats={stats}
+        studies={studies}
+        authRequired={authRequired}
+        busy={busy}
+        setBusy={setBusy}
+        activeJobCount={activeJobCount}
+        setActiveJobCount={setActiveJobCount}
+        onRefreshData={() => refreshData(query, modality, searchMode, currentFacetFilters())}
+        onApiError={handleApiError}
+        onStatus={setStatusMessage}
+      />
 
-          {gatewayError && (
-            <div role="alert" className="tag-error-msg">
-              {gatewayError}
-            </div>
-          )}
+      <AuditLogModal
+        ref={auditModalRef}
+        onApiError={handleApiError}
+      />
 
-          {gatewayActionStatus && (
-            <div className="status-banner" role="status" aria-live="polite">
-              {gatewayActionStatus}
-            </div>
-          )}
+      <WebhooksModal
+        ref={webhooksModalRef}
+        onApiError={handleApiError}
+        onStatus={setStatusMessage}
+        onStatsRefresh={refreshStatsQuiet}
+      />
 
-          {gatewayStatus && (() => {
-            const formatBytes = (bytes: number): string => {
-              if (bytes >= 1024 * 1024 * 1024) {
-                return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GiB`;
-              }
-              if (bytes >= 1024 * 1024) {
-                return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-              }
-              if (bytes >= 1024) {
-                return `${(bytes / 1024).toFixed(1)} KiB`;
-              }
-              return `${bytes} B`;
-            };
-            const protoLabel = (proto: string): string => {
-              switch (proto) {
-                case 'dimse_tls':
-                  return 'DIMSE TLS';
-                case 'stow_rs_tls':
-                  return 'STOW-RS TLS';
-                case 'stow_rs':
-                  return 'STOW-RS';
-                default:
-                  return 'DIMSE';
-              }
-            };
-            const listenerBadge = !gatewayStatus.dimse_enabled
-              ? 'Disabled'
-              : gatewayStatus.dimse_mtls_enabled
-                ? `DIMSE mTLS :${gatewayStatus.dimse_port}`
-                : gatewayStatus.dimse_tls_enabled
-                  ? `DIMSE TLS :${gatewayStatus.dimse_port}`
-                  : `DIMSE :${gatewayStatus.dimse_port}`;
+      <SqlExplorerModal
+        ref={sqlModalRef}
+        canAnnotate={canAnnotate}
+        canAdmin={canAdmin}
+        onApiError={handleApiError}
+      />
 
-            return (
-              <>
-                <div className="analytics-kpis" role="region" aria-label="Gateway KPIs">
-                  <div className="analytics-kpi-card">
-                    <span className="analytics-kpi-label">DIMSE SCP</span>
-                    <strong className="analytics-kpi-value">{listenerBadge}</strong>
-                  </div>
-                  <div className="analytics-kpi-card">
-                    <span className="analytics-kpi-label">Ingest Mode</span>
-                    <strong className="analytics-kpi-value">{gatewayStatus.ingest_mode}</strong>
-                  </div>
-                  <div className="analytics-kpi-card">
-                    <span className="analytics-kpi-label">Spool Buffer</span>
-                    <strong className="analytics-kpi-value">
-                      {gatewayStatus.spool.enabled
-                        ? `${formatBytes(gatewayStatus.spool.inflight_bytes)} / ${formatBytes(gatewayStatus.spool.max_inflight_bytes)}`
-                        : 'Direct'}
-                    </strong>
-                    {gatewayStatus.spool.enabled && (
-                      <progress
-                        className="gateway-meter"
-                        max={100}
-                        value={Math.min(100, Math.max(0, gatewayStatus.spool.inflight_utilization_pct))}
-                        aria-label={`Spool buffer utilization ${gatewayStatus.spool.inflight_utilization_pct}%`}
-                      />
-                    )}
-                  </div>
-                  <div className="analytics-kpi-card">
-                    <span className="analytics-kpi-label">Inflight Studies</span>
-                    <strong className="analytics-kpi-value">
-                      {gatewayStatus.spool.inflight_studies_count}
-                    </strong>
-                  </div>
-                  <div className="analytics-kpi-card">
-                    <span className="analytics-kpi-label">Active Assocs</span>
-                    <strong className="analytics-kpi-value">
-                      {gatewayStatus.telemetry.dimse_associations_active}
-                    </strong>
-                  </div>
-                  <div className="analytics-kpi-card">
-                    <span className="analytics-kpi-label">Priors Moved</span>
-                    <strong className="analytics-kpi-value">
-                      {gatewayStatus.telemetry.prefetch_priors_moved_total}
-                    </strong>
-                  </div>
-                </div>
+      <AnalyticsModal
+        ref={analyticsModalRef}
+        studies={studies}
+        modality={modality}
+        onSelectModality={(nextModality) => {
+          void handleModalitySelect(nextModality);
+        }}
+        onSelectManufacturer={(manufacturer) => {
+          setManufacturerFilter(manufacturer);
+          void refreshData(query, modality, searchMode, {
+            ...currentFacetFilters(),
+            manufacturer,
+          });
+        }}
+        onSelectProtocol={(protocol) => {
+          setProtocolFilter(protocol);
+          void refreshData(query, modality, searchMode, {
+            ...currentFacetFilters(),
+            protocol,
+          });
+        }}
+      />
 
-                <section className="acq-inspector-section" aria-label="Listener and Prefetch Posture">
-                  <h3 className="acq-inspector-title">Listener, Security &amp; Prefetch Policy</h3>
-                  <dl className="acq-spec-grid">
-                    <div className="acq-spec-item">
-                      <dt>AE Title</dt>
-                      <dd>{gatewayStatus.dimse_ae_title ?? '—'}</dd>
-                    </div>
-                    <div className="acq-spec-item">
-                      <dt>Strict Called AE</dt>
-                      <dd>{gatewayStatus.dimse_strict_ae ? 'Enforced' : 'Permissive'}</dd>
-                    </div>
-                    <div className="acq-spec-item">
-                      <dt>Inbound TLS / mTLS</dt>
-                      <dd>
-                        {gatewayStatus.dimse_mtls_enabled
-                          ? 'mTLS required'
-                          : gatewayStatus.dimse_tls_enabled
-                            ? 'TLS enabled'
-                            : 'Plaintext'}
-                      </dd>
-                    </div>
-                    <div className="acq-spec-item">
-                      <dt>Outbound TLS</dt>
-                      <dd>{gatewayStatus.dimse_outbound_tls_enabled ? 'Enabled' : 'Per-peer URI'}</dd>
-                    </div>
-                    <div className="acq-spec-item">
-                      <dt>Allowed Calling AEs</dt>
-                      <dd>
-                        {gatewayStatus.dimse_allowed_calling_aes.length > 0
-                          ? gatewayStatus.dimse_allowed_calling_aes.join(', ')
-                          : 'Any'}
-                      </dd>
-                    </div>
-                    <div className="acq-spec-item">
-                      <dt>Auto-Prefetch</dt>
-                      <dd>
-                        {gatewayStatus.prefetch_enabled
-                          ? `${gatewayStatus.prefetch_source_ae ?? 'Auto'} (max ${gatewayStatus.prefetch_max_priors}${gatewayStatus.prefetch_lookback_days ? `, ${gatewayStatus.prefetch_lookback_days}d` : ''})`
-                          : 'Off'}
-                      </dd>
-                    </div>
-                    <div className="acq-spec-item">
-                      <dt>Associations (OK / Rejected)</dt>
-                      <dd>
-                        {gatewayStatus.telemetry.dimse_associations_accepted} /{' '}
-                        {gatewayStatus.telemetry.dimse_associations_rejected}
-                      </dd>
-                    </div>
-                    <div className="acq-spec-item">
-                      <dt>Routes / STOW-RS Pushes</dt>
-                      <dd>
-                        {gatewayStatus.telemetry.study_routes_total} /{' '}
-                        {gatewayStatus.telemetry.stow_pushes_total}
-                      </dd>
-                    </div>
-                    {gatewayStatus.spool.enabled && (
-                      <>
-                        <div className="acq-spec-item">
-                          <dt>Spool Debounce</dt>
-                          <dd>
-                            grace {gatewayStatus.spool.grace_ms}ms · idle{' '}
-                            {gatewayStatus.spool.idle_debounce_ms}ms · max{' '}
-                            {gatewayStatus.spool.max_study_wait_ms}ms
-                          </dd>
-                        </div>
-                        <div className="acq-spec-item">
-                          <dt>Assembled History</dt>
-                          <dd>
-                            {gatewayStatus.spool.assembled_history_entries} /{' '}
-                            {gatewayStatus.spool.max_history_entries}
-                          </dd>
-                        </div>
-                      </>
-                    )}
-                  </dl>
-                </section>
+      <WorklistModal
+        ref={worklistModalRef}
+        studies={studies}
+        selectedSeries={selectedSeries}
+        canAnnotate={canAnnotate}
+        canAdmin={canAdmin}
+        onOpenStudy={(studyUid, seriesUid) => {
+          const study = studies.find((st) => st.study_instance_uid === studyUid);
+          if (!study) {
+            return false;
+          }
+          const targetSeries =
+            study.series.find((s) => s.series_instance_uid === seriesUid) ??
+            study.series.find((s) => s.frame_count > 0 && s.modality !== 'SEG') ??
+            study.series[0];
+          if (!targetSeries) {
+            return false;
+          }
+          setSelectedSeries(targetSeries);
+          setStatusMessage(`Opened workitem study ${study.patient_name}.`);
+          return true;
+        }}
+        onOpenInference={(item) => {
+          void openInferenceDialog(item);
+        }}
+        onApiError={handleApiError}
+        onStatus={setStatusMessage}
+        onStatsRefresh={refreshStatsQuiet}
+      />
 
-                <div className="gateway-section">
-                  <form
-                    className="gateway-peer-form"
-                    onSubmit={(e) => void handleRegisterGatewayPeer(e)}
-                    aria-label="Register runtime gateway peer"
-                  >
-                    <div className="gateway-peer-field">
-                      <label htmlFor="gateway-peer-ae">AE Title</label>
-                      <input
-                        id="gateway-peer-ae"
-                        type="text"
-                        value={gatewayNewPeerAe}
-                        onChange={(e) => setGatewayNewPeerAe(e.target.value)}
-                        placeholder="AI_ROUTER"
-                        maxLength={16}
-                        disabled={!canAdmin || gatewayPeerSaving}
-                      />
-                    </div>
-                    <div className="gateway-peer-field gateway-peer-field-endpoint">
-                      <label htmlFor="gateway-peer-endpoint">Endpoint URI</label>
-                      <input
-                        id="gateway-peer-endpoint"
-                        type="text"
-                        value={gatewayNewPeerEndpoint}
-                        onChange={(e) => setGatewayNewPeerEndpoint(e.target.value)}
-                        placeholder="host:port, tls://host:port, or stows://..."
-                        disabled={!canAdmin || gatewayPeerSaving}
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      className="btn btn-primary gateway-action-btn"
-                      disabled={!canAdmin || gatewayPeerSaving}
-                      title={!canAdmin ? 'Requires admin role' : 'Register durable runtime peer'}
-                    >
-                      {gatewayPeerSaving ? 'Saving...' : 'Add Peer'}
-                    </button>
-                  </form>
-                  <form
-                    className="gateway-peer-form"
-                    onSubmit={(e) => void handleSaveCallingAes(e)}
-                    aria-label="Update allowed calling AE titles"
-                  >
-                    <div className="gateway-peer-field gateway-peer-field-endpoint">
-                      <label htmlFor="gateway-calling-aes">
-                        Allowed Calling AEs (comma-separated)
-                      </label>
-                      <input
-                        id="gateway-calling-aes"
-                        type="text"
-                        value={callingAesInput}
-                        onChange={(e) => setCallingAesInput(e.target.value)}
-                        placeholder="CT_01, MR_02 (empty allows any)"
-                        disabled={!canAdmin || callingAesSaving}
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      className="btn gateway-action-btn"
-                      disabled={!canAdmin || callingAesSaving}
-                      title={!canAdmin ? 'Requires admin role' : 'Save runtime calling-AE allowlist'}
-                    >
-                      {callingAesSaving ? 'Saving...' : 'Save Calling AEs'}
-                    </button>
-                  </form>
-                  {gatewayStatus.peers.length === 0 ? (
-                    <p className="study-meta">
-                      No outbound DIMSE or STOW-RS peers configured (<code>--dimse-move-dest</code>).
-                    </p>
-                  ) : (
-                    <div
-                      tabIndex={0}
-                      role="region"
-                      aria-labelledby="gateway-peers-caption"
-                      className="sql-table-wrap responsive-table-wrap scroller"
-                    >
-                      <table className="sql-table responsive-gateway-table">
-                        <caption id="gateway-peers-caption">
-                          Configured Outbound &amp; Prefetch Peers
-                        </caption>
-                        <thead>
-                          <tr>
-                            <th scope="col">AE / Alias</th>
-                            <th scope="col">Protocol</th>
-                            <th scope="col">Endpoint</th>
-                            <th scope="col">Prefetch</th>
-                            <th scope="col">Health</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {gatewayStatus.peers.map((peer) => {
-                            const probe = gatewayPeerResults[peer.ae_title];
-                            const isTesting = Boolean(gatewayPeerTesting[peer.ae_title]);
-                            return (
-                              <tr key={peer.ae_title}>
-                                <th scope="row">{peer.ae_title}</th>
-                                <td>
-                                  <span
-                                    className={
-                                      peer.tls_enabled
-                                        ? 'gateway-proto-badge gateway-proto-tls'
-                                        : 'gateway-proto-badge'
-                                    }
-                                  >
-                                    {protoLabel(peer.protocol)}
-                                  </span>
-                                </td>
-                                <td>
-                                  <code>{peer.endpoint}</code>
-                                </td>
-                                <td>{peer.supports_prefetch ? 'Yes' : 'Route only'}</td>
-                                <td>
-                                  <div className="gateway-peer-health">
-                                    <button
-                                      type="button"
-                                      className="btn gateway-action-btn"
-                                      disabled={!canAdmin || isTesting}
-                                      title={
-                                        !canAdmin
-                                          ? 'Requires admin role'
-                                          : `Test ${peer.ae_title} connectivity`
-                                      }
-                                      aria-label={`Test peer ${peer.ae_title}`}
-                                      onClick={() => void handleTestGatewayPeer(peer.ae_title)}
-                                    >
-                                      {isTesting ? 'Testing...' : 'Test'}
-                                    </button>
-                                    {probe && (
-                                      <span
-                                        className={
-                                          probe.ok
-                                            ? 'gateway-probe-badge gateway-probe-ok'
-                                            : 'gateway-probe-badge gateway-probe-fail'
-                                        }
-                                        title={probe.detail}
-                                      >
-                                        {probe.ok
-                                          ? `Pass · ${probe.latency_ms}ms`
-                                          : `Fail · ${probe.latency_ms}ms`}
-                                      </span>
-                                    )}
-                                    <button
-                                      type="button"
-                                      className={
-                                        peer.has_egress_policy
-                                          ? 'btn gateway-action-btn gateway-policy-active'
-                                          : 'btn gateway-action-btn'
-                                      }
-                                      aria-label={`Edit policy for ${peer.ae_title}`}
-                                      onClick={() => void handleOpenPolicyEditor(peer.ae_title)}
-                                    >
-                                      {peer.has_egress_policy ? 'Policy (On)' : 'Policy'}
-                                    </button>
-                                    {peer.removable && (
-                                      <button
-                                        type="button"
-                                        className="btn gateway-action-btn gateway-remove-btn"
-                                        disabled={
-                                          !canAdmin || Boolean(gatewayPeerDeleting[peer.ae_title])
-                                        }
-                                        title={
-                                          !canAdmin
-                                            ? 'Requires admin role'
-                                            : `Remove runtime peer ${peer.ae_title}`
-                                        }
-                                        aria-label={`Remove peer ${peer.ae_title}`}
-                                        onClick={() => void handleDeleteGatewayPeer(peer.ae_title)}
-                                      >
-                                        {gatewayPeerDeleting[peer.ae_title]
-                                          ? 'Removing...'
-                                          : 'Remove'}
-                                      </button>
-                                    )}
-                                  </div>
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                  {editingPolicyAe && (
-                    <section
-                      className="gateway-panel-card"
-                      aria-label={`Egress policy editor for ${editingPolicyAe}`}
-                    >
-                      <div className="gateway-panel-header">
-                        <h3 className="acq-inspector-title">
-                          Egress Policy: {editingPolicyAe}
-                        </h3>
-                        <button
-                          type="button"
-                          className="btn gateway-action-btn"
-                          onClick={() => setEditingPolicyAe(null)}
-                        >
-                          Close Policy
-                        </button>
-                      </div>
-                      <form
-                        className="gateway-policy-form"
-                        onSubmit={(e) => void handleSavePeerPolicy(e)}
-                      >
-                        <div className="gateway-peer-field">
-                          <label htmlFor="gateway-policy-ts">Target Transfer Syntax</label>
-                          <select
-                            id="gateway-policy-ts"
-                            value={policyTransferSyntax}
-                            onChange={(e) => setPolicyTransferSyntax(e.target.value)}
-                            disabled={!canAdmin || policyBusy}
-                          >
-                            <option value="">Keep original</option>
-                            <option value="1.2.840.10008.1.2.1">Explicit VR Little Endian</option>
-                            <option value="1.2.840.10008.1.2">Implicit VR Little Endian</option>
-                            <option value="1.2.840.10008.1.2.1.99">Deflated Explicit VR LE</option>
-                            <option value="1.2.840.10008.1.2.5">RLE Lossless</option>
-                          </select>
-                        </div>
-                        <div className="gateway-peer-field">
-                          <label htmlFor="gateway-policy-strip-tags">
-                            Strip Tags (comma-separated hex)
-                          </label>
-                          <input
-                            id="gateway-policy-strip-tags"
-                            type="text"
-                            value={policyStripTagsInput}
-                            onChange={(e) => setPolicyStripTagsInput(e.target.value)}
-                            placeholder="00081010, 00101040"
-                            disabled={!canAdmin || policyBusy}
-                          />
-                        </div>
-                        <div className="gateway-peer-field gateway-policy-field-full">
-                          <label htmlFor="gateway-policy-overrides">
-                            Tag Overrides (one GGGGEEEE=VALUE per line)
-                          </label>
-                          <textarea
-                            id="gateway-policy-overrides"
-                            rows={2}
-                            value={policyTagOverridesInput}
-                            onChange={(e) => setPolicyTagOverridesInput(e.target.value)}
-                            placeholder="00080080=ARCHIVE HOSPITAL"
-                            disabled={!canAdmin || policyBusy}
-                          />
-                        </div>
-                        <div className="gateway-policy-field-full">
-                          <label className="gateway-policy-checkbox" htmlFor="gateway-policy-strip-private">
-                            <input
-                              id="gateway-policy-strip-private"
-                              type="checkbox"
-                              checked={policyStripPrivate}
-                              onChange={(e) => setPolicyStripPrivate(e.target.checked)}
-                              disabled={!canAdmin || policyBusy}
-                            />
-                            Strip odd-group private tags on egress
-                          </label>
-                        </div>
-                        <div className="gateway-policy-actions gateway-policy-field-full">
-                          <button
-                            type="submit"
-                            className="btn btn-primary gateway-action-btn"
-                            disabled={!canAdmin || policyBusy}
-                          >
-                            {policyBusy ? 'Saving...' : 'Save Policy'}
-                          </button>
-                          {policyConfigured && (
-                            <button
-                              type="button"
-                              className="btn gateway-action-btn gateway-remove-btn"
-                              disabled={!canAdmin || policyBusy}
-                              onClick={() => void handleDeletePeerPolicy()}
-                            >
-                              Remove Policy
-                            </button>
-                          )}
-                        </div>
-                      </form>
-                    </section>
-                  )}
-                </div>
+      <DeidPreviewModal
+        ref={deidModalRef}
+        selectedSeries={selectedSeries}
+        onApiError={handleApiError}
+      />
 
-                {outboundStatus && (
-                  <section className="gateway-section" aria-label="Outbound Writeback Queue">
-                    <h3 className="acq-inspector-title">Outbound Writeback Queue</h3>
-                    {!outboundStatus.enabled ? (
-                      <p className="study-meta">Outbound writeback queue is disabled.</p>
-                    ) : (
-                      <>
-                        <div className="analytics-kpis">
-                          <div className="analytics-kpi-card">
-                            <span className="analytics-kpi-label">Pending</span>
-                            <strong className="analytics-kpi-value">{outboundStatus.pending}</strong>
-                          </div>
-                          <div className="analytics-kpi-card">
-                            <span className="analytics-kpi-label">Retrying</span>
-                            <strong className="analytics-kpi-value">{outboundStatus.retrying}</strong>
-                          </div>
-                          <div className="analytics-kpi-card">
-                            <span className="analytics-kpi-label">Delivered</span>
-                            <strong className="analytics-kpi-value">{outboundStatus.delivered}</strong>
-                          </div>
-                          <div className="analytics-kpi-card">
-                            <span className="analytics-kpi-label">Dead Letter</span>
-                            <strong className="analytics-kpi-value">{outboundStatus.dead_letter}</strong>
-                          </div>
-                        </div>
-                        {outboundStatus.recent_jobs.length === 0 ? (
-                          <p className="study-meta">No outbound writeback jobs recorded.</p>
-                        ) : (
-                          <div
-                            tabIndex={0}
-                            role="region"
-                            aria-labelledby="gateway-outbound-caption"
-                            className="sql-table-wrap responsive-table-wrap scroller"
-                          >
-                            <table className="sql-table">
-                              <caption id="gateway-outbound-caption">
-                                Recent Outbound Writeback Jobs (Zero-PHI)
-                              </caption>
-                              <thead>
-                                <tr>
-                                  <th scope="col">Job ID</th>
-                                  <th scope="col">Study Hash</th>
-                                  <th scope="col">Dest AE</th>
-                                  <th scope="col">Transport</th>
-                                  <th scope="col">State</th>
-                                  <th scope="col">Attempts</th>
-                                  <th scope="col">Action</th>
-                                </tr>
-                              </thead>
-                              <tbody>
-                                {outboundStatus.recent_jobs.map((job) => (
-                                  <tr key={job.job_id}>
-                                    <th scope="row">
-                                      <code>{job.job_id.slice(0, 14)}</code>
-                                    </th>
-                                    <td>
-                                      <code>{job.study_uid_sha256.slice(0, 12)}</code>
-                                    </td>
-                                    <td>{job.destination_ae}</td>
-                                    <td>{job.transport === 'stow_rs' ? 'STOW-RS' : 'C-STORE'}</td>
-                                    <td>
-                                      <span
-                                        className={
-                                          job.state === 'dead_letter'
-                                            ? 'gateway-state-badge gateway-state-dead-letter'
-                                            : job.state === 'delivered'
-                                              ? 'gateway-state-badge gateway-state-delivered'
-                                              : 'gateway-state-badge'
-                                        }
-                                        title={job.last_error ?? undefined}
-                                      >
-                                        {job.state}
-                                      </span>
-                                    </td>
-                                    <td>
-                                      {job.attempts} / {job.max_attempts}
-                                    </td>
-                                    <td>
-                                      {job.state === 'dead_letter' ? (
-                                        <button
-                                          type="button"
-                                          className="btn gateway-action-btn"
-                                          disabled={!canAdmin || Boolean(outboundRetrying[job.job_id])}
-                                          aria-label={`Retry outbound job ${job.job_id}`}
-                                          onClick={() => void handleRetryOutboundJob(job.job_id)}
-                                        >
-                                          {outboundRetrying[job.job_id] ? 'Retrying...' : 'Retry'}
-                                        </button>
-                                      ) : (
-                                        '—'
-                                      )}
-                                    </td>
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </section>
-                )}
-
-                <section className="gateway-section" aria-label="Modality Worklist Query">
-                  <h3 className="acq-inspector-title">Modality Worklist (MWL) Query</h3>
-                  {gatewayStatus.peers.filter((p) => p.supports_prefetch).length === 0 ? (
-                    <p className="study-meta">
-                      Register a DIMSE peer to execute Modality Worklist C-FIND queries.
-                    </p>
-                  ) : (
-                    <>
-                      <form
-                        className="gateway-mwl-form"
-                        onSubmit={(e) => void handleQueryMwl(e)}
-                      >
-                        <div className="gateway-peer-field">
-                          <label htmlFor="gateway-mwl-source">Source AE</label>
-                          <select
-                            id="gateway-mwl-source"
-                            value={mwlSourceAe}
-                            onChange={(e) => setMwlSourceAe(e.target.value)}
-                            disabled={mwlBusy}
-                          >
-                            {gatewayStatus.peers
-                              .filter((p) => p.supports_prefetch)
-                              .map((p) => (
-                                <option key={p.ae_title} value={p.ae_title}>
-                                  {p.ae_title}
-                                </option>
-                              ))}
-                          </select>
-                        </div>
-                        <div className="gateway-peer-field">
-                          <label htmlFor="gateway-mwl-modality">Modality</label>
-                          <input
-                            id="gateway-mwl-modality"
-                            type="text"
-                            value={mwlModality}
-                            onChange={(e) => setMwlModality(e.target.value)}
-                            placeholder="CT"
-                            disabled={mwlBusy}
-                          />
-                        </div>
-                        <div className="gateway-peer-field">
-                          <label htmlFor="gateway-mwl-date">Date (YYYYMMDD)</label>
-                          <input
-                            id="gateway-mwl-date"
-                            type="text"
-                            value={mwlDate}
-                            onChange={(e) => setMwlDate(e.target.value)}
-                            placeholder="20261230"
-                            disabled={mwlBusy}
-                          />
-                        </div>
-                        <div className="gateway-peer-field">
-                          <label htmlFor="gateway-mwl-accession">Accession #</label>
-                          <input
-                            id="gateway-mwl-accession"
-                            type="text"
-                            value={mwlAccession}
-                            onChange={(e) => setMwlAccession(e.target.value)}
-                            placeholder="ACC-123"
-                            disabled={mwlBusy}
-                          />
-                        </div>
-                        <div className="gateway-peer-field">
-                          <label htmlFor="gateway-mwl-patient">Patient ID</label>
-                          <input
-                            id="gateway-mwl-patient"
-                            type="text"
-                            value={mwlPatientId}
-                            onChange={(e) => setMwlPatientId(e.target.value)}
-                            placeholder="PAT-001"
-                            disabled={mwlBusy}
-                          />
-                        </div>
-                        <button
-                          type="submit"
-                          className="btn btn-primary gateway-action-btn"
-                          disabled={mwlBusy}
-                        >
-                          {mwlBusy ? 'Querying...' : 'Query MWL'}
-                        </button>
-                      </form>
-                      {mwlResult && mwlResult.items.length > 0 && (
-                        <div
-                          tabIndex={0}
-                          role="region"
-                          aria-labelledby="gateway-mwl-caption"
-                          className="sql-table-wrap responsive-table-wrap scroller"
-                        >
-                          <table className="sql-table">
-                            <caption id="gateway-mwl-caption">
-                              MWL Results from {mwlResult.source_ae} ({mwlResult.count})
-                            </caption>
-                            <thead>
-                              <tr>
-                                <th scope="col">Patient ID</th>
-                                <th scope="col">Accession</th>
-                                <th scope="col">Modality</th>
-                                <th scope="col">Scheduled</th>
-                                <th scope="col">Station AE</th>
-                                <th scope="col">Procedure</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {mwlResult.items.map((item, idx) => (
-                                <tr key={`${item.accession_number ?? ''}-${item.study_uid_sha256 ?? idx}`}>
-                                  <th scope="row">{item.patient_id ?? '—'}</th>
-                                  <td>{item.accession_number ?? '—'}</td>
-                                  <td>{item.modality ?? '—'}</td>
-                                  <td>
-                                    {item.scheduled_start_date ?? '—'}{' '}
-                                    {item.scheduled_start_time ?? ''}
-                                  </td>
-                                  <td>{item.scheduled_station_ae ?? '—'}</td>
-                                  <td>
-                                    {item.requested_procedure_description ??
-                                      item.scheduled_procedure_step_description ??
-                                      '—'}
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      )}
-                    </>
-                  )}
-                </section>
-
-                {gatewayStatus.spool.inflight_studies.length > 0 && (
-                  <div className="gateway-section">
-                    <div className="gateway-inflight-toolbar">
-                      <span className="study-meta">
-                        {gatewayStatus.spool.inflight_studies.length} inflight{' '}
-                        {gatewayStatus.spool.inflight_studies.length === 1 ? 'study' : 'studies'}
-                      </span>
-                      <button
-                        type="button"
-                        className="btn gateway-action-btn"
-                        disabled={!canAdmin || gatewayFlushing}
-                        title={
-                          !canAdmin
-                            ? 'Requires admin role'
-                            : 'Force-assemble all inflight spooled studies now'
-                        }
-                        onClick={() => void handleFlushGatewaySpool()}
-                      >
-                        {gatewayFlushing ? 'Flushing...' : 'Flush All'}
-                      </button>
-                    </div>
-                    <div
-                      tabIndex={0}
-                      role="region"
-                      aria-labelledby="gateway-inflight-caption"
-                      className="sql-table-wrap responsive-table-wrap scroller"
-                    >
-                      <table className="sql-table responsive-gateway-inflight-table">
-                        <caption id="gateway-inflight-caption">
-                          Active Inflight Spool Studies (Zero-PHI)
-                        </caption>
-                        <thead>
-                          <tr>
-                            <th scope="col">Study Hash</th>
-                            <th scope="col">SOPs</th>
-                            <th scope="col">Assocs</th>
-                            <th scope="col">Age / Idle</th>
-                            <th scope="col">Calling AEs</th>
-                            <th scope="col">Action</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {gatewayStatus.spool.inflight_studies.map((s) => (
-                            <tr key={s.study_uid_sha256}>
-                              <th scope="row">
-                                <code>{s.study_uid_sha256.slice(0, 16)}</code>
-                              </th>
-                              <td>{s.sop_count}</td>
-                              <td>{s.released ? 'released' : s.active_associations}</td>
-                              <td>
-                                {s.age_ms}ms / {s.idle_ms}ms
-                              </td>
-                              <td>{s.calling_aes.join(', ') || '—'}</td>
-                              <td>
-                                <button
-                                  type="button"
-                                  className="btn gateway-action-btn"
-                                  disabled={!canAdmin || gatewayFlushing}
-                                  title={
-                                    !canAdmin
-                                      ? 'Requires admin role'
-                                      : 'Force-assemble this inflight study now'
-                                  }
-                                  aria-label={`Flush study ${s.study_uid_sha256.slice(0, 16)}`}
-                                  onClick={() =>
-                                    void handleFlushGatewaySpool(s.study_uid_sha256)
-                                  }
-                                >
-                                  Flush
-                                </button>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                )}
-
-                <div className="gateway-section">
-                  {gatewayStatus.spool.recent_assemblies.length === 0 ? (
-                    <p className="study-meta">
-                      No recent spool assemblies recorded in this server session.
-                    </p>
-                  ) : (
-                    <div
-                      tabIndex={0}
-                      role="region"
-                      aria-labelledby="gateway-recent-caption"
-                      className="sql-table-wrap responsive-table-wrap scroller"
-                    >
-                      <table className="sql-table responsive-gateway-recent-table">
-                        <caption id="gateway-recent-caption">
-                          Recent Assembled Studies (Zero-PHI)
-                        </caption>
-                        <thead>
-                          <tr>
-                            <th scope="col">Study Hash</th>
-                            <th scope="col">Mode</th>
-                            <th scope="col">SOPs</th>
-                            <th scope="col">Series</th>
-                            <th scope="col">Modalities</th>
-                            <th scope="col">Calling AEs</th>
-                            <th scope="col">Receives</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {gatewayStatus.spool.recent_assemblies.map((item) => (
-                            <tr key={`${item.study_uid_sha256}-${item.assembled_at_micros}`}>
-                              <th scope="row">
-                                <code>{item.study_uid_sha256.slice(0, 16)}</code>
-                              </th>
-                              <td>{item.ingest_mode}</td>
-                              <td>{item.sop_count}</td>
-                              <td>{item.series_count}</td>
-                              <td>{item.modalities.join(', ') || '—'}</td>
-                              <td>{item.calling_aes.join(', ') || '—'}</td>
-                              <td>
-                                {item.receive_count}
-                                {item.is_duplicate_resend ? ' (resend)' : ''}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-              </>
-            );
-          })()}
-        </div>
-      </dialog>
+      <GatewayModal
+        ref={gatewayModalRef}
+        canAdmin={canAdmin}
+        onStatsRefresh={refreshStatsQuiet}
+      />
     </div>
   );
 }
