@@ -44,6 +44,7 @@ use crate::dicom_ingest::{
     IngestError, MAX_QUERY_IMAGE_BYTES,
 };
 use crate::events::EventHub;
+use crate::encapsulated_pdf::{build_encapsulated_pdf_part10, sanitize_pdf_filename};
 use crate::export::{
     format_cohort_ndjson, format_frames_cohort_arrow_ipc, format_frames_cohort_csv,
     format_frames_cohort_parquet, format_series_cohort_arrow_ipc, format_series_cohort_csv,
@@ -1015,6 +1016,11 @@ pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> 
             "/api/studies/{study}/series/{series}/rtstructs",
             get(get_series_rtstructs).post(create_series_rtstruct),
         )
+        .route("/api/studies/{study}/documents", get(get_study_documents))
+        .route(
+            "/api/studies/{study}/series/{series}/instances/{sop}/pdf",
+            get(get_encapsulated_pdf),
+        )
         .route(
             "/api/studies/{study}/series/{series}/secondary-capture",
             post(create_series_secondary_capture),
@@ -1151,6 +1157,10 @@ pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> 
         .route(
             "/api/studies/{study}/series/{series}/segmentations/nifti",
             post(import_nifti_segmentation),
+        )
+        .route(
+            "/api/studies/{study}/series/{series}/documents/pdf",
+            post(create_series_encapsulated_pdf),
         )
         .route("/dicomweb/studies", get(qido_studies).post(stow_studies))
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024));
@@ -4539,6 +4549,130 @@ async fn create_series_rtstruct(
         Json(serde_json::json!({
             "rt_series_instance_uid": generated.series_instance_uid,
             "rt_sop_instance_uid": generated.sop_instance_uid,
+            "summary": generated.summary,
+            "ingested_instances": report.series_ingested,
+        })),
+    )
+        .into_response())
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UploadPdfQuery {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    deidentify: Option<bool>,
+}
+
+async fn get_study_documents(
+    State(state): State<AppState>,
+    AxumPath(study): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let documents = state.store.get_study_documents(&study).await?;
+    Ok(Json(serde_json::json!({
+        "study_instance_uid": study,
+        "documents": documents,
+    })))
+}
+
+async fn get_encapsulated_pdf(
+    State(state): State<AppState>,
+    AxumPath((study, series, sop)): AxumPath<(String, String, String)>,
+) -> Result<Response, ApiError> {
+    let Some((pdf_bytes, title)) = state
+        .store
+        .get_encapsulated_pdf_bytes(&study, &series, &sop)
+        .await?
+    else {
+        return Err(ApiError::NotFound(format!(
+            "encapsulated PDF not found: {study}/{series}/{sop}"
+        )));
+    };
+    let filename = sanitize_pdf_filename(&title, &sop);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "application/pdf")
+        .header(
+            axum::http::header::CONTENT_DISPOSITION,
+            format!("inline; filename=\"{filename}\""),
+        )
+        .header(axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(axum::http::header::CACHE_CONTROL, "private, no-store")
+        .body(Body::from(pdf_bytes))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
+}
+
+async fn create_series_encapsulated_pdf(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath((study, series)): AxumPath<(String, String)>,
+    Query(query): Query<UploadPdfQuery>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let parent = state
+        .store
+        .get_series_summary(&study, &series)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("series not found: {study}/{series}")))?;
+
+    let title = query
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Clinical Document");
+    let deid = effective_deid(&state.config.deid, query.deidentify);
+    let generated = build_encapsulated_pdf_part10(
+        &parent,
+        title,
+        &body,
+        query.description.as_deref(),
+    )
+    .map_err(ApiError::BadRequest)?;
+    let raw_bytes = Bytes::from(generated.dcm_bytes.clone());
+    let parsed = tokio::task::spawn_blocking(move || {
+        parse_dicom_instances_with_deid(&[raw_bytes], deid.as_ref())
+    })
+    .await
+    .map_err(|e| ApiError::BadRequest(e.to_string()))??;
+
+    let report = state.store.ingest(&parsed).await?;
+    state.store.invalidate_cache().await;
+    state
+        .metrics
+        .record_ingest(report.series_ingested, report.frames_ingested);
+    state.metrics.record_document_created();
+    state.audit.record(
+        "document_created",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "study_instance_uid": generated.study_instance_uid,
+            "referenced_series_uid": series,
+            "doc_series_instance_uid": generated.series_instance_uid,
+            "doc_sop_instance_uid": generated.sop_instance_uid,
+            "byte_length": generated.summary.byte_length,
+        }),
+    );
+    emit_domain_event(
+        &state,
+        "document.created",
+        serde_json::json!({
+            "study_instance_uid": generated.study_instance_uid,
+            "referenced_series_uid": series,
+            "doc_series_instance_uid": generated.series_instance_uid,
+            "doc_sop_instance_uid": generated.sop_instance_uid,
+            "byte_length": generated.summary.byte_length,
+        }),
+    );
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "series_instance_uid": generated.series_instance_uid,
+            "sop_instance_uid": generated.sop_instance_uid,
             "summary": generated.summary,
             "ingested_instances": report.series_ingested,
         })),

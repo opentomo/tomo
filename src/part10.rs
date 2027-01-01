@@ -12,6 +12,10 @@ use crate::codecs::{
     TS_EXPLICIT_VR_LE, TS_IMPLICIT_VR_LE, TS_RLE_LOSSLESS,
 };
 use crate::dimse::{IMPL_CLASS_UID, IMPL_VERSION_NAME};
+use crate::encapsulated_pdf::{
+    ENCAPSULATED_PDF_SOP_CLASS_UID, PDF_MIME_TYPE, TAG_ENCAPSULATED_DOCUMENT,
+    TAG_ENCAPSULATED_DOCUMENT_LENGTH, TAG_MIME_TYPE_OF_ENCAPSULATED_DOCUMENT,
+};
 
 pub const SUPPORTED_WADO_INSTANCE_TRANSFER_SYNTAXES: &[&str] = &[
     TS_EXPLICIT_VR_LE,
@@ -116,7 +120,30 @@ pub fn build_dicom_object_from_stored(
         ));
     }
 
-    if !input.frames.is_empty() {
+    if sop_class == ENCAPSULATED_PDF_SOP_CLASS_UID {
+        let raw = input.frames.first().cloned().unwrap_or_default();
+        obj.put_element(DataElement::new(
+            TAG_MIME_TYPE_OF_ENCAPSULATED_DOCUMENT,
+            VR::LO,
+            PrimitiveValue::from(PDF_MIME_TYPE),
+        ));
+        if let Ok(len_u32) = u32::try_from(raw.len()) {
+            obj.put_element(DataElement::new(
+                TAG_ENCAPSULATED_DOCUMENT_LENGTH,
+                VR::UL,
+                PrimitiveValue::from(len_u32),
+            ));
+        }
+        let mut padded = raw;
+        if padded.len() % 2 == 1 {
+            padded.push(0x00);
+        }
+        obj.put_element(DataElement::new(
+            TAG_ENCAPSULATED_DOCUMENT,
+            VR::OB,
+            PrimitiveValue::U8(padded.into()),
+        ));
+    } else if !input.frames.is_empty() {
         let rows = usize::try_from(input.rows)
             .ok()
             .filter(|&r| r > 0)
@@ -743,4 +770,38 @@ pub fn parse_zip_and_verify(zip_bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, 
     }
 
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encapsulated_pdf::extract_encapsulated_pdf_bytes;
+
+    #[test]
+    fn part10_reconstructs_encapsulated_pdf_losslessly_without_pixel_data() {
+        let pdf_bytes = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"; // odd length (45 bytes)
+        let header = serde_json::json!({
+            "00080016": { "vr": "UI", "Value": [ENCAPSULATED_PDF_SOP_CLASS_UID] },
+            "00080018": { "vr": "UI", "Value": ["2.25.99990001"] },
+            "00080060": { "vr": "CS", "Value": ["DOC"] },
+            "00420010": { "vr": "ST", "Value": ["Discharge Summary"] }
+        })
+        .to_string();
+        let input = InstanceReconstructionInput {
+            sop_class_uid: ENCAPSULATED_PDF_SOP_CLASS_UID.to_string(),
+            sop_instance_uid: "2.25.99990001".to_string(),
+            dicom_json_header: header,
+            rows: 0,
+            columns: 0,
+            samples_per_pixel: 0,
+            bits_allocated: 8,
+            frames: vec![pdf_bytes.to_vec()],
+        };
+        let obj =
+            build_dicom_object_from_stored(&input, Part10TransferSyntax::ExplicitVrLittleEndian)
+                .expect("reconstruct encapsulated PDF");
+        assert!(obj.element_opt(tags::PIXEL_DATA).unwrap().is_none());
+        let extracted = extract_encapsulated_pdf_bytes(&obj).expect("extract reconstructed PDF");
+        assert_eq!(extracted.as_slice(), pdf_bytes);
+    }
 }

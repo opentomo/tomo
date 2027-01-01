@@ -612,6 +612,27 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/studies/{study}/documents",
+        json!({
+            "get": op("List DICOM Encapsulated PDF (DOC) documents associated with a study", "read", &["Studies"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/studies/{study}/series/{series}/documents/pdf",
+        json!({
+            "post": op("Wrap a raw application/pdf payload into a DICOM Encapsulated PDF Part-10 object and ingest into Lance Blob V2", "annotate", &["Studies"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/studies/{study}/series/{series}/instances/{sop}/pdf",
+        json!({
+            "get": op("Stream raw PDF bytes from a stored DICOM Encapsulated PDF instance", "read", &["Studies"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/studies/{study}/series/{series}/secondary-capture",
         json!({
             "post": op("Render and ingest a DICOM Secondary Capture (SC) Part-10 RGB image with optional burned-in overlays", "annotate", &["Studies"], None)

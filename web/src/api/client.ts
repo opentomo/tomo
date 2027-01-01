@@ -2223,6 +2223,96 @@ export function projectRtPointToPixel(
   return [colMm / colSpacingMm, rowMm / rowSpacingMm];
 }
 
+export interface EncapsulatedPdfSummary {
+  study_instance_uid: string;
+  series_instance_uid: string;
+  sop_instance_uid: string;
+  document_title: string;
+  mime_type: string;
+  byte_length: number;
+  content_date: string;
+  series_description: string;
+  referenced_series_uids: string[];
+}
+
+export interface CreateEncapsulatedPdfResponse {
+  series_instance_uid: string;
+  sop_instance_uid: string;
+  summary: EncapsulatedPdfSummary;
+  ingested_instances: number;
+}
+
+export function buildEncapsulatedPdfUrl(
+  studyUid: string,
+  seriesUid: string,
+  sopUid: string,
+): string {
+  return `/api/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}/instances/${encodeURIComponent(sopUid)}/pdf`;
+}
+
+export async function fetchStudyDocuments(
+  studyUid: string,
+): Promise<EncapsulatedPdfSummary[]> {
+  const res = await apiFetch(
+    `/api/studies/${encodeURIComponent(studyUid)}/documents`,
+    {
+      headers: { Accept: 'application/json' },
+    },
+  );
+  if (!res.ok) {
+    throw new Error(`Failed loading study documents (${res.status})`);
+  }
+  const json = (await res.json()) as { documents?: EncapsulatedPdfSummary[] };
+  return json.documents ?? [];
+}
+
+export async function uploadSeriesEncapsulatedPdf(
+  studyUid: string,
+  seriesUid: string,
+  pdfData: Blob | ArrayBuffer | Uint8Array,
+  opts: { title?: string; description?: string; deidentify?: boolean } = {},
+): Promise<CreateEncapsulatedPdfResponse> {
+  const params = new URLSearchParams();
+  if (opts.title?.trim()) params.set('title', opts.title.trim());
+  if (opts.description?.trim()) params.set('description', opts.description.trim());
+  if (opts.deidentify) params.set('deidentify', 'true');
+  const qs = params.toString();
+  const body: BodyInit =
+    pdfData instanceof Uint8Array
+      ? (pdfData as unknown as BodyInit)
+      : (pdfData as BodyInit);
+  const res = await apiFetch(
+    `/api/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}/documents/pdf${qs ? `?${qs}` : ''}`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/pdf',
+        Accept: 'application/json',
+      },
+      body,
+    },
+  );
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Failed uploading PDF (${res.status}): ${errText}`);
+  }
+  return (await res.json()) as CreateEncapsulatedPdfResponse;
+}
+
+export async function fetchEncapsulatedPdfBlob(
+  studyUid: string,
+  seriesUid: string,
+  sopUid: string,
+): Promise<Blob> {
+  const res = await apiFetch(buildEncapsulatedPdfUrl(studyUid, seriesUid, sopUid), {
+    headers: { Accept: 'application/pdf' },
+  });
+  if (!res.ok) {
+    throw new Error(`Failed fetching PDF (${res.status})`);
+  }
+  return res.blob();
+}
+
 export interface FhirTaskResource {
   resourceType: 'Task';
   id?: string;

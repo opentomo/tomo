@@ -38,6 +38,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::dicom_ingest::IngestedSeries;
 use crate::embedding::{rrf_fuse, EmbedError, Embedder, LocalMultimodalEmbedder};
+use crate::encapsulated_pdf::{EncapsulatedPdfSummary, ENCAPSULATED_PDF_SOP_CLASS_UID};
 use crate::gsps::{parse_gsps_from_dicom_json, GspsSummary};
 use crate::nifti::NiftiSliceInput;
 use crate::part10::InstanceReconstructionInput;
@@ -1417,7 +1418,7 @@ impl DicomLanceStore {
         for item in items {
             let mut frames = item.frames.clone();
             for frame in &mut frames {
-                if frame.frame_embedding.is_none() {
+                if frame.frame_embedding.is_none() && frame.rows > 0 && frame.columns > 0 {
                     let emb = self
                         .embedder
                         .embed_frame(frame, &item.series.searchable_text)
@@ -1428,7 +1429,12 @@ impl DicomLanceStore {
             }
             let mut series = item.series.clone();
             if series.series_embedding.is_none() {
-                let emb = self.embedder.embed_series(&series, &frames).await?;
+                let image_frames: Vec<_> = frames
+                    .iter()
+                    .filter(|f| f.rows > 0 && f.columns > 0)
+                    .cloned()
+                    .collect();
+                let emb = self.embedder.embed_series(&series, &image_frames).await?;
                 series.series_embedding = Some(emb);
                 series.embedding_model = Some(active_model.clone());
             }
@@ -4001,6 +4007,87 @@ impl DicomLanceStore {
         Ok(out)
     }
 
+    pub async fn get_study_documents(
+        &self,
+        study_uid: &str,
+    ) -> Result<Vec<EncapsulatedPdfSummary>, StoreError> {
+        let safe_study = validate_sql_literal(study_uid, "study_instance_uid")?;
+        let Some(series_ds) = self.get_series_dataset().await? else {
+            return Ok(Vec::new());
+        };
+
+        let mut s_scan = series_ds.scan();
+        s_scan.project(&["series_instance_uid", "sr_text"])?;
+        s_scan.filter(&format!(
+            "study_instance_uid = '{safe_study}' AND modality = 'DOC'"
+        ))?;
+        let s_batches: Vec<RecordBatch> = s_scan.try_into_stream().await?.try_collect().await?;
+
+        let mut out = Vec::new();
+        for batch in s_batches {
+            let sr_texts = batch["sr_text"].as_string::<i32>();
+            for i in 0..batch.num_rows() {
+                let raw_text = sr_texts.value(i);
+                for part in raw_text.split("\n---\n") {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(summary) = serde_json::from_str::<EncapsulatedPdfSummary>(trimmed) {
+                        out.push(summary);
+                    }
+                }
+            }
+        }
+
+        out.sort_by(|a, b| {
+            a.series_instance_uid
+                .cmp(&b.series_instance_uid)
+                .then_with(|| a.sop_instance_uid.cmp(&b.sop_instance_uid))
+        });
+        Ok(out)
+    }
+
+    pub async fn get_encapsulated_pdf_bytes(
+        &self,
+        study_uid: &str,
+        series_uid: &str,
+        sop_uid: &str,
+    ) -> Result<Option<(Vec<u8>, String)>, StoreError> {
+        let (dataset, handles) = match self
+            .resolve_instance_handles(study_uid, Some(series_uid), Some(sop_uid))
+            .await
+        {
+            Ok(res) => res,
+            Err(StoreError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let Some(handle) = handles
+            .into_iter()
+            .find(|h| h.sop_class_uid == ENCAPSULATED_PDF_SOP_CLASS_UID)
+        else {
+            return Ok(None);
+        };
+        let reconstructed = Self::read_resolved_instance(&dataset, &handle).await?;
+        let Some(bytes) = reconstructed.frames.into_iter().next().filter(|b| !b.is_empty()) else {
+            return Ok(None);
+        };
+        let title = serde_json::from_str::<serde_json::Value>(&handle.dicom_json_header)
+            .ok()
+            .and_then(|v| {
+                v.get("00420010")
+                    .and_then(|e| e.get("Value"))
+                    .and_then(|a| a.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| sop_uid.to_string());
+        Ok(Some((bytes, title)))
+    }
+
     pub async fn search_frames_by_vector(
         &self,
         query_vec: Vec<f32>,
@@ -5614,6 +5701,9 @@ impl DicomLanceStore {
                     let blobs = frames_arc.take_blobs(&row_ids, "pixel_frame_blob").await?;
                     for ((rid, frame), blob_opt) in chunk.iter_mut().zip(blobs) {
                         check_cancel()?;
+                        if frame.rows <= 0 || frame.columns <= 0 {
+                            continue;
+                        }
                         if let Some(blob) = blob_opt {
                             frame.pixel_bytes = blob.read().await?.to_vec();
                         }

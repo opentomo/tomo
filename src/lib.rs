@@ -8,6 +8,7 @@ pub mod dicom_ingest;
 pub mod dimse;
 pub mod egress;
 pub mod embedding;
+pub mod encapsulated_pdf;
 pub mod events;
 pub mod export;
 pub mod fhir;
