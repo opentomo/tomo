@@ -95,13 +95,9 @@ export const AuditLogModal = forwardRef<AuditLogModalHandle, AuditLogModalProps>
   };
 
 
-    useImperativeHandle(
-      ref,
-      () => ({
-        open: openAuditDialog,
-      }),
-      [],
-    );
+    useImperativeHandle(ref, () => ({
+      open: openAuditDialog,
+    }));
 
     return (
       <dialog

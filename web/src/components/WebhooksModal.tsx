@@ -143,13 +143,9 @@ export const WebhooksModal = forwardRef<WebhooksModalHandle, WebhooksModalProps>
   };
 
 
-    useImperativeHandle(
-      ref,
-      () => ({
-        open: openWebhooksDialog,
-      }),
-      [],
-    );
+    useImperativeHandle(ref, () => ({
+      open: openWebhooksDialog,
+    }));
 
     return (
       <dialog

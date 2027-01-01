@@ -119,13 +119,9 @@ export const DeidPreviewModal = forwardRef<DeidPreviewModalHandle, DeidPreviewMo
   };
 
 
-    useImperativeHandle(
-      ref,
-      () => ({
-        open: openDeidDialog,
-      }),
-      [],
-    );
+    useImperativeHandle(ref, () => ({
+      open: openDeidDialog,
+    }));
 
     return (
       <dialog
