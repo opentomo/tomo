@@ -19,6 +19,7 @@ import {
   createMeasurementSrDirect,
   createSecondaryCapture,
   createSeriesPresentationState,
+  createSeriesRtStruct,
   createWebhookTarget,
   deleteSeries,
   deleteGatewayPeer,
@@ -42,6 +43,7 @@ import {
   fetchJobs,
   fetchSavedSqlQueries,
   fetchSeriesPresentationStates,
+  fetchSeriesRtStructs,
   fetchWebhooks,
   type FrameDescriptor,
   getApiBaseUrl,
@@ -52,6 +54,7 @@ import {
   getPresetsForModality,
   parseContentDispositionFilename,
   parseTagListInput,
+  projectRtPointToPixel,
   prefetchStudyPriors,
   previewDeidPolicy,
   queryGatewayMwl,
@@ -1799,6 +1802,93 @@ describe('DICOM Lance API helpers', () => {
     const listed = await fetchFhirTasks({ status: 'requested' });
     expect(listed).toHaveLength(1);
     expect(listed[0].id).toBe('2.25.555');
+  });
+
+  it('lists and creates DICOM RTSTRUCTs and projects 3D patient points to pixels', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            study_instance_uid: '1.2.3',
+            referenced_series_instance_uid: '1.2.3.1',
+            rtstructs: [
+              {
+                rt_series_instance_uid: '2.25.10',
+                rt_sop_instance_uid: '2.25.11',
+                referenced_study_uid: '1.2.3',
+                referenced_series_uids: ['1.2.3.1'],
+                structure_set_label: 'CHEST_PLAN',
+                structure_set_name: 'Thoracic',
+                structure_set_date: '20261231',
+                rois: [
+                  {
+                    roi_number: 1,
+                    roi_name: 'PTV_LUNG',
+                    roi_description: 'Target',
+                    roi_interpreted_type: 'PTV',
+                    display_color_rgb: [255, 64, 64],
+                    contour_count: 1,
+                    point_count: 3,
+                    contours: [
+                      {
+                        geometric_type: 'CLOSED_PLANAR',
+                        z_mm: 0,
+                        points: [
+                          [0, 0, 0],
+                          [10, 0, 0],
+                          [5, 10, 0],
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            rt_series_instance_uid: '2.25.20',
+            rt_sop_instance_uid: '2.25.21',
+            ingested_instances: 1,
+            summary: {
+              rt_series_instance_uid: '2.25.20',
+              rt_sop_instance_uid: '2.25.21',
+              referenced_study_uid: '1.2.3',
+              referenced_series_uids: ['1.2.3.1'],
+              structure_set_label: 'NEW_PLAN',
+              structure_set_name: 'NEW_PLAN',
+              structure_set_date: '20261231',
+              rois: [],
+            },
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const list = await fetchSeriesRtStructs('1.2.3', '1.2.3.1');
+    expect(list).toHaveLength(1);
+    expect(list[0].rois[0].roi_name).toBe('PTV_LUNG');
+
+    const created = await createSeriesRtStruct('1.2.3', '1.2.3.1', {
+      label: 'NEW_PLAN',
+      rois: [
+        {
+          roi_name: 'SPINAL_CORD',
+          contours: [{ geometric_type: 'POINT', points: [[1, 2, 3]] }],
+        },
+      ],
+    });
+    expect(created.summary.structure_set_label).toBe('NEW_PLAN');
+
+    const px = projectRtPointToPixel([-90, -80, 10], [-100, -100, 10], [1, 0, 0, 0, 1, 0], 2, 0.5);
+    expect(px).toEqual([20, 10]);
+    expect(projectRtPointToPixel([0, 0, 0], [0, 0, 0], [1, 0, 0, 0, 1, 0], 0, 1)).toBeNull();
   });
 
   it('builds Arrow IPC cohort URLs, manages saved SQL queries, and computes cohort analytics', async () => {

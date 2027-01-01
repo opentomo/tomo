@@ -2095,6 +2095,134 @@ export async function createSeriesPresentationState(
   return (await res.json()) as CreateGspsResponse;
 }
 
+export interface RtContourSlice {
+  referenced_sop_instance_uid?: string | null;
+  geometric_type: string;
+  z_mm?: number | null;
+  points: [number, number, number][];
+}
+
+export interface RtRoi {
+  roi_number: number;
+  roi_name: string;
+  roi_description: string;
+  roi_interpreted_type: string;
+  display_color_rgb: [number, number, number];
+  contour_count: number;
+  point_count: number;
+  contours: RtContourSlice[];
+}
+
+export interface RtStructSummary {
+  rt_series_instance_uid: string;
+  rt_sop_instance_uid: string;
+  referenced_study_uid: string;
+  referenced_series_uids: string[];
+  referenced_frame_of_reference_uid?: string | null;
+  structure_set_label: string;
+  structure_set_name: string;
+  structure_set_date: string;
+  rois: RtRoi[];
+}
+
+export interface CreateRtContourInput {
+  referenced_sop_instance_uid?: string;
+  geometric_type?: 'CLOSED_PLANAR' | 'OPEN_PLANAR' | 'POINT';
+  points: [number, number, number][];
+}
+
+export interface CreateRtRoiInput {
+  roi_number?: number;
+  roi_name: string;
+  roi_description?: string;
+  roi_interpreted_type?: string;
+  display_color_rgb?: [number, number, number];
+  contours: CreateRtContourInput[];
+}
+
+export interface CreateRtStructRequest {
+  label: string;
+  name?: string;
+  description?: string;
+  frame_of_reference_uid?: string;
+  rois: CreateRtRoiInput[];
+  deidentify?: boolean;
+}
+
+export interface CreateRtStructResponse {
+  rt_series_instance_uid: string;
+  rt_sop_instance_uid: string;
+  summary: RtStructSummary;
+  ingested_instances: number;
+}
+
+export async function fetchSeriesRtStructs(
+  studyUid: string,
+  seriesUid: string,
+): Promise<RtStructSummary[]> {
+  const res = await apiFetch(
+    `/api/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}/rtstructs`,
+    {
+      headers: { Accept: 'application/json' },
+    },
+  );
+  if (!res.ok) {
+    throw new Error(`Failed loading RTSTRUCTs (${res.status})`);
+  }
+  const json = (await res.json()) as { rtstructs?: RtStructSummary[] };
+  return json.rtstructs ?? [];
+}
+
+export async function createSeriesRtStruct(
+  studyUid: string,
+  seriesUid: string,
+  req: CreateRtStructRequest,
+): Promise<CreateRtStructResponse> {
+  const res = await apiFetch(
+    `/api/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}/rtstructs`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(req),
+    },
+  );
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`Failed creating RTSTRUCT (${res.status}): ${body}`);
+  }
+  return (await res.json()) as CreateRtStructResponse;
+}
+
+/** Projects a 3D patient-space point [x,y,z] (mm) onto 2D image [col, row] pixel coordinates. */
+export function projectRtPointToPixel(
+  pointMm: [number, number, number],
+  ipp: [number, number, number],
+  iop: [number, number, number, number, number, number],
+  rowSpacingMm: number,
+  colSpacingMm: number,
+): [number, number] | null {
+  if (
+    !Number.isFinite(rowSpacingMm) ||
+    !Number.isFinite(colSpacingMm) ||
+    rowSpacingMm <= 0 ||
+    colSpacingMm <= 0
+  ) {
+    return null;
+  }
+  const dx = pointMm[0] - ipp[0];
+  const dy = pointMm[1] - ipp[1];
+  const dz = pointMm[2] - ipp[2];
+  if (!Number.isFinite(dx) || !Number.isFinite(dy) || !Number.isFinite(dz)) {
+    return null;
+  }
+  const colMm = dx * iop[0] + dy * iop[1] + dz * iop[2];
+  const rowMm = dx * iop[3] + dy * iop[4] + dz * iop[5];
+  return [colMm / colSpacingMm, rowMm / rowSpacingMm];
+}
+
 export interface FhirTaskResource {
   resourceType: 'Task';
   id?: string;

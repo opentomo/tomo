@@ -122,6 +122,8 @@ pub fn classify_http_route(path: &str) -> &'static str {
                 "/api/studies/{study}/series/{series}/inference"
             } else if p.ends_with("/presentation-states") {
                 "/api/studies/{study}/series/{series}/presentation-states"
+            } else if p.ends_with("/rtstructs") {
+                "/api/studies/{study}/series/{series}/rtstructs"
             } else if p.ends_with("/secondary-capture") {
                 "/api/studies/{study}/series/{series}/secondary-capture"
             } else if p.ends_with("/segmentations") {
@@ -313,6 +315,7 @@ pub struct AppMetrics {
     sse_events_sent_total: AtomicU64,
     inference_runs_total: RwLock<BTreeMap<(String, &'static str), u64>>,
     gsps_created_total: AtomicU64,
+    rtstructs_created_total: AtomicU64,
     sc_created_total: AtomicU64,
     stow_pushes_total: RwLock<BTreeMap<&'static str, u64>>,
     study_complete_duration: LatencyHistogram,
@@ -376,6 +379,7 @@ impl AppMetrics {
             sse_events_sent_total: AtomicU64::new(0),
             inference_runs_total: RwLock::new(BTreeMap::new()),
             gsps_created_total: AtomicU64::new(0),
+            rtstructs_created_total: AtomicU64::new(0),
             sc_created_total: AtomicU64::new(0),
             stow_pushes_total: RwLock::new(BTreeMap::new()),
             study_complete_duration: LatencyHistogram::default(),
@@ -555,6 +559,10 @@ impl AppMetrics {
 
     pub fn record_gsps_created(&self) {
         self.gsps_created_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_rtstruct_created(&self) {
+        self.rtstructs_created_total.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_sc_created(&self) {
@@ -1069,6 +1077,17 @@ impl AppMetrics {
             out,
             "tomo_gsps_created_total {}",
             self.gsps_created_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP tomo_rtstructs_created_total Total DICOM RT Structure Sets (RTSTRUCT) created."
+        );
+        let _ = writeln!(out, "# TYPE tomo_rtstructs_created_total counter");
+        let _ = writeln!(
+            out,
+            "tomo_rtstructs_created_total {}",
+            self.rtstructs_created_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(

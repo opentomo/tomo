@@ -246,7 +246,7 @@ Durable per-peer egress transformations stored in `<data_dir>/peer_policies.json
 
 | Profile | Role / Capability | Implementation |
 | --- | --- | --- |
-| **AIR** (AI Results) | Generator / Consumer | Generates & serves valid DICOM **SEG** (`1.2.840.10008.5.1.4.1.1.66.4`), **SR TID 1500** (`1.2.840.10008.5.1.4.1.1.88.33`), **GSPS** (`1.2.840.10008.5.1.4.1.1.11.1`), and **SC** (`1.2.840.10008.5.1.4.1.1.7`) referencing parent CT/MR SOPs |
+| **AIR** (AI Results) | Generator / Consumer | Generates & serves valid DICOM **SEG** (`1.2.840.10008.5.1.4.1.1.66.4`), **SR TID 1500** (`1.2.840.10008.5.1.4.1.1.88.33`), **GSPS** (`1.2.840.10008.5.1.4.1.1.11.1`), **SC** (`1.2.840.10008.5.1.4.1.1.7`), and **RTSTRUCT** (`1.2.840.10008.5.1.4.1.1.481.3`, `GET/POST /api/studies/{study}/series/{series}/rtstructs` with 3D ROI contour overlays) referencing parent CT/MR SOPs |
 | **AIW-I** (AI Workflow for Imaging) | Worklist Manager | `UPS-RS` state machine (`SCHEDULED` → `IN PROGRESS` → `COMPLETED` / `CANCELED`) with `TransactionUID` enforcement and bidirectional HL7 FHIR R4 `Task` sync (`/fhir/Task`) |
 | **SWF.b** (Scheduled Workflow) | Modality Worklist SCU | `MODALITY_WORKLIST_FIND_UID` (`1.2.840.10008.5.1.4.31`) queries via `POST /api/gateway/mwl/query` and gRPC `QueryMwl` (PS3.4 Annex K `ScheduledProcedureStepSequence` `(0040,0100)`) |
 | **ATNA-aligned** (Audit & Secure Node) | Secure Transport & Audit | BCP 195 TLS/mTLS for DIMSE, OIDC/Bearer RBAC for HTTP, append-only SHA-256 hash-chained NDJSON audit sink (`AUDIT_LOG_PATH`, `GET /api/audit`), and zero-PHI structured JSON stdout audit logs (`--audit-stdout-json`) |

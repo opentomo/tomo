@@ -2922,6 +2922,52 @@ dialog.upload-dialog.sql-dialog {
   color: #0b57d0;
 }
 
+.rtstruct-overlay-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 11;
+}
+
+.rtstruct-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.rtstruct-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.rtstruct-roi-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.rtstruct-roi-swatch {
+  display: inline-block;
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: 2px;
+  border: 1px solid rgba(255, 255, 255, 0.5);
+  flex-shrink: 0;
+}
+
+.rtstruct-roi-badge {
+  padding: 0.08rem 0.35rem;
+  border-radius: 999px;
+  border: 1px solid #475569;
+  font-size: 0.65rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: #cbd5e1;
+}
+
 @media (prefers-color-scheme: dark) {
   .gateway-policy-active {
     border-color: #8ab4f8;

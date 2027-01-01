@@ -33,12 +33,15 @@ import {
   fetchInstanceWadoMetadata,
   fetchSeriesMetadata,
   fetchSeriesPresentationStates,
+  fetchSeriesRtStructs,
   fetchSeriesSegmentations,
   fetchSimilarFrames,
   type FrameDescriptor,
   getPresetsForModality,
   type GspsSummary,
   type GspsTextAnnotation,
+  projectRtPointToPixel,
+  type RtStructSummary,
   type SegmentationMetadata,
   type SeriesSummary,
   type SimilarFrameHit,
@@ -181,6 +184,71 @@ function applyActiveTool(toolGroupId: string, active: ToolMode, mode: ViewMode):
 const EMPTY_FRAMES: FrameDescriptor[] = [];
 const EMPTY_SEGMENTATIONS: SegmentationMetadata[] = [];
 const EMPTY_PRESENTATION_STATES: GspsSummary[] = [];
+const EMPTY_RTSTRUCTS: RtStructSummary[] = [];
+
+interface SliceGeometry {
+  ipp: [number, number, number];
+  iop: [number, number, number, number, number, number];
+  rowSpacingMm: number;
+  colSpacingMm: number;
+  rows: number;
+  cols: number;
+}
+
+function readNumArray(meta: Record<string, unknown>, tag: string): number[] | null {
+  const entry = meta[tag] as { Value?: unknown[] } | undefined;
+  if (!Array.isArray(entry?.Value)) return null;
+  const nums = entry.Value.map((v) => Number(v)).filter((n) => Number.isFinite(n));
+  return nums.length > 0 ? nums : null;
+}
+
+function readStrFirst(meta: Record<string, unknown>, tag: string): string | null {
+  const entry = meta[tag] as { Value?: unknown[] } | undefined;
+  if (!Array.isArray(entry?.Value) || entry.Value.length === 0) return null;
+  const val = entry.Value[0];
+  return typeof val === 'string' && val.trim() ? val.trim() : null;
+}
+
+function extractFrameGeometries(
+  metaList: Record<string, unknown>[],
+  fallbackRows: number,
+  fallbackCols: number,
+  fallbackRowSpacing: number,
+  fallbackColSpacing: number,
+): Record<string, SliceGeometry> {
+  const map: Record<string, SliceGeometry> = {};
+  for (const meta of metaList) {
+    const sop = readStrFirst(meta, '00080018');
+    if (!sop) continue;
+    const ippArr = readNumArray(meta, '00200032');
+    const iopArr = readNumArray(meta, '00200037');
+    const psArr = readNumArray(meta, '00280030');
+    const rowsArr = readNumArray(meta, '00280010');
+    const colsArr = readNumArray(meta, '00280011');
+    const ipp: [number, number, number] =
+      ippArr && ippArr.length >= 3 ? [ippArr[0], ippArr[1], ippArr[2]] : [0, 0, 0];
+    const iop: [number, number, number, number, number, number] =
+      iopArr && iopArr.length >= 6
+        ? [iopArr[0], iopArr[1], iopArr[2], iopArr[3], iopArr[4], iopArr[5]]
+        : [1, 0, 0, 0, 1, 0];
+    const rowSpacingMm = psArr && psArr[0] > 0 ? psArr[0] : Math.max(fallbackRowSpacing, 1e-3);
+    const colSpacingMm =
+      psArr && psArr.length >= 2 && psArr[1] > 0
+        ? psArr[1]
+        : psArr && psArr[0] > 0
+          ? psArr[0]
+          : Math.max(fallbackColSpacing, 1e-3);
+    map[sop] = {
+      ipp,
+      iop,
+      rowSpacingMm,
+      colSpacingMm,
+      rows: rowsArr && rowsArr[0] > 0 ? rowsArr[0] : Math.max(fallbackRows, 1),
+      cols: colsArr && colsArr[0] > 0 ? colsArr[0] : Math.max(fallbackCols, 1),
+    };
+  }
+  return map;
+}
 
 export function DicomWorkspace({
   series,
@@ -229,11 +297,15 @@ export function DicomWorkspace({
     frames: FrameDescriptor[];
     segmentations: SegmentationMetadata[];
     presentationStates: GspsSummary[];
+    rtstructs: RtStructSummary[];
+    frameGeometries: Record<string, SliceGeometry>;
   }>({
     seriesUid: null,
     frames: EMPTY_FRAMES,
     segmentations: EMPTY_SEGMENTATIONS,
     presentationStates: EMPTY_PRESENTATION_STATES,
+    rtstructs: EMPTY_RTSTRUCTS,
+    frameGeometries: {},
   });
   const isSeriesDataCurrent =
     Boolean(series) && seriesData.seriesUid === series!.series_instance_uid;
@@ -244,6 +316,8 @@ export function DicomWorkspace({
   const presentationStates = isSeriesDataCurrent
     ? seriesData.presentationStates
     : EMPTY_PRESENTATION_STATES;
+  const rtstructs = isSeriesDataCurrent ? seriesData.rtstructs : EMPTY_RTSTRUCTS;
+  const frameGeometries = isSeriesDataCurrent ? seriesData.frameGeometries : {};
   const [sliceIndex, setSliceIndex] = useState<number>(0);
   const [loadStatus, setLoadStatus] = useState<string>('Select a series to load');
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -295,6 +369,9 @@ export function DicomWorkspace({
   const [gspsSaving, setGspsSaving] = useState<boolean>(false);
   const [gspsError, setGspsError] = useState<string | null>(null);
   const [gspsStatus, setGspsStatus] = useState<string | null>(null);
+  const [showRtStructs, setShowRtStructs] = useState<boolean>(false);
+  const [hiddenRtRois, setHiddenRtRois] = useState<Record<string, boolean>>({});
+  const [rtFillOpacity, setRtFillOpacity] = useState<number>(0.18);
 
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const stackElRef = useRef<HTMLDivElement | null>(null);
@@ -411,6 +488,8 @@ export function DicomWorkspace({
       frames: EMPTY_FRAMES,
       segmentations: EMPTY_SEGMENTATIONS,
       presentationStates: EMPTY_PRESENTATION_STATES,
+      rtstructs: EMPTY_RTSTRUCTS,
+      frameGeometries: {},
     });
     setCompareFrames(EMPTY_FRAMES);
     setCompareSliceIndex(0);
@@ -450,6 +529,8 @@ export function DicomWorkspace({
     setActiveGspsAnnotations([]);
     setGspsError(null);
     setGspsStatus(null);
+    setShowRtStructs(false);
+    setHiddenRtRois({});
     headerCacheRef.current.clear();
     setMprFocalPoint(null);
   }, [series?.series_instance_uid]);
@@ -489,7 +570,7 @@ export function DicomWorkspace({
 
       try {
         await initCornerstoneOnce();
-        const [metaList, manifest, segList, gspsList] = await Promise.all([
+        const [metaList, manifest, segList, gspsList, rtList] = await Promise.all([
           fetchSeriesMetadata(
             activeSeries.study_instance_uid,
             activeSeries.series_instance_uid,
@@ -498,15 +579,27 @@ export function DicomWorkspace({
             activeSeries.study_instance_uid,
             activeSeries.series_instance_uid,
           ),
-          activeSeries.modality === 'SEG' || activeSeries.modality === 'PR'
+          activeSeries.modality === 'SEG' ||
+          activeSeries.modality === 'PR' ||
+          activeSeries.modality === 'RTSTRUCT'
             ? Promise.resolve([])
             : fetchSeriesSegmentations(
                 activeSeries.study_instance_uid,
                 activeSeries.series_instance_uid,
               ).catch(() => []),
-          activeSeries.modality === 'SEG' || activeSeries.modality === 'PR'
+          activeSeries.modality === 'SEG' ||
+          activeSeries.modality === 'PR' ||
+          activeSeries.modality === 'RTSTRUCT'
             ? Promise.resolve([])
             : fetchSeriesPresentationStates(
+                activeSeries.study_instance_uid,
+                activeSeries.series_instance_uid,
+              ).catch(() => []),
+          activeSeries.modality === 'SEG' ||
+          activeSeries.modality === 'PR' ||
+          activeSeries.modality === 'RTSTRUCT'
+            ? Promise.resolve([])
+            : fetchSeriesRtStructs(
                 activeSeries.study_instance_uid,
                 activeSeries.series_instance_uid,
               ).catch(() => []),
@@ -519,6 +612,14 @@ export function DicomWorkspace({
           frames: manifest,
           segmentations: segList,
           presentationStates: gspsList,
+          rtstructs: rtList,
+          frameGeometries: extractFrameGeometries(
+            metaList,
+            activeSeries.rows,
+            activeSeries.columns,
+            activeSeries.spacing_y_mm,
+            activeSeries.spacing_x_mm,
+          ),
         });
         const imageIds = prepareSeriesImageIds(
           window.location.origin,
@@ -1536,9 +1637,21 @@ export function DicomWorkspace({
     setShowTags(false);
     setShowHeaderInspector(false);
     setShowHistogram(false);
+    setShowRtStructs(false);
     setGspsError(null);
     setGspsStatus(null);
     setShowGsps((prev) => !prev);
+  }, []);
+
+  const handleToggleRtStructs = useCallback(() => {
+    setShowSimilar(false);
+    setShowMeasurements(false);
+    setShowReports(false);
+    setShowTags(false);
+    setShowHeaderInspector(false);
+    setShowHistogram(false);
+    setShowGsps(false);
+    setShowRtStructs((prev) => !prev);
   }, []);
 
   useEffect(() => {
@@ -2361,6 +2474,61 @@ export function DicomWorkspace({
     );
   }
 
+  if (series.modality === 'RTSTRUCT') {
+    let parsedRt: RtStructSummary | null = null;
+    try {
+      const rawRt = series.sr_text.split('\n---\n')[0]?.trim();
+      if (rawRt?.startsWith('{')) {
+        parsedRt = JSON.parse(rawRt) as RtStructSummary;
+      }
+    } catch {
+      parsedRt = null;
+    }
+    return (
+      <section className="sr-report-card" aria-label="RT Structure Set">
+        <h2>{parsedRt ? `RTSTRUCT: ${parsedRt.structure_set_label}` : series.series_description}</h2>
+        <p>
+          <strong>Patient:</strong> {series.patient_name} ({series.patient_id}) ·{' '}
+          <strong>Study:</strong> {series.study_description}
+        </p>
+        {parsedRt ? (
+          <ul className="gsps-list">
+            {parsedRt.rois.map((roi) => (
+              <li key={roi.roi_number} className="gsps-item">
+                <div className="gsps-item-head">
+                  <span className="rtstruct-roi-label">
+                    <span
+                      className="rtstruct-roi-swatch"
+                      style={{
+                        backgroundColor: `rgb(${roi.display_color_rgb[0]}, ${roi.display_color_rgb[1]}, ${roi.display_color_rgb[2]})`,
+                      }}
+                    />
+                    <strong>{roi.roi_name}</strong>
+                    <span className="rtstruct-roi-badge">{roi.roi_interpreted_type}</span>
+                  </span>
+                  <span className="similar-panel-sub">
+                    {roi.contour_count} contour(s) · {roi.point_count} pt(s)
+                  </span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <pre className="sr-report-pre">{series.sr_text || 'DICOM RT Structure Set (RTSTRUCT)'}</pre>
+        )}
+        {volumetricSibling && (
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => onSelectSeries(volumetricSibling)}
+          >
+            Open Paired {volumetricSibling.modality} Volume ({volumetricSibling.frame_count} slices)
+          </button>
+        )}
+      </section>
+    );
+  }
+
   if (series.modality === 'SR' || series.frame_count === 0) {
     return (
       <section className="sr-report-card" aria-label="Structured Report">
@@ -2619,6 +2787,14 @@ export function DicomWorkspace({
             onClick={handleToggleGsps}
           >
             {presentationStates.length > 0 ? `GSPS (${presentationStates.length})` : 'GSPS'}
+          </button>
+          <button
+            type="button"
+            className="btn"
+            aria-expanded={showRtStructs}
+            onClick={handleToggleRtStructs}
+          >
+            {rtstructs.length > 0 ? `RTSTRUCT (${rtstructs.length})` : 'RTSTRUCT'}
           </button>
           <button
             type="button"
@@ -2973,6 +3149,92 @@ export function DicomWorkspace({
                   )}
                 </>
               )}
+              {activeFrame && rtstructs.length > 0 && (() => {
+                const geom = frameGeometries[activeFrame.sop_instance_uid];
+                const cols = geom?.cols ?? Math.max(series.columns, 1);
+                const rows = geom?.rows ?? Math.max(series.rows, 1);
+                const ipp: [number, number, number] = geom?.ipp ?? [0, 0, activeFrame.ipp_z];
+                const iop: [number, number, number, number, number, number] =
+                  geom?.iop ?? [1, 0, 0, 0, 1, 0];
+                const rSp = geom?.rowSpacingMm ?? Math.max(series.spacing_y_mm, 1e-3);
+                const cSp = geom?.colSpacingMm ?? Math.max(series.spacing_x_mm, 1e-3);
+                const sliceTol = Math.max((series.spacing_z_mm || 1) * 0.55, 0.75);
+                const shapes: {
+                  key: string;
+                  geomType: string;
+                  color: string;
+                  pointsStr: string;
+                  cx?: number;
+                  cy?: number;
+                }[] = [];
+                for (const rs of rtstructs) {
+                  for (const roi of rs.rois) {
+                    const roiKey = `${rs.rt_sop_instance_uid}:${roi.roi_number}`;
+                    if (hiddenRtRois[roiKey]) continue;
+                    const color = `rgb(${roi.display_color_rgb[0]}, ${roi.display_color_rgb[1]}, ${roi.display_color_rgb[2]})`;
+                    roi.contours.forEach((c, cIdx) => {
+                      const matchesSop =
+                        Boolean(c.referenced_sop_instance_uid) &&
+                        c.referenced_sop_instance_uid === activeFrame.sop_instance_uid;
+                      const matchesZ =
+                        c.z_mm != null && Math.abs(c.z_mm - activeFrame.ipp_z) <= sliceTol;
+                      if (!matchesSop && !matchesZ) return;
+                      const projected = c.points
+                        .map((pt) => projectRtPointToPixel(pt, ipp, iop, rSp, cSp))
+                        .filter((p): p is [number, number] => p !== null);
+                      if (projected.length === 0) return;
+                      shapes.push({
+                        key: `${roiKey}:${cIdx}`,
+                        geomType: c.geometric_type,
+                        color,
+                        pointsStr: projected.map((p) => `${p[0].toFixed(2)},${p[1].toFixed(2)}`).join(' '),
+                        cx: projected[0][0],
+                        cy: projected[0][1],
+                      });
+                    });
+                  }
+                }
+                if (shapes.length === 0) return null;
+                return (
+                  <svg
+                    className="rtstruct-overlay-svg"
+                    viewBox={`0 0 ${cols} ${rows}`}
+                    preserveAspectRatio="xMidYMid meet"
+                    aria-label="RTSTRUCT contour overlays"
+                  >
+                    {shapes.map((s) =>
+                      s.geomType === 'POINT' && s.cx != null && s.cy != null ? (
+                        <circle
+                          key={s.key}
+                          cx={s.cx}
+                          cy={s.cy}
+                          r={Math.max(Math.min(cols, rows) * 0.012, 2.5)}
+                          fill={s.color}
+                          stroke="#0f172a"
+                          strokeWidth={1}
+                        />
+                      ) : s.geomType === 'OPEN_PLANAR' ? (
+                        <polyline
+                          key={s.key}
+                          points={s.pointsStr}
+                          fill="none"
+                          stroke={s.color}
+                          strokeWidth={Math.max(Math.min(cols, rows) * 0.004, 1.25)}
+                        />
+                      ) : (
+                        <polygon
+                          key={s.key}
+                          points={s.pointsStr}
+                          fill={s.color}
+                          fillOpacity={rtFillOpacity}
+                          stroke={s.color}
+                          strokeWidth={Math.max(Math.min(cols, rows) * 0.004, 1.25)}
+                        />
+                      ),
+                    )}
+                  </svg>
+                );
+              })()}
               {activeGspsAnnotations.length > 0 && (
                 <div
                   className="gsps-overlay-layer"
@@ -3450,6 +3712,127 @@ export function DicomWorkspace({
                 </section>
               ))}
             </div>
+          </aside>
+        )}
+        {showRtStructs && (
+          <aside className="similar-panel scroller rtstruct-drawer" aria-label="RT Structure Sets">
+            <div className="similar-panel-header">
+              <h2 className="similar-panel-title">RT Structure Sets</h2>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setShowRtStructs(false)}
+              >
+                Close
+              </button>
+            </div>
+            <p className="similar-panel-sub">
+              DICOM PS3.3 RTSTRUCT (`1.2.840.10008.5.1.4.1.1.481.3`) 3D ROI contour overlays.
+            </p>
+            <div className="field-group">
+              <label htmlFor="rt-fill-opacity" className="similar-panel-sub">
+                Contour Fill Opacity ({Math.round(rtFillOpacity * 100)}%)
+              </label>
+              <input
+                id="rt-fill-opacity"
+                type="range"
+                min={0}
+                max={60}
+                step={2}
+                value={Math.round(rtFillOpacity * 100)}
+                onChange={(e) => setRtFillOpacity(Number(e.target.value) / 100)}
+              />
+            </div>
+            {rtstructs.length === 0 ? (
+              <p className="similar-status">No RT Structure Sets linked to this series yet.</p>
+            ) : (
+              rtstructs.map((rs) => (
+                <section key={rs.rt_sop_instance_uid} className="rtstruct-group">
+                  <h3 className="similar-panel-title">
+                    {rs.structure_set_label}
+                    {rs.structure_set_date ? ` · ${rs.structure_set_date}` : ''}
+                  </h3>
+                  <ul className="gsps-list">
+                    {rs.rois.map((roi) => {
+                      const roiKey = `${rs.rt_sop_instance_uid}:${roi.roi_number}`;
+                      const visible = !hiddenRtRois[roiKey];
+                      const firstContour = roi.contours[0];
+                      const targetSliceIdx = (() => {
+                        if (!firstContour || frames.length === 0) return -1;
+                        if (firstContour.referenced_sop_instance_uid) {
+                          const bySop = frames.findIndex(
+                            (f) => f.sop_instance_uid === firstContour.referenced_sop_instance_uid,
+                          );
+                          if (bySop >= 0) return bySop;
+                        }
+                        if (firstContour.z_mm != null) {
+                          let bestIdx = 0;
+                          let bestDist = Infinity;
+                          frames.forEach((f, idx) => {
+                            const d = Math.abs(f.ipp_z - firstContour.z_mm!);
+                            if (d < bestDist) {
+                              bestDist = d;
+                              bestIdx = idx;
+                            }
+                          });
+                          return bestIdx;
+                        }
+                        return -1;
+                      })();
+                      return (
+                        <li key={roiKey} className="gsps-item">
+                          <div className="gsps-item-head">
+                            <label className="gsps-checkbox-row">
+                              <input
+                                type="checkbox"
+                                checked={visible}
+                                onChange={(e) =>
+                                  setHiddenRtRois((prev) => ({
+                                    ...prev,
+                                    [roiKey]: !e.target.checked,
+                                  }))
+                                }
+                              />
+                              <span
+                                className="rtstruct-roi-swatch"
+                                style={{
+                                  backgroundColor: `rgb(${roi.display_color_rgb[0]}, ${roi.display_color_rgb[1]}, ${roi.display_color_rgb[2]})`,
+                                }}
+                              />
+                              <strong>{roi.roi_name}</strong>
+                              <span className="rtstruct-roi-badge">
+                                {roi.roi_interpreted_type}
+                              </span>
+                            </label>
+                            {targetSliceIdx >= 0 && (
+                              <button
+                                type="button"
+                                className="btn"
+                                onClick={() => {
+                                  setSliceIndex(targetSliceIdx);
+                                  const vp = engineRef.current?.getViewport(
+                                    'STACK_AXIAL',
+                                  ) as Types.IStackViewport | undefined;
+                                  if (vp) {
+                                    void vp.setImageIdIndex(targetSliceIdx);
+                                  }
+                                }}
+                              >
+                                Jump
+                              </button>
+                            )}
+                          </div>
+                          <div className="similar-panel-sub">
+                            {roi.contour_count} contour(s) · {roi.point_count} pt(s)
+                            {roi.roi_description ? ` · ${roi.roi_description}` : ''}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </section>
+              ))
+            )}
           </aside>
         )}
         {showGsps && (

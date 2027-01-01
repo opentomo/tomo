@@ -27,6 +27,7 @@ pub mod phantom;
 pub mod prefetch;
 pub mod qido;
 pub mod render;
+pub mod rtstruct;
 pub mod sc;
 pub mod schema;
 pub mod seg;

@@ -15718,3 +15718,167 @@ async fn dimse_ihe_swf_mwl_scp_and_mpps_n_create_n_set_sync_ups_worklist() {
     let _ = scp_task.await;
     wh_task.abort();
 }
+
+#[tokio::test]
+async fn test_rtstruct_create_list_and_raw_dicomweb_ingest() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DicomLanceStore::new(dir.path().to_path_buf()));
+    seed_phantoms_into_store(&store).await.unwrap();
+
+    let cfg = ServerConfig {
+        api_token: Some("rt-token".to_string()),
+        ..Default::default()
+    };
+    let app = build_router_with_config(store.clone(), None, cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let rt_url = format!("http://{addr}/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/rtstructs");
+
+    // 1. Create RTSTRUCT via REST API with 2 ROIs
+    let create_resp = client
+        .post(&rt_url)
+        .header("Authorization", "Bearer rt-token")
+        .json(&serde_json::json!({
+            "label": "CHEST_PLAN",
+            "name": "Thoracic OAR & Target",
+            "rois": [
+                {
+                    "roi_name": "PTV_LUNG",
+                    "roi_description": "Primary target volume",
+                    "roi_interpreted_type": "PTV",
+                    "display_color_rgb": [255, 64, 64],
+                    "contours": [{
+                        "geometric_type": "CLOSED_PLANAR",
+                        "points": [[-10.0, -10.0, 0.0], [10.0, -10.0, 0.0], [10.0, 10.0, 0.0], [-10.0, 10.0, 0.0]]
+                    }]
+                },
+                {
+                    "roi_name": "SPINAL_CORD",
+                    "roi_interpreted_type": "ORGAN",
+                    "contours": [{
+                        "geometric_type": "POINT",
+                        "points": [[0.0, 20.0, 2.5]]
+                    }]
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = create_resp.status();
+    let create_body = create_resp.text().await.unwrap();
+    assert_eq!(status, reqwest::StatusCode::CREATED, "create_body: {create_body}");
+    let created: serde_json::Value = serde_json::from_str(&create_body).unwrap();
+    let rt_sop_uid = created["rt_sop_instance_uid"].as_str().unwrap().to_string();
+    assert_eq!(created["summary"]["structure_set_label"], "CHEST_PLAN");
+    assert_eq!(created["summary"]["rois"].as_array().unwrap().len(), 2);
+
+    // 2. GET lists created RTSTRUCT with full contour geometry
+    let list_json: serde_json::Value = client
+        .get(&rt_url)
+        .header("Authorization", "Bearer rt-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items = list_json["rtstructs"].as_array().unwrap();
+    assert!(items.iter().any(|it| {
+        it["rt_sop_instance_uid"] == rt_sop_uid
+            && it["rois"][0]["roi_name"] == "PTV_LUNG"
+            && it["rois"][0]["roi_interpreted_type"] == "PTV"
+            && it["rois"][0]["display_color_rgb"] == serde_json::json!([255, 64, 64])
+            && it["rois"][0]["point_count"] == 4
+            && it["rois"][1]["roi_name"] == "SPINAL_CORD"
+    }));
+
+    // 3. Verify Prometheus counter incremented
+    let metrics_text = client
+        .get(format!("http://{addr}/metrics"))
+        .header("Authorization", "Bearer rt-token")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_text.contains("tomo_rtstructs_created_total 1"));
+
+    // 4. Re-ingest raw Part-10 RTSTRUCT bytes via STOW-RS and verify it also parses & lists
+    let parent = store
+        .get_series_summary(CT_STUDY_UID, CT_SERIES_UID)
+        .await
+        .unwrap()
+        .unwrap();
+    let frames = store
+        .get_series_frame_descriptors(CT_STUDY_UID, CT_SERIES_UID)
+        .await
+        .unwrap();
+    let raw_rt = tomo::rtstruct::build_rtstruct_part10(
+        &parent,
+        &frames,
+        None,
+        &tomo::rtstruct::CreateRtStructRequest {
+            label: "STOW_RT".to_string(),
+            rois: vec![tomo::rtstruct::CreateRtRoiInput {
+                roi_number: Some(1),
+                roi_name: "HEART".to_string(),
+                roi_description: None,
+                roi_interpreted_type: Some("ORGAN".to_string()),
+                display_color_rgb: Some([0, 200, 100]),
+                contours: vec![tomo::rtstruct::CreateRtContourInput {
+                    referenced_sop_instance_uid: Some(frames[0].sop_instance_uid.clone()),
+                    geometric_type: Some("CLOSED_PLANAR".to_string()),
+                    points: vec![[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [0.0, 5.0, 0.0]],
+                }],
+            }],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let boundary = "rtstruct-stow-boundary";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!("--{boundary}\r\nContent-Type: application/dicom\r\n\r\n").as_bytes(),
+    );
+    body.extend_from_slice(&raw_rt.dcm_bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let stow_resp = client
+        .post(format!("http://{addr}/dicomweb/studies"))
+        .header("Authorization", "Bearer rt-token")
+        .header(
+            "Content-Type",
+            format!("multipart/related; type=\"application/dicom\"; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert!(stow_resp.status().is_success());
+
+    let list_after: serde_json::Value = client
+        .get(&rt_url)
+        .header("Authorization", "Bearer rt-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items_after = list_after["rtstructs"].as_array().unwrap();
+    assert!(items_after.iter().any(|it| {
+        it["rt_sop_instance_uid"] == raw_rt.sop_instance_uid
+            && it["structure_set_label"] == "STOW_RT"
+            && it["rois"][0]["roi_name"] == "HEART"
+    }));
+
+    server.abort();
+}
