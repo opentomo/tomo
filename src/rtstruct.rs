@@ -257,7 +257,9 @@ fn parse_contour_points(obj: &InMemDicomObject) -> Vec<[f64; 3]> {
     };
 
     coords
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .filter_map(|c| {
             if c[0].is_finite() && c[1].is_finite() && c[2].is_finite() {
                 Some([c[0], c[1], c[2]])
