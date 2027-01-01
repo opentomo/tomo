@@ -9,6 +9,10 @@ use dicom_object::{from_reader, DefaultDicomObject, InMemDicomObject};
 use dicom_pixeldata::{PixelDecoder, PixelRepresentation};
 
 use crate::deid::DeidConfig;
+use crate::encapsulated_pdf::{
+    extract_encapsulated_pdf_bytes, parse_encapsulated_pdf_summary, ENCAPSULATED_PDF_SOP_CLASS_UID,
+    TAG_ENCAPSULATED_DOCUMENT,
+};
 use crate::gsps::{parse_gsps_from_dicom_json, GSPS_SOP_CLASS_UID};
 use crate::rtstruct::{
     extract_rtstruct_referenced_series_uids, parse_rtstruct_from_dicom_object, RTSTRUCT_SOP_CLASS_UID,
@@ -488,6 +492,7 @@ fn build_header_json(
 ) -> Result<String, IngestError> {
     let mut cloned: InMemDicomObject = (**file_obj).clone();
     cloned.remove_element(tags::PIXEL_DATA);
+    cloned.remove_element(TAG_ENCAPSULATED_DOCUMENT);
     let mut json_val = dicom_json::to_value(&cloned)?;
     if let Some(map) = json_val.as_object_mut() {
         map.insert(
@@ -713,6 +718,12 @@ fn parse_single_dicom(bytes: &[u8], deid: Option<&DeidConfig>) -> Result<ParsedI
     let is_seg = modality == "SEG" || sop_class_uid == SEGMENTATION_STORAGE_UID;
     let is_pr = modality == "PR" || sop_class_uid == GSPS_SOP_CLASS_UID;
     let is_rtstruct = modality == "RTSTRUCT" || sop_class_uid == RTSTRUCT_SOP_CLASS_UID;
+    let is_encapsulated_pdf = sop_class_uid == ENCAPSULATED_PDF_SOP_CLASS_UID;
+    let encapsulated_pdf_bytes = if is_encapsulated_pdf {
+        extract_encapsulated_pdf_bytes(ds)
+    } else {
+        None
+    };
 
     let sr_text = if modality == "SR" || ds.element_opt(tags::CONTENT_SEQUENCE).ok().flatten().is_some()
     {
@@ -748,6 +759,17 @@ fn parse_single_dicom(bytes: &[u8], deid: Option<&DeidConfig>) -> Result<ParsedI
         } else {
             build_header_json(&file_obj, EXPLICIT_VR_LITTLE_ENDIAN_UID, None, false)?
         }
+    } else if is_encapsulated_pdf {
+        let summary = parse_encapsulated_pdf_summary(
+            ds,
+            &study_uid,
+            &series_uid,
+            &sop_uid,
+            &series_description,
+            referenced_series_uids.clone(),
+            encapsulated_pdf_bytes.as_ref().map_or(0, Vec::len),
+        );
+        serde_json::to_string(&summary)?
     } else {
         String::new()
     };
@@ -866,6 +888,43 @@ fn parse_single_dicom(bytes: &[u8], deid: Option<&DeidConfig>) -> Result<ParsedI
                 embedding_model: None,
             });
         }
+    } else if let Some(pdf_bytes) = encapsulated_pdf_bytes {
+        let dicom_json_header =
+            build_header_json(&file_obj, EXPLICIT_VR_LITTLE_ENDIAN_UID, None, false)?;
+        frames.push(FrameRecord {
+            study_instance_uid: study_uid.clone(),
+            series_instance_uid: series_uid.clone(),
+            sop_instance_uid: sop_uid.clone(),
+            sop_class_uid: sop_class_uid.clone(),
+            instance_number,
+            frame_number: 1,
+            slice_sort_index: 0,
+            rows: 0,
+            columns: 0,
+            samples_per_pixel: 0,
+            bits_allocated: 8,
+            bits_stored: 8,
+            high_bit: 7,
+            pixel_representation: 0,
+            photometric_interpretation: "APPLICATION/PDF".to_string(),
+            transfer_syntax_uid: EXPLICIT_VR_LITTLE_ENDIAN_UID.to_string(),
+            rescale_slope: 1.0,
+            rescale_intercept: 0.0,
+            window_center: 40.0,
+            window_width: 400.0,
+            slice_location: 0.0,
+            slice_thickness: 1.0,
+            pixel_spacing_row_mm: 1.0,
+            pixel_spacing_col_mm: 1.0,
+            ipp_x: 0.0,
+            ipp_y: 0.0,
+            ipp_z: 0.0,
+            iop: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            dicom_json_header,
+            frame_embedding: None,
+            pixel_bytes: pdf_bytes,
+            embedding_model: None,
+        });
     }
 
     Ok(ParsedInstance {
@@ -995,7 +1054,9 @@ pub fn parse_dicom_instances_with_deid(
 
         let frame_count = frames.len() as i32;
         let (rows, columns, spacing_x_mm, spacing_y_mm, spacing_z_mm, wc, ww, is_volumetric, thumb) =
-            if let Some(first_f) = frames.first() {
+            if let Some(first_f) = frames.first().filter(|f| {
+                f.rows > 0 && f.columns > 0 && f.sop_class_uid != ENCAPSULATED_PDF_SOP_CLASS_UID
+            }) {
                 let mut diffs = Vec::new();
                 for pair in frames.windows(2) {
                     let z0 = slice_normal_projection(

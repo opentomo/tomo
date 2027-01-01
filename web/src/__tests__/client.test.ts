@@ -36,6 +36,7 @@ import {
   fetchOutboundQueueStatus,
   flushGatewaySpool,
   fetchDatasetVersions,
+  fetchEncapsulatedPdfBlob,
   fetchFhirTasks,
   fetchInferenceModels,
   fetchInstanceWadoMetadata,
@@ -44,6 +45,7 @@ import {
   fetchSavedSqlQueries,
   fetchSeriesPresentationStates,
   fetchSeriesRtStructs,
+  fetchStudyDocuments,
   fetchWebhooks,
   type FrameDescriptor,
   getApiBaseUrl,
@@ -80,6 +82,7 @@ import {
   testWebhookTarget,
   updateSeriesTags,
   uploadDicomFiles,
+  uploadSeriesEncapsulatedPdf,
   upsertGatewayPeerPolicy,
 } from '../api/client';
 import { clampCineFps, nextCineSliceIndex } from '../cornerstone/cine';
@@ -1889,6 +1892,73 @@ describe('DICOM Lance API helpers', () => {
     const px = projectRtPointToPixel([-90, -80, 10], [-100, -100, 10], [1, 0, 0, 0, 1, 0], 2, 0.5);
     expect(px).toEqual([20, 10]);
     expect(projectRtPointToPixel([0, 0, 0], [0, 0, 0], [1, 0, 0, 0, 1, 0], 0, 1)).toBeNull();
+  });
+
+  it('lists, uploads, and fetches DICOM Encapsulated PDF documents', async () => {
+    const samplePdf = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34]);
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            study_instance_uid: '1.2.3',
+            documents: [
+              {
+                study_instance_uid: '1.2.3',
+                series_instance_uid: '2.25.30',
+                sop_instance_uid: '2.25.31',
+                document_title: 'Oncology Summary',
+                mime_type: 'application/pdf',
+                byte_length: 8,
+                content_date: '20261231',
+                series_description: 'PDF: Oncology Summary',
+                referenced_series_uids: ['1.2.3.1'],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            series_instance_uid: '2.25.40',
+            sop_instance_uid: '2.25.41',
+            ingested_instances: 1,
+            summary: {
+              study_instance_uid: '1.2.3',
+              series_instance_uid: '2.25.40',
+              sop_instance_uid: '2.25.41',
+              document_title: 'Uploaded Report',
+              mime_type: 'application/pdf',
+              byte_length: 8,
+              content_date: '20261231',
+              series_description: 'PDF: Uploaded Report',
+              referenced_series_uids: ['1.2.3.1'],
+            },
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(samplePdf, {
+          status: 200,
+          headers: { 'Content-Type': 'application/pdf' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const docs = await fetchStudyDocuments('1.2.3');
+    expect(docs).toHaveLength(1);
+    expect(docs[0].document_title).toBe('Oncology Summary');
+
+    const uploaded = await uploadSeriesEncapsulatedPdf('1.2.3', '1.2.3.1', samplePdf, {
+      title: 'Uploaded Report',
+    });
+    expect(uploaded.summary.document_title).toBe('Uploaded Report');
+
+    const blob = await fetchEncapsulatedPdfBlob('1.2.3', '2.25.40', '2.25.41');
+    expect(blob.size).toBe(8);
   });
 
   it('builds Arrow IPC cohort URLs, manages saved SQL queries, and computes cohort analytics', async () => {

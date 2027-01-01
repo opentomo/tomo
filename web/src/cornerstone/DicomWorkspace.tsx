@@ -29,6 +29,8 @@ import {
   createMeasurementSrDicom,
   createMeasurementSrDirect,
   createSeriesPresentationState,
+  type EncapsulatedPdfSummary,
+  fetchEncapsulatedPdfBlob,
   fetchFramesManifest,
   fetchInstanceWadoMetadata,
   fetchSeriesMetadata,
@@ -36,6 +38,7 @@ import {
   fetchSeriesRtStructs,
   fetchSeriesSegmentations,
   fetchSimilarFrames,
+  fetchStudyDocuments,
   type FrameDescriptor,
   getPresetsForModality,
   type GspsSummary,
@@ -47,6 +50,7 @@ import {
   type SimilarFrameHit,
   stowDicomParts,
   updateSeriesTags,
+  uploadSeriesEncapsulatedPdf,
 } from '../api/client';
 import { getCompareSyncBasis, resolveCompareSliceIndex } from './compareSync';
 import {
@@ -185,6 +189,7 @@ const EMPTY_FRAMES: FrameDescriptor[] = [];
 const EMPTY_SEGMENTATIONS: SegmentationMetadata[] = [];
 const EMPTY_PRESENTATION_STATES: GspsSummary[] = [];
 const EMPTY_RTSTRUCTS: RtStructSummary[] = [];
+const EMPTY_DOCUMENTS: EncapsulatedPdfSummary[] = [];
 
 interface SliceGeometry {
   ipp: [number, number, number];
@@ -298,6 +303,7 @@ export function DicomWorkspace({
     segmentations: SegmentationMetadata[];
     presentationStates: GspsSummary[];
     rtstructs: RtStructSummary[];
+    documents: EncapsulatedPdfSummary[];
     frameGeometries: Record<string, SliceGeometry>;
   }>({
     seriesUid: null,
@@ -305,6 +311,7 @@ export function DicomWorkspace({
     segmentations: EMPTY_SEGMENTATIONS,
     presentationStates: EMPTY_PRESENTATION_STATES,
     rtstructs: EMPTY_RTSTRUCTS,
+    documents: EMPTY_DOCUMENTS,
     frameGeometries: {},
   });
   const isSeriesDataCurrent =
@@ -317,6 +324,7 @@ export function DicomWorkspace({
     ? seriesData.presentationStates
     : EMPTY_PRESENTATION_STATES;
   const rtstructs = isSeriesDataCurrent ? seriesData.rtstructs : EMPTY_RTSTRUCTS;
+  const documents = isSeriesDataCurrent ? seriesData.documents : EMPTY_DOCUMENTS;
   const frameGeometries = isSeriesDataCurrent ? seriesData.frameGeometries : {};
   const [sliceIndex, setSliceIndex] = useState<number>(0);
   const [loadStatus, setLoadStatus] = useState<string>('Select a series to load');
@@ -372,6 +380,13 @@ export function DicomWorkspace({
   const [showRtStructs, setShowRtStructs] = useState<boolean>(false);
   const [hiddenRtRois, setHiddenRtRois] = useState<Record<string, boolean>>({});
   const [rtFillOpacity, setRtFillOpacity] = useState<number>(0.18);
+  const [showDocuments, setShowDocuments] = useState<boolean>(false);
+  const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
+  const [pdfLoadError, setPdfLoadError] = useState<string | null>(null);
+  const [pdfTitleInput, setPdfTitleInput] = useState<string>('Clinical Report');
+  const [pdfUploading, setPdfUploading] = useState<boolean>(false);
+  const [pdfUploadStatus, setPdfUploadStatus] = useState<string | null>(null);
+  const [pdfUploadError, setPdfUploadError] = useState<string | null>(null);
 
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const stackElRef = useRef<HTMLDivElement | null>(null);
@@ -489,6 +504,7 @@ export function DicomWorkspace({
       segmentations: EMPTY_SEGMENTATIONS,
       presentationStates: EMPTY_PRESENTATION_STATES,
       rtstructs: EMPTY_RTSTRUCTS,
+      documents: EMPTY_DOCUMENTS,
       frameGeometries: {},
     });
     setCompareFrames(EMPTY_FRAMES);
@@ -531,6 +547,9 @@ export function DicomWorkspace({
     setGspsStatus(null);
     setShowRtStructs(false);
     setHiddenRtRois({});
+    setShowDocuments(false);
+    setPdfUploadStatus(null);
+    setPdfUploadError(null);
     headerCacheRef.current.clear();
     setMprFocalPoint(null);
   }, [series?.series_instance_uid]);
@@ -556,7 +575,56 @@ export function DicomWorkspace({
   }, [viewMode, toolMode]);
 
   useEffect(() => {
-    if (!series || series.frame_count === 0) {
+    if (!series || series.modality !== 'DOC') {
+      setPdfBlobUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return null;
+      });
+      setPdfLoadError(null);
+      return;
+    }
+    let cancelled = false;
+    let createdUrl: string | null = null;
+    const activeSeries = series;
+
+    async function loadPdf() {
+      setPdfLoadError(null);
+      try {
+        const docs = await fetchStudyDocuments(activeSeries.study_instance_uid);
+        const match = docs.find((d) => d.series_instance_uid === activeSeries.series_instance_uid);
+        if (!match) {
+          if (!cancelled) setPdfLoadError('Encapsulated PDF metadata not found.');
+          return;
+        }
+        const blob = await fetchEncapsulatedPdfBlob(
+          match.study_instance_uid,
+          match.series_instance_uid,
+          match.sop_instance_uid,
+        );
+        if (cancelled) return;
+        createdUrl = URL.createObjectURL(blob);
+        setPdfBlobUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return createdUrl;
+        });
+      } catch (err) {
+        if (!cancelled) {
+          setPdfLoadError(err instanceof Error ? err.message : 'Failed loading PDF');
+        }
+      }
+    }
+
+    void loadPdf();
+    return () => {
+      cancelled = true;
+      if (createdUrl) {
+        URL.revokeObjectURL(createdUrl);
+      }
+    };
+  }, [series?.series_instance_uid, series?.study_instance_uid, series?.modality]);
+
+  useEffect(() => {
+    if (!series || series.frame_count === 0 || series.modality === 'DOC') {
       return;
     }
 
@@ -570,7 +638,7 @@ export function DicomWorkspace({
 
       try {
         await initCornerstoneOnce();
-        const [metaList, manifest, segList, gspsList, rtList] = await Promise.all([
+        const [metaList, manifest, segList, gspsList, rtList, docList] = await Promise.all([
           fetchSeriesMetadata(
             activeSeries.study_instance_uid,
             activeSeries.series_instance_uid,
@@ -581,7 +649,8 @@ export function DicomWorkspace({
           ),
           activeSeries.modality === 'SEG' ||
           activeSeries.modality === 'PR' ||
-          activeSeries.modality === 'RTSTRUCT'
+          activeSeries.modality === 'RTSTRUCT' ||
+          activeSeries.modality === 'DOC'
             ? Promise.resolve([])
             : fetchSeriesSegmentations(
                 activeSeries.study_instance_uid,
@@ -589,7 +658,8 @@ export function DicomWorkspace({
               ).catch(() => []),
           activeSeries.modality === 'SEG' ||
           activeSeries.modality === 'PR' ||
-          activeSeries.modality === 'RTSTRUCT'
+          activeSeries.modality === 'RTSTRUCT' ||
+          activeSeries.modality === 'DOC'
             ? Promise.resolve([])
             : fetchSeriesPresentationStates(
                 activeSeries.study_instance_uid,
@@ -597,12 +667,19 @@ export function DicomWorkspace({
               ).catch(() => []),
           activeSeries.modality === 'SEG' ||
           activeSeries.modality === 'PR' ||
-          activeSeries.modality === 'RTSTRUCT'
+          activeSeries.modality === 'RTSTRUCT' ||
+          activeSeries.modality === 'DOC'
             ? Promise.resolve([])
             : fetchSeriesRtStructs(
                 activeSeries.study_instance_uid,
                 activeSeries.series_instance_uid,
               ).catch(() => []),
+          activeSeries.modality === 'SEG' ||
+          activeSeries.modality === 'PR' ||
+          activeSeries.modality === 'RTSTRUCT' ||
+          activeSeries.modality === 'DOC'
+            ? Promise.resolve([])
+            : fetchStudyDocuments(activeSeries.study_instance_uid).catch(() => []),
         ]);
 
         if (cancelled) return;
@@ -613,6 +690,7 @@ export function DicomWorkspace({
           segmentations: segList,
           presentationStates: gspsList,
           rtstructs: rtList,
+          documents: docList,
           frameGeometries: extractFrameGeometries(
             metaList,
             activeSeries.rows,
@@ -1651,7 +1729,22 @@ export function DicomWorkspace({
     setShowHeaderInspector(false);
     setShowHistogram(false);
     setShowGsps(false);
+    setShowDocuments(false);
     setShowRtStructs((prev) => !prev);
+  }, []);
+
+  const handleToggleDocuments = useCallback(() => {
+    setShowSimilar(false);
+    setShowMeasurements(false);
+    setShowReports(false);
+    setShowTags(false);
+    setShowHeaderInspector(false);
+    setShowHistogram(false);
+    setShowGsps(false);
+    setShowRtStructs(false);
+    setPdfUploadError(null);
+    setPdfUploadStatus(null);
+    setShowDocuments((prev) => !prev);
   }, []);
 
   useEffect(() => {
@@ -2529,6 +2622,66 @@ export function DicomWorkspace({
     );
   }
 
+  if (series.modality === 'DOC') {
+    let parsedDoc: EncapsulatedPdfSummary | null = null;
+    try {
+      const rawDoc = series.sr_text.split('\n---\n')[0]?.trim();
+      if (rawDoc?.startsWith('{')) {
+        parsedDoc = JSON.parse(rawDoc) as EncapsulatedPdfSummary;
+      }
+    } catch {
+      parsedDoc = null;
+    }
+    const title = parsedDoc?.document_title || series.series_description;
+    return (
+      <section className="sr-report-card pdf-viewer-card" aria-label="Encapsulated PDF Document">
+        <div className="pdf-meta-bar">
+          <div>
+            <h2>{title}</h2>
+            <p className="similar-panel-sub">
+              <strong>Patient:</strong> {series.patient_name} ({series.patient_id}) ·{' '}
+              <strong>Study:</strong> {series.study_description}
+              {parsedDoc ? ` · ${parsedDoc.byte_length.toLocaleString()} bytes` : ''}
+            </p>
+          </div>
+          <div className="toolbar-group">
+            {pdfBlobUrl && (
+              <a
+                className="btn"
+                href={pdfBlobUrl}
+                download={`${title.replace(/[^a-zA-Z0-9._-]/g, '_')}.pdf`}
+              >
+                Download PDF
+              </a>
+            )}
+            {volumetricSibling && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => onSelectSeries(volumetricSibling)}
+              >
+                Open Paired {volumetricSibling.modality}
+              </button>
+            )}
+          </div>
+        </div>
+        {pdfLoadError ? (
+          <div role="alert" className="tag-error-msg">
+            {pdfLoadError}
+          </div>
+        ) : pdfBlobUrl ? (
+          <iframe
+            className="pdf-embed-frame"
+            title={title}
+            src={pdfBlobUrl}
+          />
+        ) : (
+          <p className="similar-status">Loading PDF document…</p>
+        )}
+      </section>
+    );
+  }
+
   if (series.modality === 'SR' || series.frame_count === 0) {
     return (
       <section className="sr-report-card" aria-label="Structured Report">
@@ -2795,6 +2948,14 @@ export function DicomWorkspace({
             onClick={handleToggleRtStructs}
           >
             {rtstructs.length > 0 ? `RTSTRUCT (${rtstructs.length})` : 'RTSTRUCT'}
+          </button>
+          <button
+            type="button"
+            className="btn"
+            aria-expanded={showDocuments}
+            onClick={handleToggleDocuments}
+          >
+            {documents.length > 0 ? `Docs (${documents.length})` : 'Docs'}
           </button>
           <button
             type="button"
@@ -3712,6 +3873,151 @@ export function DicomWorkspace({
                 </section>
               ))}
             </div>
+          </aside>
+        )}
+        {showDocuments && (
+          <aside className="similar-panel scroller rtstruct-drawer" aria-label="Encapsulated PDF Documents">
+            <div className="similar-panel-header">
+              <h2 className="similar-panel-title">Encapsulated PDF Documents</h2>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setShowDocuments(false)}
+              >
+                Close
+              </button>
+            </div>
+            <p className="similar-panel-sub">
+              DICOM Encapsulated PDF (`1.2.840.10008.5.1.4.1.1.104.1`) documents attached to this study.
+            </p>
+            {pdfUploadStatus && (
+              <div role="status" aria-live="polite" className="similar-status">
+                {pdfUploadStatus}
+              </div>
+            )}
+            {pdfUploadError && (
+              <div role="alert" className="tag-error-msg">
+                {pdfUploadError}
+              </div>
+            )}
+            {documents.length === 0 ? (
+              <p className="similar-status">No PDF documents attached to this study yet.</p>
+            ) : (
+              <ul className="gsps-list">
+                {documents.map((doc) => {
+                  const docSeries = siblingSeries.find(
+                    (s) => s.series_instance_uid === doc.series_instance_uid,
+                  );
+                  return (
+                    <li key={doc.sop_instance_uid} className="gsps-item">
+                      <div className="gsps-item-head">
+                        <strong>{doc.document_title}</strong>
+                        <div className="toolbar-group">
+                          {docSeries && (
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={() => onSelectSeries(docSeries)}
+                            >
+                              View
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn"
+                            onClick={() => {
+                              void fetchEncapsulatedPdfBlob(
+                                doc.study_instance_uid,
+                                doc.series_instance_uid,
+                                doc.sop_instance_uid,
+                              ).then((blob) => {
+                                const url = URL.createObjectURL(blob);
+                                const a = document.createElement('a');
+                                a.href = url;
+                                a.download = `${doc.document_title.replace(/[^a-zA-Z0-9._-]/g, '_')}.pdf`;
+                                a.click();
+                                URL.revokeObjectURL(url);
+                              });
+                            }}
+                          >
+                            Download
+                          </button>
+                        </div>
+                      </div>
+                      <div className="similar-panel-sub">
+                        {doc.byte_length.toLocaleString()} bytes
+                        {doc.content_date ? ` · ${doc.content_date}` : ''}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            {canAnnotate && (
+              <form
+                className="tag-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                }}
+              >
+                <div className="field-group">
+                  <label htmlFor="pdf-title-input" className="similar-panel-sub">
+                    Document Title
+                  </label>
+                  <input
+                    id="pdf-title-input"
+                    type="text"
+                    className="measurement-input"
+                    value={pdfTitleInput}
+                    onChange={(e) => setPdfTitleInput(e.target.value)}
+                  />
+                </div>
+                <div className="field-group">
+                  <label htmlFor="pdf-file-input" className="similar-panel-sub">
+                    Upload PDF
+                  </label>
+                  <input
+                    id="pdf-file-input"
+                    type="file"
+                    accept="application/pdf,.pdf"
+                    disabled={pdfUploading}
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (!file || !series) return;
+                      setPdfUploading(true);
+                      setPdfUploadError(null);
+                      setPdfUploadStatus(null);
+                      void uploadSeriesEncapsulatedPdf(
+                        series.study_instance_uid,
+                        series.series_instance_uid,
+                        file,
+                        {
+                          title: pdfTitleInput.trim() || file.name.replace(/\.pdf$/i, ''),
+                          deidentify: deidentifyEnabled ? true : undefined,
+                        },
+                      )
+                        .then(async (res) => {
+                          setSeriesData((prev) => ({
+                            ...prev,
+                            documents: [...prev.documents, res.summary],
+                          }));
+                          setPdfUploadStatus(`Uploaded "${res.summary.document_title}".`);
+                          await onCatalogUpdated?.();
+                        })
+                        .catch((err) => {
+                          setPdfUploadError(
+                            err instanceof Error ? err.message : 'PDF upload failed',
+                          );
+                        })
+                        .finally(() => {
+                          setPdfUploading(false);
+                          e.target.value = '';
+                        });
+                    }}
+                  />
+                </div>
+              </form>
+            )}
           </aside>
         )}
         {showRtStructs && (

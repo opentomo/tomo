@@ -15882,3 +15882,159 @@ async fn test_rtstruct_create_list_and_raw_dicomweb_ingest() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn test_encapsulated_pdf_upload_stream_wado_part10_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DicomLanceStore::new(dir.path().to_path_buf()));
+    seed_phantoms_into_store(&store).await.unwrap();
+
+    let cfg = ServerConfig {
+        api_token: Some("pdf-token".to_string()),
+        ..Default::default()
+    };
+    let app = build_router_with_config(store.clone(), None, cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let sample_pdf = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n"; // 45 bytes (odd)
+
+    // 1. Upload raw PDF via REST API
+    let upload_resp = client
+        .post(format!(
+            "http://{addr}/api/studies/{CT_STUDY_UID}/series/{CT_SERIES_UID}/documents/pdf?title=Oncology+Summary"
+        ))
+        .header("Authorization", "Bearer pdf-token")
+        .header("Content-Type", "application/pdf")
+        .body(sample_pdf.to_vec())
+        .send()
+        .await
+        .unwrap();
+    let status = upload_resp.status();
+    let upload_body = upload_resp.text().await.unwrap();
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CREATED,
+        "upload_body: {upload_body}"
+    );
+    let uploaded: serde_json::Value = serde_json::from_str(&upload_body).unwrap();
+    let doc_series = uploaded["series_instance_uid"].as_str().unwrap();
+    let doc_sop = uploaded["sop_instance_uid"].as_str().unwrap();
+    assert_eq!(uploaded["summary"]["document_title"], "Oncology Summary");
+    assert_eq!(uploaded["summary"]["mime_type"], "application/pdf");
+    assert_eq!(uploaded["summary"]["byte_length"], sample_pdf.len());
+
+    // 2. List study documents
+    let list_json: serde_json::Value = client
+        .get(format!("http://{addr}/api/studies/{CT_STUDY_UID}/documents"))
+        .header("Authorization", "Bearer pdf-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_json["documents"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        list_json["documents"][0]["document_title"],
+        "Oncology Summary"
+    );
+
+    // 3. Stream raw PDF bytes back with exact headers
+    let pdf_resp = client
+        .get(format!(
+            "http://{addr}/api/studies/{CT_STUDY_UID}/series/{doc_series}/instances/{doc_sop}/pdf"
+        ))
+        .header("Authorization", "Bearer pdf-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pdf_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        pdf_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/pdf")
+    );
+    assert_eq!(
+        pdf_resp
+            .headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok()),
+        Some("inline; filename=\"Oncology_Summary.pdf\"")
+    );
+    let streamed_bytes = pdf_resp.bytes().await.unwrap();
+    assert_eq!(streamed_bytes.as_ref(), sample_pdf);
+
+    // 4. Verify Prometheus counter incremented
+    let metrics_text = client
+        .get(format!("http://{addr}/metrics"))
+        .header("Authorization", "Bearer pdf-token")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_text.contains("tomo_documents_created_total 1"));
+
+    // 5. Verify WADO-RS Part-10 reconstruction round-trips exact PDF bytes in (0042,0011)
+    let wado_resp = client
+        .get(format!(
+            "http://{addr}/dicomweb/studies/{CT_STUDY_UID}/series/{doc_series}/instances/{doc_sop}"
+        ))
+        .header("Authorization", "Bearer pdf-token")
+        .header("Accept", "multipart/related; type=\"application/dicom\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wado_resp.status(), reqwest::StatusCode::OK);
+    let content_type = wado_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    let boundary = content_type
+        .split("boundary=")
+        .nth(1)
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .trim()
+        .trim_matches('"')
+        .to_string();
+    let wado_bytes = wado_resp.bytes().await.unwrap();
+    let dicm_pos = wado_bytes
+        .windows(4)
+        .position(|w| w == b"DICM")
+        .expect("DICM preamble in WADO-RS response");
+    let part10_start = dicm_pos.checked_sub(128).expect("128-byte preamble");
+    let end_marker = format!("\r\n--{boundary}");
+    let part10_end = wado_bytes[part10_start..]
+        .windows(end_marker.len())
+        .position(|w| w == end_marker.as_bytes())
+        .map(|off| part10_start + off)
+        .unwrap_or(wado_bytes.len());
+    let obj = dicom_object::from_reader(std::io::Cursor::new(&wado_bytes[part10_start..part10_end]))
+        .expect("parse reconstructed Encapsulated PDF Part-10");
+    assert_eq!(
+        obj.meta().media_storage_sop_class_uid().trim(),
+        tomo::encapsulated_pdf::ENCAPSULATED_PDF_SOP_CLASS_UID
+    );
+    assert!(obj
+        .element_opt(dicom_dictionary_std::tags::PIXEL_DATA)
+        .unwrap()
+        .is_none());
+    let roundtrip_pdf =
+        tomo::encapsulated_pdf::extract_encapsulated_pdf_bytes(&obj).expect("extract PDF");
+    assert_eq!(roundtrip_pdf.as_slice(), sample_pdf);
+
+    server.abort();
+}

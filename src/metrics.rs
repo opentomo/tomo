@@ -124,6 +124,12 @@ pub fn classify_http_route(path: &str) -> &'static str {
                 "/api/studies/{study}/series/{series}/presentation-states"
             } else if p.ends_with("/rtstructs") {
                 "/api/studies/{study}/series/{series}/rtstructs"
+            } else if p.ends_with("/documents/pdf") {
+                "/api/studies/{study}/series/{series}/documents/pdf"
+            } else if p.ends_with("/documents") {
+                "/api/studies/{study}/documents"
+            } else if p.ends_with("/pdf") {
+                "/api/studies/{study}/series/{series}/instances/{sop}/pdf"
             } else if p.ends_with("/secondary-capture") {
                 "/api/studies/{study}/series/{series}/secondary-capture"
             } else if p.ends_with("/segmentations") {
@@ -316,6 +322,7 @@ pub struct AppMetrics {
     inference_runs_total: RwLock<BTreeMap<(String, &'static str), u64>>,
     gsps_created_total: AtomicU64,
     rtstructs_created_total: AtomicU64,
+    documents_created_total: AtomicU64,
     sc_created_total: AtomicU64,
     stow_pushes_total: RwLock<BTreeMap<&'static str, u64>>,
     study_complete_duration: LatencyHistogram,
@@ -380,6 +387,7 @@ impl AppMetrics {
             inference_runs_total: RwLock::new(BTreeMap::new()),
             gsps_created_total: AtomicU64::new(0),
             rtstructs_created_total: AtomicU64::new(0),
+            documents_created_total: AtomicU64::new(0),
             sc_created_total: AtomicU64::new(0),
             stow_pushes_total: RwLock::new(BTreeMap::new()),
             study_complete_duration: LatencyHistogram::default(),
@@ -563,6 +571,10 @@ impl AppMetrics {
 
     pub fn record_rtstruct_created(&self) {
         self.rtstructs_created_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_document_created(&self) {
+        self.documents_created_total.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_sc_created(&self) {
@@ -1088,6 +1100,17 @@ impl AppMetrics {
             out,
             "tomo_rtstructs_created_total {}",
             self.rtstructs_created_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP tomo_documents_created_total Total DICOM Encapsulated PDF documents ingested."
+        );
+        let _ = writeln!(out, "# TYPE tomo_documents_created_total counter");
+        let _ = writeln!(
+            out,
+            "tomo_documents_created_total {}",
+            self.documents_created_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(

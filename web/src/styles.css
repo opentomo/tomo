@@ -2968,6 +2968,29 @@ dialog.upload-dialog.sql-dialog {
   color: #cbd5e1;
 }
 
+.pdf-viewer-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  max-width: 1100px;
+}
+
+.pdf-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+.pdf-embed-frame {
+  width: 100%;
+  min-height: 70vh;
+  border: 1px solid var(--border-color);
+  border-radius: 0.4rem;
+  background-color: #ffffff;
+}
+
 @media (prefers-color-scheme: dark) {
   .gateway-policy-active {
     border-color: #8ab4f8;
