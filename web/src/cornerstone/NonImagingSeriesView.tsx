@@ -1,0 +1,213 @@
+import type {
+  EncapsulatedPdfSummary,
+  GspsSummary,
+  RtStructSummary,
+  SeriesSummary,
+} from '../api/client';
+import { WsiViewerPanel } from './WsiViewerPanel';
+
+interface NonImagingSeriesViewProps {
+  series: SeriesSummary;
+  volumetricSibling: SeriesSummary | null;
+  pdfBlobUrl: string | null;
+  pdfLoadError: string | null;
+  onSelectSeries: (series: SeriesSummary) => void;
+}
+
+export function NonImagingSeriesView({
+  series,
+  volumetricSibling,
+  pdfBlobUrl,
+  pdfLoadError,
+  onSelectSeries,
+}: NonImagingSeriesViewProps) {
+  if (series.modality === 'PR') {
+    let parsedPr: GspsSummary | null = null;
+    try {
+      const rawPr = series.sr_text.split('\n---\n')[0]?.trim();
+      if (rawPr?.startsWith('{')) {
+        parsedPr = JSON.parse(rawPr) as GspsSummary;
+      }
+    } catch {
+      parsedPr = null;
+    }
+    return (
+      <section className="sr-report-card" aria-label="Presentation State">
+        <h2>{parsedPr ? `GSPS: ${parsedPr.label}` : series.series_description}</h2>
+        <p>
+          <strong>Patient:</strong> {series.patient_name} ({series.patient_id}) ·{' '}
+          <strong>Study:</strong> {series.study_description}
+        </p>
+        {parsedPr ? (
+          <pre className="sr-report-pre">
+            {[
+              `Description: ${parsedPr.description}`,
+              `LUT Shape: ${parsedPr.invert ? 'INVERSE' : 'IDENTITY'}`,
+              `Rotation: ${parsedPr.rotation_deg}° · Flip Horizontal: ${parsedPr.horizontal_flip ? 'Y' : 'N'}`,
+              parsedPr.window_center != null && parsedPr.window_width != null
+                ? `Softcopy VOI LUT: L:${parsedPr.window_center} / W:${parsedPr.window_width}`
+                : 'Softcopy VOI LUT: Series default',
+              parsedPr.text_annotations.length > 0
+                ? `Annotations: ${parsedPr.text_annotations.map((a) => a.text).join('; ')}`
+                : 'Annotations: None',
+            ].join('\n')}
+          </pre>
+        ) : (
+          <pre className="sr-report-pre">{series.sr_text || 'Grayscale Softcopy Presentation State (PR)'}</pre>
+        )}
+        {volumetricSibling && (
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => onSelectSeries(volumetricSibling)}
+          >
+            Open Paired {volumetricSibling.modality} Volume ({volumetricSibling.frame_count} slices)
+          </button>
+        )}
+      </section>
+    );
+  }
+
+  if (series.modality === 'RTSTRUCT') {
+    let parsedRt: RtStructSummary | null = null;
+    try {
+      const rawRt = series.sr_text.split('\n---\n')[0]?.trim();
+      if (rawRt?.startsWith('{')) {
+        parsedRt = JSON.parse(rawRt) as RtStructSummary;
+      }
+    } catch {
+      parsedRt = null;
+    }
+    return (
+      <section className="sr-report-card" aria-label="RT Structure Set">
+        <h2>{parsedRt ? `RTSTRUCT: ${parsedRt.structure_set_label}` : series.series_description}</h2>
+        <p>
+          <strong>Patient:</strong> {series.patient_name} ({series.patient_id}) ·{' '}
+          <strong>Study:</strong> {series.study_description}
+        </p>
+        {parsedRt ? (
+          <ul className="gsps-list">
+            {parsedRt.rois.map((roi) => (
+              <li key={roi.roi_number} className="gsps-item">
+                <div className="gsps-item-head">
+                  <span className="rtstruct-roi-label">
+                    <span
+                      className="rtstruct-roi-swatch"
+                      style={{
+                        backgroundColor: `rgb(${roi.display_color_rgb[0]}, ${roi.display_color_rgb[1]}, ${roi.display_color_rgb[2]})`,
+                      }}
+                    />
+                    <strong>{roi.roi_name}</strong>
+                    <span className="rtstruct-roi-badge">{roi.roi_interpreted_type}</span>
+                  </span>
+                  <span className="similar-panel-sub">
+                    {roi.contour_count} contour(s) · {roi.point_count} pt(s)
+                  </span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <pre className="sr-report-pre">{series.sr_text || 'DICOM RT Structure Set (RTSTRUCT)'}</pre>
+        )}
+        {volumetricSibling && (
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => onSelectSeries(volumetricSibling)}
+          >
+            Open Paired {volumetricSibling.modality} Volume ({volumetricSibling.frame_count} slices)
+          </button>
+        )}
+      </section>
+    );
+  }
+
+  if (series.modality === 'SM') {
+    return <WsiViewerPanel series={series} />;
+  }
+
+  if (series.modality === 'DOC') {
+    let parsedDoc: EncapsulatedPdfSummary | null = null;
+    try {
+      const rawDoc = series.sr_text.split('\n---\n')[0]?.trim();
+      if (rawDoc?.startsWith('{')) {
+        parsedDoc = JSON.parse(rawDoc) as EncapsulatedPdfSummary;
+      }
+    } catch {
+      parsedDoc = null;
+    }
+    const title = parsedDoc?.document_title || series.series_description;
+    return (
+      <section className="sr-report-card pdf-viewer-card" aria-label="Encapsulated PDF Document">
+        <div className="pdf-meta-bar">
+          <div>
+            <h2>{title}</h2>
+            <p className="similar-panel-sub">
+              <strong>Patient:</strong> {series.patient_name} ({series.patient_id}) ·{' '}
+              <strong>Study:</strong> {series.study_description}
+              {parsedDoc ? ` · ${parsedDoc.byte_length.toLocaleString()} bytes` : ''}
+            </p>
+          </div>
+          <div className="toolbar-group">
+            {pdfBlobUrl && (
+              <a
+                className="btn"
+                href={pdfBlobUrl}
+                download={`${title.replace(/[^a-zA-Z0-9._-]/g, '_')}.pdf`}
+              >
+                Download PDF
+              </a>
+            )}
+            {volumetricSibling && (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => onSelectSeries(volumetricSibling)}
+              >
+                Open Paired {volumetricSibling.modality}
+              </button>
+            )}
+          </div>
+        </div>
+        {pdfLoadError ? (
+          <div role="alert" className="tag-error-msg">
+            {pdfLoadError}
+          </div>
+        ) : pdfBlobUrl ? (
+          <iframe
+            className="pdf-embed-frame"
+            title={title}
+            src={pdfBlobUrl}
+          />
+        ) : (
+          <p className="similar-status">Loading PDF document…</p>
+        )}
+      </section>
+    );
+  }
+
+  if (series.modality === 'SR' || series.frame_count === 0) {
+    return (
+      <section className="sr-report-card" aria-label="Structured Report">
+        <h2>{series.series_description}</h2>
+        <p>
+          <strong>Patient:</strong> {series.patient_name} ({series.patient_id}) ·{' '}
+          <strong>Study:</strong> {series.study_description}
+        </p>
+        <pre className="sr-report-pre">{series.sr_text || 'No structured text content extracted.'}</pre>
+        {volumetricSibling && (
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => onSelectSeries(volumetricSibling)}
+          >
+            Open Paired {volumetricSibling.modality} Volume ({volumetricSibling.frame_count} slices)
+          </button>
+        )}
+      </section>
+    );
+  }
+
+  return null;
+}

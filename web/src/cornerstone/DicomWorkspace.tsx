@@ -50,7 +50,6 @@ import {
   type SimilarFrameHit,
   stowDicomParts,
   updateSeriesTags,
-  uploadSeriesEncapsulatedPdf,
 } from '../api/client';
 import { getCompareSyncBasis, resolveCompareSliceIndex } from './compareSync';
 import {
@@ -59,22 +58,18 @@ import {
   formatPriorDeltaLabel,
 } from './priorPairing';
 import {
-  CINE_FPS_OPTIONS,
   clampCineFps,
   type CinePlayMode,
   nextCineSliceIndex,
 } from './cine';
 import { extractDicomTagRows, filterDicomTagRows } from './dicomTags';
-import { WsiViewerPanel } from './WsiViewerPanel';
 import {
   computeIntensityHistogram,
   type IntensityHistogramResult,
-  windowRangeFraction,
 } from './histogram';
 import { initCornerstoneOnce, prepareSeriesImageIds, type ToolMode } from './init';
 import {
   collectMeasurementsForSeries,
-  formatMeasurementSummary,
   type SerializedMeasurement,
 } from './measurements';
 import {
@@ -107,19 +102,31 @@ import {
   type Volume3dPresetId,
 } from './volume3d';
 import { isEditableEventTarget, resolveWorkstationShortcut } from './workstationShortcuts';
-
-function resolveCornerstoneBlendMode(mode: MprProjectionMode): Enums.BlendModes {
-  switch (mode) {
-    case 'composite':
-      return Enums.BlendModes.COMPOSITE;
-    case 'mip':
-      return Enums.BlendModes.MAXIMUM_INTENSITY_BLEND;
-    case 'minip':
-      return Enums.BlendModes.MINIMUM_INTENSITY_BLEND;
-    case 'average':
-      return Enums.BlendModes.AVERAGE_INTENSITY_BLEND;
-  }
-}
+import { ClinicalReportsDrawer } from './drawers/ClinicalReportsDrawer';
+import { CohortTagsDrawer } from './drawers/CohortTagsDrawer';
+import { DocumentsDrawer } from './drawers/DocumentsDrawer';
+import { GspsDrawer } from './drawers/GspsDrawer';
+import { HeaderInspectorDrawer } from './drawers/HeaderInspectorDrawer';
+import { HistogramDrawer } from './drawers/HistogramDrawer';
+import { MeasurementsDrawer } from './drawers/MeasurementsDrawer';
+import { RtStructDrawer } from './drawers/RtStructDrawer';
+import { SimilarSlicesDrawer } from './drawers/SimilarSlicesDrawer';
+import { GspsOverlayLayer } from './GspsOverlayLayer';
+import { NonImagingSeriesView } from './NonImagingSeriesView';
+import { SliceScrubberBar } from './SliceScrubberBar';
+import {
+  applyActiveTool,
+  COHORT_TAG_PATTERN,
+  EMPTY_DOCUMENTS,
+  EMPTY_FRAMES,
+  EMPTY_PRESENTATION_STATES,
+  EMPTY_RTSTRUCTS,
+  EMPTY_SEGMENTATIONS,
+  extractFrameGeometries,
+  resolveCornerstoneBlendMode,
+  type SliceGeometry,
+  type ViewMode,
+} from './workspaceUtils';
 
 interface DicomWorkspaceProps {
   series: SeriesSummary | null;
@@ -135,125 +142,6 @@ interface DicomWorkspaceProps {
   deidentifyEnabled?: boolean;
   canAnnotate?: boolean;
   onCatalogUpdated?: () => Promise<void> | void;
-}
-
-type ViewMode = 'stack' | 'mpr' | 'vr' | 'compare';
-
-const COHORT_TAG_PATTERN = /^[a-z0-9][a-z0-9._-]{0,47}$/;
-
-const TOOL_NAME_BY_MODE: Record<ToolMode, string> = {
-  WindowLevel: WindowLevelTool.toolName,
-  Pan: PanTool.toolName,
-  Zoom: ZoomTool.toolName,
-  Length: LengthTool.toolName,
-  Bidirectional: BidirectionalTool.toolName,
-  EllipticalROI: EllipticalROITool.toolName,
-  Crosshairs: CrosshairsTool.toolName,
-};
-
-const ALL_PRIMARY_TOOLS: ToolMode[] = [
-  'WindowLevel',
-  'Pan',
-  'Zoom',
-  'Length',
-  'Bidirectional',
-  'EllipticalROI',
-  'Crosshairs',
-];
-
-function applyActiveTool(toolGroupId: string, active: ToolMode, mode: ViewMode): void {
-  const tg = ToolGroupManager.getToolGroup(toolGroupId);
-  if (!tg || mode === 'vr') return;
-
-  for (const key of ALL_PRIMARY_TOOLS) {
-    if (key === 'Crosshairs' && mode !== 'mpr') continue;
-    const name = TOOL_NAME_BY_MODE[key];
-    if (key === active) {
-      tg.setToolActive(name, {
-        bindings: [{ mouseButton: ToolEnums.MouseBindings.Primary }],
-      });
-    } else if (key === 'Zoom') {
-      tg.setToolActive(name, {
-        bindings: [{ mouseButton: ToolEnums.MouseBindings.Secondary }],
-      });
-    } else if (key === 'Pan') {
-      tg.setToolActive(name, {
-        bindings: [{ mouseButton: ToolEnums.MouseBindings.Auxiliary }],
-      });
-    } else {
-      tg.setToolPassive(name);
-    }
-  }
-}
-
-const EMPTY_FRAMES: FrameDescriptor[] = [];
-const EMPTY_SEGMENTATIONS: SegmentationMetadata[] = [];
-const EMPTY_PRESENTATION_STATES: GspsSummary[] = [];
-const EMPTY_RTSTRUCTS: RtStructSummary[] = [];
-const EMPTY_DOCUMENTS: EncapsulatedPdfSummary[] = [];
-
-interface SliceGeometry {
-  ipp: [number, number, number];
-  iop: [number, number, number, number, number, number];
-  rowSpacingMm: number;
-  colSpacingMm: number;
-  rows: number;
-  cols: number;
-}
-
-function readNumArray(meta: Record<string, unknown>, tag: string): number[] | null {
-  const entry = meta[tag] as { Value?: unknown[] } | undefined;
-  if (!Array.isArray(entry?.Value)) return null;
-  const nums = entry.Value.map((v) => Number(v)).filter((n) => Number.isFinite(n));
-  return nums.length > 0 ? nums : null;
-}
-
-function readStrFirst(meta: Record<string, unknown>, tag: string): string | null {
-  const entry = meta[tag] as { Value?: unknown[] } | undefined;
-  if (!Array.isArray(entry?.Value) || entry.Value.length === 0) return null;
-  const val = entry.Value[0];
-  return typeof val === 'string' && val.trim() ? val.trim() : null;
-}
-
-function extractFrameGeometries(
-  metaList: Record<string, unknown>[],
-  fallbackRows: number,
-  fallbackCols: number,
-  fallbackRowSpacing: number,
-  fallbackColSpacing: number,
-): Record<string, SliceGeometry> {
-  const map: Record<string, SliceGeometry> = {};
-  for (const meta of metaList) {
-    const sop = readStrFirst(meta, '00080018');
-    if (!sop) continue;
-    const ippArr = readNumArray(meta, '00200032');
-    const iopArr = readNumArray(meta, '00200037');
-    const psArr = readNumArray(meta, '00280030');
-    const rowsArr = readNumArray(meta, '00280010');
-    const colsArr = readNumArray(meta, '00280011');
-    const ipp: [number, number, number] =
-      ippArr && ippArr.length >= 3 ? [ippArr[0], ippArr[1], ippArr[2]] : [0, 0, 0];
-    const iop: [number, number, number, number, number, number] =
-      iopArr && iopArr.length >= 6
-        ? [iopArr[0], iopArr[1], iopArr[2], iopArr[3], iopArr[4], iopArr[5]]
-        : [1, 0, 0, 0, 1, 0];
-    const rowSpacingMm = psArr && psArr[0] > 0 ? psArr[0] : Math.max(fallbackRowSpacing, 1e-3);
-    const colSpacingMm =
-      psArr && psArr.length >= 2 && psArr[1] > 0
-        ? psArr[1]
-        : psArr && psArr[0] > 0
-          ? psArr[0]
-          : Math.max(fallbackColSpacing, 1e-3);
-    map[sop] = {
-      ipp,
-      iop,
-      rowSpacingMm,
-      colSpacingMm,
-      rows: rowsArr && rowsArr[0] > 0 ? rowsArr[0] : Math.max(fallbackRows, 1),
-      cols: colsArr && colsArr[0] > 0 ? colsArr[0] : Math.max(fallbackCols, 1),
-    };
-  }
-  return map;
 }
 
 export function DicomWorkspace({
@@ -2526,191 +2414,22 @@ export function DicomWorkspace({
     );
   }
 
-  if (series.modality === 'PR') {
-    let parsedPr: GspsSummary | null = null;
-    try {
-      const rawPr = series.sr_text.split('\n---\n')[0]?.trim();
-      if (rawPr?.startsWith('{')) {
-        parsedPr = JSON.parse(rawPr) as GspsSummary;
-      }
-    } catch {
-      parsedPr = null;
-    }
+  if (
+    series.modality === 'PR' ||
+    series.modality === 'RTSTRUCT' ||
+    series.modality === 'SM' ||
+    series.modality === 'DOC' ||
+    series.modality === 'SR' ||
+    series.frame_count === 0
+  ) {
     return (
-      <section className="sr-report-card" aria-label="Presentation State">
-        <h2>{parsedPr ? `GSPS: ${parsedPr.label}` : series.series_description}</h2>
-        <p>
-          <strong>Patient:</strong> {series.patient_name} ({series.patient_id}) ·{' '}
-          <strong>Study:</strong> {series.study_description}
-        </p>
-        {parsedPr ? (
-          <pre className="sr-report-pre">
-            {[
-              `Description: ${parsedPr.description}`,
-              `LUT Shape: ${parsedPr.invert ? 'INVERSE' : 'IDENTITY'}`,
-              `Rotation: ${parsedPr.rotation_deg}° · Flip Horizontal: ${parsedPr.horizontal_flip ? 'Y' : 'N'}`,
-              parsedPr.window_center != null && parsedPr.window_width != null
-                ? `Softcopy VOI LUT: L:${parsedPr.window_center} / W:${parsedPr.window_width}`
-                : 'Softcopy VOI LUT: Series default',
-              parsedPr.text_annotations.length > 0
-                ? `Annotations: ${parsedPr.text_annotations.map((a) => a.text).join('; ')}`
-                : 'Annotations: None',
-            ].join('\n')}
-          </pre>
-        ) : (
-          <pre className="sr-report-pre">{series.sr_text || 'Grayscale Softcopy Presentation State (PR)'}</pre>
-        )}
-        {volumetricSibling && (
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => onSelectSeries(volumetricSibling)}
-          >
-            Open Paired {volumetricSibling.modality} Volume ({volumetricSibling.frame_count} slices)
-          </button>
-        )}
-      </section>
-    );
-  }
-
-  if (series.modality === 'RTSTRUCT') {
-    let parsedRt: RtStructSummary | null = null;
-    try {
-      const rawRt = series.sr_text.split('\n---\n')[0]?.trim();
-      if (rawRt?.startsWith('{')) {
-        parsedRt = JSON.parse(rawRt) as RtStructSummary;
-      }
-    } catch {
-      parsedRt = null;
-    }
-    return (
-      <section className="sr-report-card" aria-label="RT Structure Set">
-        <h2>{parsedRt ? `RTSTRUCT: ${parsedRt.structure_set_label}` : series.series_description}</h2>
-        <p>
-          <strong>Patient:</strong> {series.patient_name} ({series.patient_id}) ·{' '}
-          <strong>Study:</strong> {series.study_description}
-        </p>
-        {parsedRt ? (
-          <ul className="gsps-list">
-            {parsedRt.rois.map((roi) => (
-              <li key={roi.roi_number} className="gsps-item">
-                <div className="gsps-item-head">
-                  <span className="rtstruct-roi-label">
-                    <span
-                      className="rtstruct-roi-swatch"
-                      style={{
-                        backgroundColor: `rgb(${roi.display_color_rgb[0]}, ${roi.display_color_rgb[1]}, ${roi.display_color_rgb[2]})`,
-                      }}
-                    />
-                    <strong>{roi.roi_name}</strong>
-                    <span className="rtstruct-roi-badge">{roi.roi_interpreted_type}</span>
-                  </span>
-                  <span className="similar-panel-sub">
-                    {roi.contour_count} contour(s) · {roi.point_count} pt(s)
-                  </span>
-                </div>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <pre className="sr-report-pre">{series.sr_text || 'DICOM RT Structure Set (RTSTRUCT)'}</pre>
-        )}
-        {volumetricSibling && (
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => onSelectSeries(volumetricSibling)}
-          >
-            Open Paired {volumetricSibling.modality} Volume ({volumetricSibling.frame_count} slices)
-          </button>
-        )}
-      </section>
-    );
-  }
-
-  if (series.modality === 'SM') {
-    return <WsiViewerPanel series={series} />;
-  }
-
-  if (series.modality === 'DOC') {
-    let parsedDoc: EncapsulatedPdfSummary | null = null;
-    try {
-      const rawDoc = series.sr_text.split('\n---\n')[0]?.trim();
-      if (rawDoc?.startsWith('{')) {
-        parsedDoc = JSON.parse(rawDoc) as EncapsulatedPdfSummary;
-      }
-    } catch {
-      parsedDoc = null;
-    }
-    const title = parsedDoc?.document_title || series.series_description;
-    return (
-      <section className="sr-report-card pdf-viewer-card" aria-label="Encapsulated PDF Document">
-        <div className="pdf-meta-bar">
-          <div>
-            <h2>{title}</h2>
-            <p className="similar-panel-sub">
-              <strong>Patient:</strong> {series.patient_name} ({series.patient_id}) ·{' '}
-              <strong>Study:</strong> {series.study_description}
-              {parsedDoc ? ` · ${parsedDoc.byte_length.toLocaleString()} bytes` : ''}
-            </p>
-          </div>
-          <div className="toolbar-group">
-            {pdfBlobUrl && (
-              <a
-                className="btn"
-                href={pdfBlobUrl}
-                download={`${title.replace(/[^a-zA-Z0-9._-]/g, '_')}.pdf`}
-              >
-                Download PDF
-              </a>
-            )}
-            {volumetricSibling && (
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => onSelectSeries(volumetricSibling)}
-              >
-                Open Paired {volumetricSibling.modality}
-              </button>
-            )}
-          </div>
-        </div>
-        {pdfLoadError ? (
-          <div role="alert" className="tag-error-msg">
-            {pdfLoadError}
-          </div>
-        ) : pdfBlobUrl ? (
-          <iframe
-            className="pdf-embed-frame"
-            title={title}
-            src={pdfBlobUrl}
-          />
-        ) : (
-          <p className="similar-status">Loading PDF document…</p>
-        )}
-      </section>
-    );
-  }
-
-  if (series.modality === 'SR' || series.frame_count === 0) {
-    return (
-      <section className="sr-report-card" aria-label="Structured Report">
-        <h2>{series.series_description}</h2>
-        <p>
-          <strong>Patient:</strong> {series.patient_name} ({series.patient_id}) ·{' '}
-          <strong>Study:</strong> {series.study_description}
-        </p>
-        <pre className="sr-report-pre">{series.sr_text || 'No structured text content extracted.'}</pre>
-        {volumetricSibling && (
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => onSelectSeries(volumetricSibling)}
-          >
-            Open Paired {volumetricSibling.modality} Volume ({volumetricSibling.frame_count} slices)
-          </button>
-        )}
-      </section>
+      <NonImagingSeriesView
+        series={series}
+        volumetricSibling={volumetricSibling}
+        pdfBlobUrl={pdfBlobUrl}
+        pdfLoadError={pdfLoadError}
+        onSelectSeries={onSelectSeries}
+      />
     );
   }
 
@@ -3406,26 +3125,7 @@ export function DicomWorkspace({
                   </svg>
                 );
               })()}
-              {activeGspsAnnotations.length > 0 && (
-                <div
-                  className="gsps-overlay-layer"
-                  aria-label="GSPS text annotations"
-                >
-                  {activeGspsAnnotations.map((ann, idx) => {
-                    const leftPct = ((ann.anchor_x ?? 0.5) * 100).toFixed(1);
-                    const topPct = ((ann.anchor_y ?? 0.14) * 100).toFixed(1);
-                    return (
-                      <span
-                        key={`${ann.text}-${idx}`}
-                        className="gsps-overlay-label"
-                        style={{ left: `${leftPct}%`, top: `${topPct}%` }}
-                      >
-                        {ann.text}
-                      </span>
-                    );
-                  })}
-                </div>
-              )}
+              <GspsOverlayLayer annotations={activeGspsAnnotations} />
               <div className="viewport-hud">
                 {series.modality} · {series.rows}×{series.columns} · Slice {sliceIndex + 1}/
                 {Math.max(frames.length, series.frame_count)}
@@ -3444,26 +3144,7 @@ export function DicomWorkspace({
                 aria-label="Primary Comparison Viewport"
                 onContextMenu={(e) => e.preventDefault()}
               />
-              {activeGspsAnnotations.length > 0 && (
-                <div
-                  className="gsps-overlay-layer"
-                  aria-label="GSPS text annotations"
-                >
-                  {activeGspsAnnotations.map((ann, idx) => {
-                    const leftPct = ((ann.anchor_x ?? 0.5) * 100).toFixed(1);
-                    const topPct = ((ann.anchor_y ?? 0.14) * 100).toFixed(1);
-                    return (
-                      <span
-                        key={`${ann.text}-${idx}`}
-                        className="gsps-overlay-label"
-                        style={{ left: `${leftPct}%`, top: `${topPct}%` }}
-                      >
-                        {ann.text}
-                      </span>
-                    );
-                  })}
-                </div>
-              )}
+              <GspsOverlayLayer annotations={activeGspsAnnotations} />
               <div className="viewport-hud">
                 {activePriorMatch
                   ? `Current (${formatDicomDateIso(series.study_date)}): `
@@ -3482,26 +3163,7 @@ export function DicomWorkspace({
                 aria-label="Secondary Comparison Viewport"
                 onContextMenu={(e) => e.preventDefault()}
               />
-              {activeGspsAnnotations.length > 0 && (
-                <div
-                  className="gsps-overlay-layer"
-                  aria-label="GSPS text annotations"
-                >
-                  {activeGspsAnnotations.map((ann, idx) => {
-                    const leftPct = ((ann.anchor_x ?? 0.5) * 100).toFixed(1);
-                    const topPct = ((ann.anchor_y ?? 0.14) * 100).toFixed(1);
-                    return (
-                      <span
-                        key={`${ann.text}-${idx}`}
-                        className="gsps-overlay-label"
-                        style={{ left: `${leftPct}%`, top: `${topPct}%` }}
-                      >
-                        {ann.text}
-                      </span>
-                    );
-                  })}
-                </div>
-              )}
+              <GspsOverlayLayer annotations={activeGspsAnnotations} />
               <div className="viewport-hud">
                 {activePriorMatch
                   ? `Prior (${formatPriorDeltaLabel(activePriorMatch.deltaDays, activePriorMatch.studyDateIso)}): `
@@ -3529,26 +3191,7 @@ export function DicomWorkspace({
                 aria-label="3D Volume Rendering Viewport"
                 onContextMenu={(e) => e.preventDefault()}
               />
-              {activeGspsAnnotations.length > 0 && (
-                <div
-                  className="gsps-overlay-layer"
-                  aria-label="GSPS text annotations"
-                >
-                  {activeGspsAnnotations.map((ann, idx) => {
-                    const leftPct = ((ann.anchor_x ?? 0.5) * 100).toFixed(1);
-                    const topPct = ((ann.anchor_y ?? 0.14) * 100).toFixed(1);
-                    return (
-                      <span
-                        key={`${ann.text}-${idx}`}
-                        className="gsps-overlay-label"
-                        style={{ left: `${leftPct}%`, top: `${topPct}%` }}
-                      >
-                        {ann.text}
-                      </span>
-                    );
-                  })}
-                </div>
-              )}
+              <GspsOverlayLayer annotations={activeGspsAnnotations} />
               <div className="viewport-hud">
                 3D VR · {getVolume3dPresetLabel(vrPreset)} ({vrPreset}) · Trackball Rotate
               </div>
@@ -3572,26 +3215,7 @@ export function DicomWorkspace({
                   aria-hidden="true"
                 />
               )}
-              {activeGspsAnnotations.length > 0 && (
-                <div
-                  className="gsps-overlay-layer"
-                  aria-label="GSPS text annotations"
-                >
-                  {activeGspsAnnotations.map((ann, idx) => {
-                    const leftPct = ((ann.anchor_x ?? 0.5) * 100).toFixed(1);
-                    const topPct = ((ann.anchor_y ?? 0.14) * 100).toFixed(1);
-                    return (
-                      <span
-                        key={`${ann.text}-${idx}`}
-                        className="gsps-overlay-label"
-                        style={{ left: `${leftPct}%`, top: `${topPct}%` }}
-                      >
-                        {ann.text}
-                      </span>
-                    );
-                  })}
-                </div>
-              )}
+              <GspsOverlayLayer annotations={activeGspsAnnotations} />
               <div className="viewport-hud">
                 Axial
                 {mprFocalPoint
@@ -3616,26 +3240,7 @@ export function DicomWorkspace({
                   aria-hidden="true"
                 />
               )}
-              {activeGspsAnnotations.length > 0 && (
-                <div
-                  className="gsps-overlay-layer"
-                  aria-label="GSPS text annotations"
-                >
-                  {activeGspsAnnotations.map((ann, idx) => {
-                    const leftPct = ((ann.anchor_x ?? 0.5) * 100).toFixed(1);
-                    const topPct = ((ann.anchor_y ?? 0.14) * 100).toFixed(1);
-                    return (
-                      <span
-                        key={`${ann.text}-${idx}`}
-                        className="gsps-overlay-label"
-                        style={{ left: `${leftPct}%`, top: `${topPct}%` }}
-                      >
-                        {ann.text}
-                      </span>
-                    );
-                  })}
-                </div>
-              )}
+              <GspsOverlayLayer annotations={activeGspsAnnotations} />
               <div className="viewport-hud">Sagittal</div>
             </div>
             <div className="viewport-cell">
@@ -3654,1103 +3259,194 @@ export function DicomWorkspace({
                   aria-hidden="true"
                 />
               )}
-              {activeGspsAnnotations.length > 0 && (
-                <div
-                  className="gsps-overlay-layer"
-                  aria-label="GSPS text annotations"
-                >
-                  {activeGspsAnnotations.map((ann, idx) => {
-                    const leftPct = ((ann.anchor_x ?? 0.5) * 100).toFixed(1);
-                    const topPct = ((ann.anchor_y ?? 0.14) * 100).toFixed(1);
-                    return (
-                      <span
-                        key={`${ann.text}-${idx}`}
-                        className="gsps-overlay-label"
-                        style={{ left: `${leftPct}%`, top: `${topPct}%` }}
-                      >
-                        {ann.text}
-                      </span>
-                    );
-                  })}
-                </div>
-              )}
+              <GspsOverlayLayer annotations={activeGspsAnnotations} />
               <div className="viewport-hud">Coronal</div>
             </div>
           </div>
         )}
 
         {showSimilar && (
-          <aside className="similar-panel scroller" aria-label="Similar Slices">
-            <div className="similar-panel-header">
-              <h2 className="similar-panel-title">Similar Slices</h2>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setShowSimilar(false)}
-              >
-                Close
-              </button>
-            </div>
-            <p className="similar-panel-sub">
-              768-d Lance cosine KNN from Slice #{activeFrame?.instance_number ?? sliceIndex + 1}
-            </p>
-            {similarError && (
-              <div role="alert" className="similar-status">
-                {similarError}
-              </div>
-            )}
-            {!similarLoading && !similarError && similarHits.length === 0 && (
-              <p className="similar-status">No similar slices indexed.</p>
-            )}
-            <ul className="similar-list">
-              {similarHits.map((hit) => (
-                <li key={`${hit.series_instance_uid}:${hit.sop_instance_uid}:${hit.frame_number}`}>
-                  <button
-                    type="button"
-                    className="similar-hit-btn"
-                    onClick={() => void handleSelectSimilarHit(hit)}
-                  >
-                    <div className="similar-hit-top">
-                      <span className="similar-hit-label">
-                        [{hit.modality}] Slice #{hit.instance_number}
-                      </span>
-                      <span className="similar-score-badge">
-                        {(Math.max(0, hit.similarity) * 100).toFixed(1)}%
-                      </span>
-                    </div>
-                    <div className="similar-hit-meta">
-                      z = {hit.ipp_z.toFixed(1)} mm · {hit.series_description}
-                    </div>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </aside>
+          <SimilarSlicesDrawer
+            activeFrame={activeFrame}
+            sliceIndex={sliceIndex}
+            similarLoading={similarLoading}
+            similarError={similarError}
+            similarHits={similarHits}
+            onSelectHit={handleSelectSimilarHit}
+            onClose={() => setShowSimilar(false)}
+          />
         )}
 
         {showMeasurements && (
-          <aside className="similar-panel scroller" aria-label="Measurements">
-            <div className="similar-panel-header">
-              <h2 className="similar-panel-title">Measurements</h2>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setShowMeasurements(false)}
-              >
-                Close
-              </button>
-            </div>
-            <p className="similar-panel-sub">
-              Draw with Length, RECIST, or ROI tools, then persist as a DICOM TID 1500 SR via STOW-RS.
-            </p>
-            {srSaveStatus && (
-              <div role="status" aria-live="polite" className="similar-status">
-                {srSaveStatus}
-              </div>
-            )}
-            {measurements.length === 0 ? (
-              <p className="similar-status">No measurements on this series yet.</p>
-            ) : (
-              <ul className="similar-list">
-                {measurements.map((m) => (
-                  <li key={m.uid} className="measurement-card">
-                    <div className="similar-hit-top">
-                      <span className="similar-score-badge">{m.tool}</span>
-                      <button
-                        type="button"
-                        className="btn measurement-remove-btn"
-                        aria-label={`Remove measurement ${measurementLabels[m.uid] ?? m.label}`}
-                        onClick={() => handleRemoveMeasurement(m.uid)}
-                      >
-                        Remove
-                      </button>
-                    </div>
-                    <input
-                      type="text"
-                      className="measurement-input"
-                      aria-label={`Label for ${m.tool} measurement`}
-                      value={measurementLabels[m.uid] ?? m.label}
-                      onChange={(e) =>
-                        setMeasurementLabels((prev) => ({ ...prev, [m.uid]: e.target.value }))
-                      }
-                    />
-                    <div className="similar-hit-meta">
-                      {formatMeasurementSummary(m)}
-                      {m.slice_z_mm !== null ? ` · z = ${m.slice_z_mm.toFixed(1)} mm` : ''}
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-            <div className="field-group">
-              <label htmlFor="sr-findings-note" className="similar-panel-sub">
-                Findings Note
-              </label>
-              <textarea
-                id="sr-findings-note"
-                className="measurement-textarea"
-                rows={3}
-                placeholder="Optional clinical impression..."
-                value={findingsNote}
-                onChange={(e) => setFindingsNote(e.target.value)}
-              />
-            </div>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={!canAnnotate || savingSr || measurements.length === 0}
-              title={!canAnnotate ? 'Requires annotate or admin role' : undefined}
-              onClick={() => void handleSaveMeasurementSr()}
-            >
-              {savingSr ? 'Saving SR...' : 'Save DICOM SR (STOW-RS)'}
-            </button>
-          </aside>
+          <MeasurementsDrawer
+            measurements={measurements}
+            measurementLabels={measurementLabels}
+            setMeasurementLabels={setMeasurementLabels}
+            findingsNote={findingsNote}
+            setFindingsNote={setFindingsNote}
+            savingSr={savingSr}
+            srSaveStatus={srSaveStatus}
+            canAnnotate={canAnnotate}
+            onRemoveMeasurement={handleRemoveMeasurement}
+            onSaveMeasurementSr={handleSaveMeasurementSr}
+            onClose={() => setShowMeasurements(false)}
+          />
         )}
 
         {showReports && srSiblingSeries.length > 0 && (
-          <aside className="similar-panel scroller" aria-label="Clinical Reports">
-            <div className="similar-panel-header">
-              <h2 className="similar-panel-title">Clinical Reports</h2>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setShowReports(false)}
-              >
-                Close
-              </button>
-            </div>
-            <p className="similar-panel-sub">
-              Paired DICOM Structured Reports (`TID 1500` / clinical narrative) alongside {series.modality}.
-            </p>
-            <p className="sr-summary-badges">
-              {studySrSummary.totalFindings} finding{studySrSummary.totalFindings === 1 ? '' : 's'} ·{' '}
-              {studySrSummary.totalBadges} quantitative badge
-              {studySrSummary.totalBadges === 1 ? '' : 's'}
-            </p>
-            {reportCopyStatus && (
-              <div role="status" aria-live="polite" className="similar-status">
-                {reportCopyStatus}
-              </div>
-            )}
-            <div className="similar-list">
-              {studySrSummary.reports.map((report) => (
-                <section key={report.seriesUid} className="sr-report-block">
-                  <div className="similar-hit-top">
-                    <span className="similar-hit-label">{report.seriesDescription}</span>
-                    <button
-                      type="button"
-                      className="btn sr-jump-btn"
-                      disabled={!report.srText.trim()}
-                      onClick={() => void handleCopySrReport(report.srText)}
-                    >
-                      Copy Report
-                    </button>
-                  </div>
-                  {report.entries.length === 0 ? (
-                    <p className="similar-status">No structured text content extracted.</p>
-                  ) : (
-                    <dl className="sr-findings-list">
-                      {report.entries.map((entry, idx) => (
-                        <div key={`${report.seriesUid}-${idx}`} className="sr-finding-row">
-                          <dt>{entry.label}</dt>
-                          <dd>
-                            {entry.value}
-                            {entry.badges.length > 0 && (
-                              <div className="sr-badge-row" aria-label="Quantitative measurements">
-                                {entry.badges.map((badge) => (
-                                  <span key={badge} className="sr-badge">
-                                    {badge}
-                                  </span>
-                                ))}
-                              </div>
-                            )}
-                            {entry.sliceZMm !== null && frames.length > 0 && (
-                              <div>
-                                <button
-                                  type="button"
-                                  className="btn sr-jump-btn"
-                                  onClick={() => void handleJumpToReportZ(entry.sliceZMm!)}
-                                >
-                                  Jump to z = {entry.sliceZMm.toFixed(1)} mm
-                                </button>
-                              </div>
-                            )}
-                          </dd>
-                        </div>
-                      ))}
-                    </dl>
-                  )}
-                </section>
-              ))}
-            </div>
-          </aside>
+          <ClinicalReportsDrawer
+            series={series}
+            studySrSummary={studySrSummary}
+            frames={frames}
+            reportCopyStatus={reportCopyStatus}
+            onCopySrReport={handleCopySrReport}
+            onJumpToReportZ={handleJumpToReportZ}
+            onClose={() => setShowReports(false)}
+          />
         )}
-        {showDocuments && (
-          <aside className="similar-panel scroller rtstruct-drawer" aria-label="Encapsulated PDF Documents">
-            <div className="similar-panel-header">
-              <h2 className="similar-panel-title">Encapsulated PDF Documents</h2>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setShowDocuments(false)}
-              >
-                Close
-              </button>
-            </div>
-            <p className="similar-panel-sub">
-              DICOM Encapsulated PDF (`1.2.840.10008.5.1.4.1.1.104.1`) documents attached to this study.
-            </p>
-            {pdfUploadStatus && (
-              <div role="status" aria-live="polite" className="similar-status">
-                {pdfUploadStatus}
-              </div>
-            )}
-            {pdfUploadError && (
-              <div role="alert" className="tag-error-msg">
-                {pdfUploadError}
-              </div>
-            )}
-            {documents.length === 0 ? (
-              <p className="similar-status">No PDF documents attached to this study yet.</p>
-            ) : (
-              <ul className="gsps-list">
-                {documents.map((doc) => {
-                  const docSeries = siblingSeries.find(
-                    (s) => s.series_instance_uid === doc.series_instance_uid,
-                  );
-                  return (
-                    <li key={doc.sop_instance_uid} className="gsps-item">
-                      <div className="gsps-item-head">
-                        <strong>{doc.document_title}</strong>
-                        <div className="toolbar-group">
-                          {docSeries && (
-                            <button
-                              type="button"
-                              className="btn"
-                              onClick={() => onSelectSeries(docSeries)}
-                            >
-                              View
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="btn"
-                            onClick={() => {
-                              void fetchEncapsulatedPdfBlob(
-                                doc.study_instance_uid,
-                                doc.series_instance_uid,
-                                doc.sop_instance_uid,
-                              ).then((blob) => {
-                                const url = URL.createObjectURL(blob);
-                                const a = document.createElement('a');
-                                a.href = url;
-                                a.download = `${doc.document_title.replace(/[^a-zA-Z0-9._-]/g, '_')}.pdf`;
-                                a.click();
-                                URL.revokeObjectURL(url);
-                              });
-                            }}
-                          >
-                            Download
-                          </button>
-                        </div>
-                      </div>
-                      <div className="similar-panel-sub">
-                        {doc.byte_length.toLocaleString()} bytes
-                        {doc.content_date ? ` · ${doc.content_date}` : ''}
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-            {canAnnotate && (
-              <form
-                className="tag-form"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                }}
-              >
-                <div className="field-group">
-                  <label htmlFor="pdf-title-input" className="similar-panel-sub">
-                    Document Title
-                  </label>
-                  <input
-                    id="pdf-title-input"
-                    type="text"
-                    className="measurement-input"
-                    value={pdfTitleInput}
-                    onChange={(e) => setPdfTitleInput(e.target.value)}
-                  />
-                </div>
-                <div className="field-group">
-                  <label htmlFor="pdf-file-input" className="similar-panel-sub">
-                    Upload PDF
-                  </label>
-                  <input
-                    id="pdf-file-input"
-                    type="file"
-                    accept="application/pdf,.pdf"
-                    disabled={pdfUploading}
-                    onChange={(e) => {
-                      const file = e.target.files?.[0];
-                      if (!file || !series) return;
-                      setPdfUploading(true);
-                      setPdfUploadError(null);
-                      setPdfUploadStatus(null);
-                      void uploadSeriesEncapsulatedPdf(
-                        series.study_instance_uid,
-                        series.series_instance_uid,
-                        file,
-                        {
-                          title: pdfTitleInput.trim() || file.name.replace(/\.pdf$/i, ''),
-                          deidentify: deidentifyEnabled ? true : undefined,
-                        },
-                      )
-                        .then(async (res) => {
-                          setSeriesData((prev) => ({
-                            ...prev,
-                            documents: [...prev.documents, res.summary],
-                          }));
-                          setPdfUploadStatus(`Uploaded "${res.summary.document_title}".`);
-                          await onCatalogUpdated?.();
-                        })
-                        .catch((err) => {
-                          setPdfUploadError(
-                            err instanceof Error ? err.message : 'PDF upload failed',
-                          );
-                        })
-                        .finally(() => {
-                          setPdfUploading(false);
-                          e.target.value = '';
-                        });
-                    }}
-                  />
-                </div>
-              </form>
-            )}
-          </aside>
-        )}
-        {showRtStructs && (
-          <aside className="similar-panel scroller rtstruct-drawer" aria-label="RT Structure Sets">
-            <div className="similar-panel-header">
-              <h2 className="similar-panel-title">RT Structure Sets</h2>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setShowRtStructs(false)}
-              >
-                Close
-              </button>
-            </div>
-            <p className="similar-panel-sub">
-              DICOM PS3.3 RTSTRUCT (`1.2.840.10008.5.1.4.1.1.481.3`) 3D ROI contour overlays.
-            </p>
-            <div className="field-group">
-              <label htmlFor="rt-fill-opacity" className="similar-panel-sub">
-                Contour Fill Opacity ({Math.round(rtFillOpacity * 100)}%)
-              </label>
-              <input
-                id="rt-fill-opacity"
-                type="range"
-                min={0}
-                max={60}
-                step={2}
-                value={Math.round(rtFillOpacity * 100)}
-                onChange={(e) => setRtFillOpacity(Number(e.target.value) / 100)}
-              />
-            </div>
-            {rtstructs.length === 0 ? (
-              <p className="similar-status">No RT Structure Sets linked to this series yet.</p>
-            ) : (
-              rtstructs.map((rs) => (
-                <section key={rs.rt_sop_instance_uid} className="rtstruct-group">
-                  <h3 className="similar-panel-title">
-                    {rs.structure_set_label}
-                    {rs.structure_set_date ? ` · ${rs.structure_set_date}` : ''}
-                  </h3>
-                  <ul className="gsps-list">
-                    {rs.rois.map((roi) => {
-                      const roiKey = `${rs.rt_sop_instance_uid}:${roi.roi_number}`;
-                      const visible = !hiddenRtRois[roiKey];
-                      const firstContour = roi.contours[0];
-                      const targetSliceIdx = (() => {
-                        if (!firstContour || frames.length === 0) return -1;
-                        if (firstContour.referenced_sop_instance_uid) {
-                          const bySop = frames.findIndex(
-                            (f) => f.sop_instance_uid === firstContour.referenced_sop_instance_uid,
-                          );
-                          if (bySop >= 0) return bySop;
-                        }
-                        if (firstContour.z_mm != null) {
-                          let bestIdx = 0;
-                          let bestDist = Infinity;
-                          frames.forEach((f, idx) => {
-                            const d = Math.abs(f.ipp_z - firstContour.z_mm!);
-                            if (d < bestDist) {
-                              bestDist = d;
-                              bestIdx = idx;
-                            }
-                          });
-                          return bestIdx;
-                        }
-                        return -1;
-                      })();
-                      return (
-                        <li key={roiKey} className="gsps-item">
-                          <div className="gsps-item-head">
-                            <label className="gsps-checkbox-row">
-                              <input
-                                type="checkbox"
-                                checked={visible}
-                                onChange={(e) =>
-                                  setHiddenRtRois((prev) => ({
-                                    ...prev,
-                                    [roiKey]: !e.target.checked,
-                                  }))
-                                }
-                              />
-                              <span
-                                className="rtstruct-roi-swatch"
-                                style={{
-                                  backgroundColor: `rgb(${roi.display_color_rgb[0]}, ${roi.display_color_rgb[1]}, ${roi.display_color_rgb[2]})`,
-                                }}
-                              />
-                              <strong>{roi.roi_name}</strong>
-                              <span className="rtstruct-roi-badge">
-                                {roi.roi_interpreted_type}
-                              </span>
-                            </label>
-                            {targetSliceIdx >= 0 && (
-                              <button
-                                type="button"
-                                className="btn"
-                                onClick={() => {
-                                  setSliceIndex(targetSliceIdx);
-                                  const vp = engineRef.current?.getViewport(
-                                    'STACK_AXIAL',
-                                  ) as Types.IStackViewport | undefined;
-                                  if (vp) {
-                                    void vp.setImageIdIndex(targetSliceIdx);
-                                  }
-                                }}
-                              >
-                                Jump
-                              </button>
-                            )}
-                          </div>
-                          <div className="similar-panel-sub">
-                            {roi.contour_count} contour(s) · {roi.point_count} pt(s)
-                            {roi.roi_description ? ` · ${roi.roi_description}` : ''}
-                          </div>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </section>
-              ))
-            )}
-          </aside>
-        )}
-        {showGsps && (
-          <aside className="similar-panel scroller gsps-drawer" aria-label="GSPS Presentation States">
-            <div className="similar-panel-header">
-              <h2 className="similar-panel-title">GSPS Presentation States</h2>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setShowGsps(false)}
-              >
-                Close
-              </button>
-            </div>
-            <p className="similar-panel-sub">
-              DICOM PS3.3 Softcopy Presentation States (W/L, LUT invert, rotation, flip &amp; graphic text).
-            </p>
-            {gspsStatus && (
-              <div role="status" aria-live="polite" className="similar-status">
-                {gspsStatus}
-              </div>
-            )}
-            {gspsError && (
-              <div role="alert" className="tag-error-msg">
-                {gspsError}
-              </div>
-            )}
-            {presentationStates.length === 0 ? (
-              <p className="similar-status">No GSPS presentation states saved for this series yet.</p>
-            ) : (
-              <ul className="gsps-list">
-                {presentationStates.map((ps) => {
-                  const isActive = activeGspsId === ps.pr_sop_instance_uid;
-                  return (
-                    <li
-                      key={ps.pr_sop_instance_uid}
-                      className={isActive ? 'gsps-item is-active' : 'gsps-item'}
-                    >
-                      <div className="gsps-item-head">
-                        <strong>{ps.label}</strong>
-                        <button
-                          type="button"
-                          className="btn"
-                          onClick={() => handleApplyGsps(ps)}
-                        >
-                          {isActive ? 'Applied' : 'Apply'}
-                        </button>
-                      </div>
-                      <div className="similar-panel-sub">
-                        {ps.window_center != null && ps.window_width != null
-                          ? `L:${ps.window_center} W:${ps.window_width}`
-                          : 'Default W/L'}{' '}
-                        · {ps.invert ? 'INVERSE' : 'IDENTITY'} · {ps.rotation_deg}°
-                        {ps.horizontal_flip ? ' · Flip H' : ''}
-                        {ps.text_annotations.length > 0
-                          ? ` · ${ps.text_annotations.length} note(s)`
-                          : ''}
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
 
-            <form className="tag-form" method="POST" onSubmit={(e) => void handleSaveGsps(e)}>
-              <h3 className="similar-panel-title">Save Current View as GSPS</h3>
-              <div className="field-group">
-                <label htmlFor="gsps-label-input" className="similar-panel-sub">
-                  Label (CS, 1–16 chars)
-                </label>
-                <input
-                  id="gsps-label-input"
-                  name="gsps_label"
-                  type="text"
-                  maxLength={16}
-                  className="measurement-input"
-                  value={gspsLabel}
-                  onChange={(e) => setGspsLabel(e.target.value)}
-                />
-              </div>
-              <div className="field-group">
-                <label htmlFor="gsps-desc-input" className="similar-panel-sub">
-                  Description
-                </label>
-                <input
-                  id="gsps-desc-input"
-                  name="gsps_description"
-                  type="text"
-                  className="measurement-input"
-                  placeholder="Optional description"
-                  value={gspsDesc}
-                  onChange={(e) => setGspsDesc(e.target.value)}
-                />
-              </div>
-              <div className="field-group">
-                <label htmlFor="gsps-note-input" className="similar-panel-sub">
-                  Overlay Text Note
-                </label>
-                <input
-                  id="gsps-note-input"
-                  name="gsps_note"
-                  type="text"
-                  className="measurement-input"
-                  placeholder="Optional graphic annotation"
-                  value={gspsNote}
-                  onChange={(e) => setGspsNote(e.target.value)}
-                />
-              </div>
-              <label className="gsps-checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={gspsInverted}
-                  onChange={(e) => {
-                    const next = e.target.checked;
-                    setGspsInverted(next);
-                    applyPresentationTransforms(hudWc, hudWw, next, gspsRotationDeg, gspsFlipH);
-                  }}
-                />
-                <span>Invert Grayscale LUT (INVERSE)</span>
-              </label>
-              <label className="gsps-checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={gspsFlipH}
-                  onChange={(e) => {
-                    const next = e.target.checked;
-                    setGspsFlipH(next);
-                    applyPresentationTransforms(hudWc, hudWw, gspsInverted, gspsRotationDeg, next);
-                  }}
-                />
-                <span>Flip Horizontal</span>
-              </label>
-              <div className="field-group">
-                <label htmlFor="gsps-rotation-select" className="similar-panel-sub">
-                  Rotation
-                </label>
-                <select
-                  id="gsps-rotation-select"
-                  className="measurement-input"
-                  value={gspsRotationDeg}
-                  onChange={(e) => {
-                    const next = Number(e.target.value);
-                    setGspsRotationDeg(next);
-                    applyPresentationTransforms(hudWc, hudWw, gspsInverted, next, gspsFlipH);
-                  }}
-                >
-                  <option value={0}>0°</option>
-                  <option value={90}>90°</option>
-                  <option value={180}>180°</option>
-                  <option value={270}>270°</option>
-                </select>
-              </div>
-              <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={!canAnnotate || gspsSaving}
-                title={!canAnnotate ? 'Requires annotate or admin role' : undefined}
-              >
-                {gspsSaving ? 'Saving GSPS...' : 'Save GSPS'}
-              </button>
-            </form>
-          </aside>
+        {showDocuments && (
+          <DocumentsDrawer
+            series={series}
+            siblingSeries={siblingSeries}
+            documents={documents}
+            canAnnotate={canAnnotate}
+            deidentifyEnabled={deidentifyEnabled}
+            pdfTitleInput={pdfTitleInput}
+            setPdfTitleInput={setPdfTitleInput}
+            pdfUploading={pdfUploading}
+            setPdfUploading={setPdfUploading}
+            pdfUploadStatus={pdfUploadStatus}
+            setPdfUploadStatus={setPdfUploadStatus}
+            pdfUploadError={pdfUploadError}
+            setPdfUploadError={setPdfUploadError}
+            onSelectSeries={onSelectSeries}
+            onDocumentAdded={(doc) =>
+              setSeriesData((prev) => ({
+                ...prev,
+                documents: [...prev.documents, doc],
+              }))
+            }
+            onCatalogUpdated={onCatalogUpdated}
+            onClose={() => setShowDocuments(false)}
+          />
+        )}
+
+        {showRtStructs && (
+          <RtStructDrawer
+            frames={frames}
+            rtstructs={rtstructs}
+            hiddenRtRois={hiddenRtRois}
+            setHiddenRtRois={setHiddenRtRois}
+            rtFillOpacity={rtFillOpacity}
+            setRtFillOpacity={setRtFillOpacity}
+            engineRef={engineRef}
+            onSetSliceIndex={setSliceIndex}
+            onClose={() => setShowRtStructs(false)}
+          />
+        )}
+
+        {showGsps && (
+          <GspsDrawer
+            presentationStates={presentationStates}
+            activeGspsId={activeGspsId}
+            gspsInverted={gspsInverted}
+            setGspsInverted={setGspsInverted}
+            gspsRotationDeg={gspsRotationDeg}
+            setGspsRotationDeg={setGspsRotationDeg}
+            gspsFlipH={gspsFlipH}
+            setGspsFlipH={setGspsFlipH}
+            gspsLabel={gspsLabel}
+            setGspsLabel={setGspsLabel}
+            gspsDesc={gspsDesc}
+            setGspsDesc={setGspsDesc}
+            gspsNote={gspsNote}
+            setGspsNote={setGspsNote}
+            gspsSaving={gspsSaving}
+            gspsStatus={gspsStatus}
+            gspsError={gspsError}
+            hudWc={hudWc}
+            hudWw={hudWw}
+            canAnnotate={canAnnotate}
+            applyPresentationTransforms={applyPresentationTransforms}
+            onApplyGsps={handleApplyGsps}
+            onSaveGsps={handleSaveGsps}
+            onClose={() => setShowGsps(false)}
+          />
         )}
 
         {showTags && (
-          <aside className="similar-panel scroller" aria-label="Cohort Tags">
-            <div className="similar-panel-header">
-              <h2 className="similar-panel-title">Cohort Tags</h2>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setShowTags(false)}
-              >
-                Close
-              </button>
-            </div>
-            <p className="similar-panel-sub">
-              Persistent labels stored on <code>dicom_series.lance</code> for cohort search and CSV/JSON export.
-            </p>
-            {tagStatus && (
-              <div role="status" aria-live="polite" className="similar-status">
-                {tagStatus}
-              </div>
-            )}
-            {tagError && (
-              <div id="cohort-tag-error" role="alert" className="tag-error-msg">
-                {tagError}
-              </div>
-            )}
-            {localTags.length === 0 ? (
-              <p className="similar-status">No cohort tags assigned to this series yet.</p>
-            ) : (
-              <ul className="tag-list">
-                {localTags.map((tag) => (
-                  <li key={tag} className="tag-chip-item">
-                    <span className="tag-chip">{tag}</span>
-                    <button
-                      type="button"
-                      className="btn tag-remove-btn"
-                      disabled={!canAnnotate || tagsSaving}
-                      title={!canAnnotate ? 'Requires annotate or admin role' : undefined}
-                      aria-label={`Remove tag ${tag}`}
-                      onClick={() => void handleRemoveTag(tag)}
-                    >
-                      Remove
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-            <form
-              className="tag-form"
-              method="POST"
-              onSubmit={(e) => void handleAddTag(e)}
-            >
-              <div className="field-group">
-                <label htmlFor="cohort-tag-input" className="similar-panel-sub">
-                  Add cohort tag
-                </label>
-                <span id="cohort-tag-hint" className="similar-panel-sub">
-                  Lowercase letters, numbers, dots, underscores, or hyphens (1-48 chars).
-                </span>
-                <input
-                  ref={tagInputRef}
-                  id="cohort-tag-input"
-                  name="cohort_tag"
-                  type="text"
-                  list="workspace-available-tags"
-                  className="measurement-input"
-                  placeholder="e.g. lung-rads-4b"
-                  pattern={String.raw`[a-zA-Z0-9][a-zA-Z0-9._\-]{0,47}`}
-                  autoCorrect="off"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  enterKeyHint="done"
-                  aria-invalid={tagInteracted && !isTagCandidateValid ? 'true' : 'false'}
-                  aria-describedby={
-                    tagInteracted && !isTagCandidateValid && tagError
-                      ? 'cohort-tag-hint cohort-tag-error'
-                      : 'cohort-tag-hint'
-                  }
-                  value={tagInput}
-                  onBlur={() => {
-                    if (tagInput.trim().length > 0) {
-                      setTagInteracted(true);
-                    }
-                  }}
-                  onChange={(e) => {
-                    setTagInput(e.target.value);
-                    if (tagError) setTagError(null);
-                  }}
-                />
-                <datalist id="workspace-available-tags">
-                  {availableTags
-                    .filter((t) => !localTags.includes(t))
-                    .map((t) => (
-                      <option key={t} value={t} />
-                    ))}
-                </datalist>
-              </div>
-              <button
-                type="submit"
-                className="btn btn-primary"
-                disabled={!canAnnotate || tagsSaving}
-                title={!canAnnotate ? 'Requires annotate or admin role' : undefined}
-              >
-                {tagsSaving ? 'Saving...' : 'Add Tag'}
-              </button>
-            </form>
-          </aside>
+          <CohortTagsDrawer
+            localTags={localTags}
+            availableTags={availableTags}
+            canAnnotate={canAnnotate}
+            tagInput={tagInput}
+            setTagInput={setTagInput}
+            tagInputRef={tagInputRef}
+            tagInteracted={tagInteracted}
+            setTagInteracted={setTagInteracted}
+            tagError={tagError}
+            setTagError={setTagError}
+            tagStatus={tagStatus}
+            tagsSaving={tagsSaving}
+            isTagCandidateValid={isTagCandidateValid}
+            onAddTag={handleAddTag}
+            onRemoveTag={handleRemoveTag}
+            onClose={() => setShowTags(false)}
+          />
         )}
+
         {showHeaderInspector && (
-          <aside
-            className="similar-panel header-inspector-panel scroller"
-            aria-label="DICOM Header Tags"
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') {
-                e.stopPropagation();
-                setShowHeaderInspector(false);
-              }
-            }}
-          >
-            <div className="similar-panel-header">
-              <h2 id={headerTitleId} className="similar-panel-title">
-                DICOM Header
-              </h2>
-              <div className="header-inspector-actions">
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={!headerDoc}
-                  onClick={() => void handleCopyHeaderJson()}
-                >
-                  Copy JSON
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setShowHeaderInspector(false)}
-                >
-                  Close
-                </button>
-              </div>
-            </div>
-            <p className="similar-panel-sub">
-              Slice #{activeFrame?.instance_number ?? sliceIndex + 1} · SOP{' '}
-              <code>
-                {activeFrame
-                  ? activeFrame.sop_instance_uid.slice(-16)
-                  : 'N/A'}
-              </code>
-            </p>
-            {(() => {
-              const specs: Array<{ label: string; value: string }> = [];
-              const scanner = [series.manufacturer, series.manufacturer_model_name]
-                .map((s) => s?.trim())
-                .filter(Boolean)
-                .join(' ');
-              if (scanner) specs.push({ label: 'Scanner', value: scanner });
-              if (series.institution_name?.trim()) {
-                specs.push({ label: 'Institution', value: series.institution_name.trim() });
-              }
-              if (series.station_name?.trim()) {
-                specs.push({ label: 'Station', value: series.station_name.trim() });
-              }
-              if (series.protocol_name?.trim()) {
-                specs.push({ label: 'Protocol', value: series.protocol_name.trim() });
-              }
-              if (series.convolution_kernel?.trim()) {
-                specs.push({ label: 'Recon Kernel', value: series.convolution_kernel.trim() });
-              }
-              if (series.reconstruction_method?.trim()) {
-                specs.push({ label: 'Recon Method', value: series.reconstruction_method.trim() });
-              }
-              if (
-                typeof series.slice_thickness_mm === 'number' &&
-                Number.isFinite(series.slice_thickness_mm) &&
-                series.slice_thickness_mm > 0
-              ) {
-                specs.push({ label: 'Slice Thickness', value: `${series.slice_thickness_mm} mm` });
-              }
-              if (
-                typeof series.ctdi_vol === 'number' &&
-                Number.isFinite(series.ctdi_vol) &&
-                series.ctdi_vol > 0
-              ) {
-                specs.push({ label: 'CTDIvol', value: `${series.ctdi_vol} mGy` });
-              }
-              if (series.scanner_software_version?.trim()) {
-                specs.push({ label: 'Software', value: series.scanner_software_version.trim() });
-              }
-              if (series.device_serial_number?.trim()) {
-                specs.push({ label: 'Serial #', value: series.device_serial_number.trim() });
-              }
-              if (series.study_time?.trim()) {
-                specs.push({ label: 'Study Time', value: series.study_time.trim() });
-              }
-              if (specs.length === 0) return null;
-              return (
-                <section className="acq-inspector-section" aria-label="Acquisition Specifications">
-                  <h3 className="acq-inspector-title">Acquisition Specifications</h3>
-                  <dl className="acq-spec-grid">
-                    {specs.map((spec) => (
-                      <div key={spec.label} className="acq-spec-item">
-                        <dt>{spec.label}</dt>
-                        <dd>{spec.value}</dd>
-                      </div>
-                    ))}
-                  </dl>
-                </section>
-              );
-            })()}
-            {headerCopyStatus && (
-              <div role="status" aria-live="polite" className="similar-status">
-                {headerCopyStatus}
-              </div>
-            )}
-            <div className="field-group">
-              <label htmlFor={headerFilterId} className="similar-panel-sub">
-                Filter DICOM tags
-              </label>
-              <input
-                id={headerFilterId}
-                type="search"
-                className="measurement-input"
-                placeholder="Tag, keyword, or value..."
-                autoCorrect="off"
-                autoCapitalize="none"
-                spellCheck={false}
-                value={headerFilter}
-                onChange={(e) => setHeaderFilter(e.target.value)}
-              />
-            </div>
-            {headerLoading && (
-              <p className="similar-panel-sub">Loading PS3.18 instance metadata...</p>
-            )}
-            {headerError && (
-              <div role="alert" className="tag-error-msg">
-                {headerError}
-              </div>
-            )}
-            {!headerLoading && !headerError && (
-              <>
-                <p className="similar-panel-sub">
-                  Showing {filteredHeaderRows.length} of {allHeaderRows.length} tags
-                </p>
-                {filteredHeaderRows.length === 0 ? (
-                  <p className="similar-status">No matching DICOM tags found.</p>
-                ) : (
-                  <div
-                    className="header-tag-table-wrap"
-                    role="region"
-                    aria-labelledby={headerTitleId}
-                    tabIndex={0}
-                  >
-                    <table className="header-tag-table">
-                      <thead>
-                        <tr>
-                          <th scope="col">Tag</th>
-                          <th scope="col">VR</th>
-                          <th scope="col">Keyword</th>
-                          <th scope="col">Value</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {filteredHeaderRows.map((row) => (
-                          <tr key={row.rawTag}>
-                            <th scope="row" className="header-tag-id">
-                              {row.tag}
-                            </th>
-                            <td className="header-tag-vr">{row.vr}</td>
-                            <td className="header-tag-kw">{row.keyword}</td>
-                            <td className="header-tag-val">{row.value}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </>
-            )}
-          </aside>
+          <HeaderInspectorDrawer
+            series={series}
+            activeFrame={activeFrame}
+            sliceIndex={sliceIndex}
+            headerTitleId={headerTitleId}
+            headerFilterId={headerFilterId}
+            headerFilter={headerFilter}
+            setHeaderFilter={setHeaderFilter}
+            headerLoading={headerLoading}
+            headerError={headerError}
+            headerDoc={headerDoc}
+            headerCopyStatus={headerCopyStatus}
+            allHeaderRows={allHeaderRows}
+            filteredHeaderRows={filteredHeaderRows}
+            onCopyHeaderJson={handleCopyHeaderJson}
+            onClose={() => setShowHeaderInspector(false)}
+          />
         )}
 
         {showHistogram && (
-          <aside className="similar-panel scroller histogram-panel" aria-label="Intensity Histogram">
-            <div className="similar-panel-header">
-              <h2 className="similar-panel-title">
-                {series.modality === 'CT' ? 'HU Histogram' : 'Intensity Histogram'}
-              </h2>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setShowHistogram(false)}
-              >
-                Close
-              </button>
-            </div>
-            <p className="similar-panel-sub">
-              Slice #{activeFrame?.instance_number ?? sliceIndex + 1} · Active W:{hudWw} L:{hudWc}
-            </p>
-            {histogramData ? (
-              <>
-                {(() => {
-                  const winBand = windowRangeFraction(
-                    histogramData.min,
-                    histogramData.max,
-                    hudWc,
-                    hudWw,
-                  );
-                  const bandX = (winBand.leftPct / 100) * 320;
-                  const bandW = (winBand.widthPct / 100) * 320;
-                  const barW = 320 / histogramData.bins.length;
-                  return (
-                    <svg
-                      className="histogram-svg"
-                      viewBox="0 0 320 110"
-                      role="img"
-                      aria-label={`${histogramData.unit} distribution from ${histogramData.min.toFixed(0)} to ${histogramData.max.toFixed(0)} ${histogramData.unit}, mean ${histogramData.mean.toFixed(1)}, active window center ${hudWc} width ${hudWw}`}
-                    >
-                      <rect x={0} y={0} width={320} height={110} fill="#020617" rx={6} />
-                      <rect
-                        x={bandX}
-                        y={6}
-                        width={Math.max(2, bandW)}
-                        height={98}
-                        fill="rgba(56, 189, 248, 0.16)"
-                        stroke="#38bdf8"
-                        strokeWidth={1}
-                        strokeDasharray="3 2"
-                      />
-                      {histogramData.bins.map((bin) => {
-                        const h = Math.max(1, bin.normalizedHeight * 92);
-                        return (
-                          <rect
-                            key={bin.index}
-                            x={bin.index * barW}
-                            y={104 - h}
-                            width={Math.max(1, barW - 0.8)}
-                            height={h}
-                            fill="#7dd3fc"
-                          />
-                        );
-                      })}
-                    </svg>
-                  );
-                })()}
-                <dl className="histogram-stats">
-                  <div>
-                    <dt>Min / Max</dt>
-                    <dd>
-                      {histogramData.min.toFixed(0)} / {histogramData.max.toFixed(0)}{' '}
-                      {histogramData.unit}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>Mean ± SD</dt>
-                    <dd>
-                      {histogramData.mean.toFixed(1)} ± {histogramData.stdDev.toFixed(1)}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>P5 – P95</dt>
-                    <dd>
-                      {histogramData.p5.toFixed(0)} – {histogramData.p95.toFixed(0)}{' '}
-                      {histogramData.unit}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>Sampled Pixels</dt>
-                    <dd>
-                      {histogramData.sampleCount.toLocaleString()} /{' '}
-                      {histogramData.totalPixels.toLocaleString()}
-                    </dd>
-                  </div>
-                </dl>
-              </>
-            ) : (
-              <p className="similar-status">
-                Pixel distribution unavailable until the active slice image finishes loading.
-              </p>
-            )}
-          </aside>
+          <HistogramDrawer
+            series={series}
+            activeFrame={activeFrame}
+            sliceIndex={sliceIndex}
+            histogramData={histogramData}
+            hudWc={hudWc}
+            hudWw={hudWw}
+            onClose={() => setShowHistogram(false)}
+          />
         )}
       </div>
 
-      <div className="slice-scrubber">
-        {(viewMode === 'stack' || viewMode === 'compare') && frames.length > 1 && (
-          <>
-            <div className="cine-controls" role="group" aria-label="Cine playback controls">
-              <button
-                type="button"
-                className="btn cine-btn"
-                aria-pressed={cinePlaying}
-                title="Play or pause Cine loop (P)"
-                onClick={() => setCinePlaying((prev) => !prev)}
-              >
-                {cinePlaying ? 'Pause Cine' : 'Play Cine'}
-              </button>
-              <select
-                aria-label="Cine frame rate"
-                className="cine-fps-select"
-                value={cineFps}
-                onChange={(e) => setCineFps(clampCineFps(Number(e.target.value)))}
-              >
-                {CINE_FPS_OPTIONS.map((fps) => (
-                  <option key={fps} value={fps}>
-                    {fps} fps
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                className="btn cine-btn"
-                title="Toggle Cine playback mode (Loop / Boomerang)"
-                aria-pressed={cineMode === 'boomerang'}
-                onClick={() =>
-                  setCineMode((prev) => (prev === 'loop' ? 'boomerang' : 'loop'))
-                }
-              >
-                {cineMode === 'loop' ? 'Loop' : 'Boomerang'}
-              </button>
-            </div>
-            <label htmlFor="slice-slider">Slice index</label>
-            <input
-              id="slice-slider"
-              className="slice-range"
-              type="range"
-              min={0}
-              max={frames.length - 1}
-              value={sliceIndex}
-              onChange={(e) => {
-                setCinePlaying(false);
-                void handleSliceChange(Number(e.target.value));
-              }}
-            />
-          </>
-        )}
-        <span role="status" aria-live="polite">
-          {loadStatus}
-        </span>
-      </div>
+      <SliceScrubberBar
+        viewMode={viewMode}
+        frameCount={frames.length}
+        sliceIndex={sliceIndex}
+        cinePlaying={cinePlaying}
+        cineFps={cineFps}
+        cineMode={cineMode}
+        loadStatus={loadStatus}
+        onToggleCinePlaying={() => setCinePlaying((prev) => !prev)}
+        onChangeCineFps={setCineFps}
+        onToggleCineMode={() =>
+          setCineMode((prev) => (prev === 'loop' ? 'boomerang' : 'loop'))
+        }
+        onSliceChange={(idx) => {
+          setCinePlaying(false);
+          void handleSliceChange(idx);
+        }}
+      />
     </>
   );
 }
