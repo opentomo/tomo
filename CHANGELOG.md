@@ -4,6 +4,22 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.29.0] - 2026-12-31
+
+### Added
+- **DICOM RT Structure Sets (`RTSTRUCT`, `1.2.840.10008.5.1.4.1.1.481.3`, `#65`)**:
+  - Added full PS3.3 RTSTRUCT ingestion (`extract_rtstruct_referenced_series_uids`, `parse_rtstruct_from_dicom_object`), Part-10 creation (`build_rtstruct_part10`), and 3D-to-2D patient-to-pixel projection (`src/rtstruct.rs`).
+  - Added `GET` (`read`) / `POST` (`annotate`) `/api/studies/{study}/series/{series}/rtstructs`, OpenAPI 3.1 docs, `tomo_rtstructs_created_total`, zero-PHI `rtstruct_created` audit events, and `rtstruct.created` webhook/SSE events.
+  - Added interactive Web Workstation SVG contour overlays (`<polygon>`, `<polyline>`, `<circle>`) with per-ROI visibility checkboxes, color swatches, `RTROIInterpretedType` badges, fill opacity slider, and slice jump controls (`web/src/cornerstone/DicomWorkspace.tsx`).
+- **DICOM Encapsulated PDF (`DOC`, `1.2.840.10008.5.1.4.1.1.104.1`, `#66`)**:
+  - Added `src/encapsulated_pdf.rs` with `%PDF-` magic validation, `EncapsulatedDocumentLength (0042,0015)` / even-length padding extraction, safe filename sanitization, and Part-10 generation.
+  - Stored raw PDF bytes in Lance Blob V2 (`rows: 0, columns: 0`) skipping thumbnail/volumetric/image-embedding pipelines, losslessly restored `(0042,0011)` on Part-10 reconstruction (`src/part10.rs`), and added `1.2.840.10008.5.1.4.1.1.104.1` to `DEFAULT_C_GET_STORAGE_SOP_CLASSES`.
+  - Added `GET /api/studies/{study}/documents`, `POST /api/studies/{study}/series/{series}/documents/pdf` (512 MiB limit), `GET /api/studies/{study}/series/{series}/instances/{sop}/pdf`, `tomo_documents_created_total`, `document.created` SSE/webhook events, and a Zero-Browser-Storage inline PDF viewer + upload drawer.
+- **DICOM Whole-Slide Imaging Pyramid Tiles (`SM`, `1.2.840.10008.5.1.4.1.1.77.1.6`, `#67`)**:
+  - Added `src/wsi.rs` parsing multi-resolution WSI pyramid descriptors (`VOLUME` vs `THUMBNAIL`/`OVERVIEW`/`LABEL`, `downsample`, `pixel_spacing_mm`), resolving both `TILED_SPARSE` (`PlanePositionSlideSequence (0048,021A)`) and `TILED_FULL` tiles, plus a synthetic multi-level H&E Part-10 builder.
+  - Added `GET /api/studies/{study}/series/{series}/wsi/pyramid` and O(1) single-tile Lance Blob V2 rendering via `GET /api/studies/{study}/series/{series}/wsi/tiles/{level}/{col}/{row}` (`204 No Content` on missing sparse tiles, `tomo_wsi_tiles_served_total`), excluding `SM` from 3D CT/MR `is_volumetric` classification.
+  - Added interactive pan/zoom `WsiViewerPanel` Deep-Zoom tile viewer with level switcher (`L0`..`LN`), drag-to-pan, wheel/button zoom, and revocable `ObjectURL` tile caching (`web/src/cornerstone/WsiViewerPanel.tsx`).
+
 ## [0.28.0] - 2026-12-31
 
 ### Added
