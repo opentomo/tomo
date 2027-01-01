@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use axum::body::Body;
 use axum::extract::{Multipart, Path as AxumPath, Query, State};
-use axum::http::header::{ACCEPT, CONTENT_DISPOSITION, CONTENT_TYPE, VARY};
+use axum::http::header::{ACCEPT, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, ETAG, VARY};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Extension;
@@ -31,6 +31,7 @@ use crate::sql::{
 };
 use crate::store::{validate_cohort_tag, DicomLanceStore, IngestReport, SearchFilters};
 
+use super::etag;
 use super::fhir_ups::auto_enqueue_ups_after_ingest;
 use super::gateway::maybe_spawn_auto_prefetch;
 use super::*;
@@ -498,6 +499,7 @@ pub(super) async fn get_frames_manifest(
 
 pub(super) async fn get_series_thumbnail(
     State(state): State<AppState>,
+    headers: HeaderMap,
     AxumPath((study, series)): AxumPath<(String, String)>,
 ) -> Result<Response, ApiError> {
     let bytes = state
@@ -505,9 +507,18 @@ pub(super) async fn get_series_thumbnail(
         .get_series_thumbnail(&study, &series)
         .await?
         .ok_or_else(|| ApiError::NotFound("thumbnail not found".to_string()))?;
+    let series_ver = state.store.current_dataset_versions().await?.0.to_string();
+    let (etag_str, etag_val) =
+        etag::build_strong_etag(&[&series_ver, "series-thumb", &study, &series]);
+    if etag::matches_if_none_match(&headers, &etag_str) {
+        state.metrics.record_http_not_modified();
+        return etag::not_modified_response(etag_val, "private, max-age=300", None);
+    }
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "image/png")
+        .header(ETAG, etag_val)
+        .header(CACHE_CONTROL, "private, max-age=300")
         .body(Body::from(bytes))
         .map_err(|e| ApiError::BadRequest(e.to_string()))
 }

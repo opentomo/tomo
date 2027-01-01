@@ -378,6 +378,22 @@ impl DicomLanceStore {
         .await
     }
 
+    /// Returns the currently cached `(series_version, frames_version)` Lance MVCC versions
+    /// (`0` if a dataset has not been created yet).
+    pub async fn current_dataset_versions(&self) -> Result<(u64, u64), StoreError> {
+        let series_ver = self
+            .get_series_dataset()
+            .await?
+            .map(|ds| ds.version().version)
+            .unwrap_or(0);
+        let frames_ver = self
+            .get_frames_dataset()
+            .await?
+            .map(|ds| ds.version().version)
+            .unwrap_or(0);
+        Ok((series_ver, frames_ver))
+    }
+
     /// Opens `dicom_series.lance` at an optional Lance time-travel snapshot version.
     pub async fn open_series_dataset_at(
         &self,

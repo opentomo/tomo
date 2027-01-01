@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::header::{ACCEPT, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, RANGE, VARY};
+use axum::http::header::{
+    ACCEPT, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, ETAG, RANGE, VARY,
+};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Extension;
@@ -36,6 +38,7 @@ use crate::store::{
 };
 use crate::wado_uri::{parse_wado_uri_request, WadoUriError, WadoUriQuery, WadoUriTarget};
 
+use super::etag;
 use super::fhir_ups::auto_enqueue_ups_after_ingest;
 use super::gateway::maybe_spawn_auto_prefetch;
 use super::*;
@@ -424,10 +427,21 @@ pub(super) async fn wado_study_metadata(
             "no metadata found for study {study}"
         )));
     }
+    let frames_ver = state.store.current_dataset_versions().await?.1.to_string();
+    let origin = extract_request_origin(&headers).unwrap_or_default();
+    let (etag_str, etag_val) =
+        etag::build_strong_etag(&[&frames_ver, "wado-meta", "study", &study, &origin]);
+    if etag::matches_if_none_match(&headers, &etag_str) {
+        state.metrics.record_http_not_modified();
+        return etag::not_modified_response(etag_val, "private, no-cache", Some("Origin, Host"));
+    }
     apply_request_origin_to_bulkdata_uris(&mut meta, &headers);
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/dicom+json")
+        .header(ETAG, etag_val)
+        .header(CACHE_CONTROL, "private, no-cache")
+        .header(VARY, "Origin, Host")
         .body(Body::from(serde_json::to_vec(&meta).unwrap_or_default()))
         .map_err(|e| ApiError::BadRequest(e.to_string()))
 }
@@ -446,10 +460,21 @@ pub(super) async fn wado_series_metadata(
             "no metadata found for series {series}"
         )));
     }
+    let frames_ver = state.store.current_dataset_versions().await?.1.to_string();
+    let origin = extract_request_origin(&headers).unwrap_or_default();
+    let (etag_str, etag_val) =
+        etag::build_strong_etag(&[&frames_ver, "wado-meta", "series", &study, &series, &origin]);
+    if etag::matches_if_none_match(&headers, &etag_str) {
+        state.metrics.record_http_not_modified();
+        return etag::not_modified_response(etag_val, "private, no-cache", Some("Origin, Host"));
+    }
     apply_request_origin_to_bulkdata_uris(&mut meta, &headers);
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/dicom+json")
+        .header(ETAG, etag_val)
+        .header(CACHE_CONTROL, "private, no-cache")
+        .header(VARY, "Origin, Host")
         .body(Body::from(serde_json::to_vec(&meta).unwrap_or_default()))
         .map_err(|e| ApiError::BadRequest(e.to_string()))
 }
@@ -468,10 +493,28 @@ pub(super) async fn wado_instance_metadata(
             "no metadata found for instance {sop}"
         )));
     }
+    let frames_ver = state.store.current_dataset_versions().await?.1.to_string();
+    let origin = extract_request_origin(&headers).unwrap_or_default();
+    let (etag_str, etag_val) = etag::build_strong_etag(&[
+        &frames_ver,
+        "wado-meta",
+        "instance",
+        &study,
+        &series,
+        &sop,
+        &origin,
+    ]);
+    if etag::matches_if_none_match(&headers, &etag_str) {
+        state.metrics.record_http_not_modified();
+        return etag::not_modified_response(etag_val, "private, no-cache", Some("Origin, Host"));
+    }
     apply_request_origin_to_bulkdata_uris(&mut meta, &headers);
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "application/dicom+json")
+        .header(ETAG, etag_val)
+        .header(CACHE_CONTROL, "private, no-cache")
+        .header(VARY, "Origin, Host")
         .body(Body::from(serde_json::to_vec(&meta).unwrap_or_default()))
         .map_err(|e| ApiError::BadRequest(e.to_string()))
 }
@@ -778,6 +821,30 @@ pub(super) async fn wado_instance_frames(
         .map_err(ApiError::NotAcceptable)?;
     }
 
+    let frames_etag = if !is_byte_range {
+        let ver = dataset.version().version.to_string();
+        let (etag_str, etag_val) = etag::build_strong_etag(&[
+            &ver,
+            "wado-frames",
+            &study,
+            &series,
+            &sop,
+            &frames_str,
+            &negotiated.part_content_type,
+        ]);
+        if etag::matches_if_none_match(&headers, &etag_str) {
+            state.metrics.record_http_not_modified();
+            return etag::not_modified_response(
+                etag_val,
+                "private, max-age=300",
+                Some("Accept"),
+            );
+        }
+        Some(etag_val)
+    } else {
+        None
+    };
+
     let ct_header = format!(
         "multipart/related; type=\"{}\"; boundary=\"{WADO_BOUNDARY}\"",
         negotiated.multipart_type
@@ -849,9 +916,16 @@ pub(super) async fn wado_instance_frames(
         }
     });
 
-    Response::builder()
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, ct_header)
+        .header(VARY, "Accept");
+    if let Some(etag_val) = frames_etag {
+        builder = builder
+            .header(ETAG, etag_val)
+            .header(CACHE_CONTROL, "private, max-age=300");
+    }
+    builder
         .body(Body::from_stream(body_stream))
         .map_err(|e| ApiError::BadRequest(e.to_string()))
 }
@@ -906,10 +980,12 @@ pub(super) fn render_frame_blob(
 }
 
 async fn render_blobs_to_response(
+    state: &AppState,
     blobs: Vec<RenderedFrameBlob>,
     headers: &HeaderMap,
     query: &RenderedQuery,
     force_multipart: bool,
+    etag_scope: &[&str],
 ) -> Result<Response, ApiError> {
     let opts = parse_rendered_options(query)?;
     let negotiated = negotiate_rendered_accept(
@@ -917,6 +993,31 @@ async fn render_blobs_to_response(
         force_multipart,
     )
     .map_err(ApiError::NotAcceptable)?;
+
+    let frames_ver = state.store.current_dataset_versions().await?.1.to_string();
+    let window_key = opts
+        .window
+        .map(|w| format!("{}:{}", w.center, w.width))
+        .unwrap_or_default();
+    let viewport_key = opts
+        .viewport
+        .map(|v| format!("{}x{}", v.width, v.height))
+        .unwrap_or_default();
+    let quality_key = opts.quality.to_string();
+    let multipart_key = if negotiated.multipart { "mp" } else { "single" };
+    let mut parts: Vec<&str> = Vec::with_capacity(etag_scope.len() + 6);
+    parts.push(&frames_ver);
+    parts.extend_from_slice(etag_scope);
+    parts.push(negotiated.format.content_type());
+    parts.push(multipart_key);
+    parts.push(&window_key);
+    parts.push(&viewport_key);
+    parts.push(&quality_key);
+    let (etag_str, etag_val) = etag::build_strong_etag(&parts);
+    if etag::matches_if_none_match(headers, &etag_str) {
+        state.metrics.record_http_not_modified();
+        return etag::not_modified_response(etag_val, "private, max-age=300", Some("Accept"));
+    }
 
     let rendered_parts = tokio::task::spawn_blocking(move || -> Result<Vec<Vec<u8>>, String> {
         let mut out = Vec::with_capacity(blobs.len());
@@ -941,7 +1042,8 @@ async fn render_blobs_to_response(
         Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, ct_header)
-            .header(CACHE_CONTROL, "public, max-age=300")
+            .header(ETAG, etag_val)
+            .header(CACHE_CONTROL, "private, max-age=300")
             .header(VARY, "Accept")
             .body(Body::from(body))
             .map_err(|e| ApiError::BadRequest(e.to_string()))
@@ -950,7 +1052,8 @@ async fn render_blobs_to_response(
         Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, part_ct)
-            .header(CACHE_CONTROL, "public, max-age=300")
+            .header(ETAG, etag_val)
+            .header(CACHE_CONTROL, "private, max-age=300")
             .header(VARY, "Accept")
             .body(Body::from(payload))
             .map_err(|e| ApiError::BadRequest(e.to_string()))
@@ -967,7 +1070,15 @@ pub(super) async fn wado_series_rendered(
         .store
         .read_series_middle_frame_for_render(&study, &series)
         .await?;
-    render_blobs_to_response(vec![mid], &headers, &query, false).await
+    render_blobs_to_response(
+        &state,
+        vec![mid],
+        &headers,
+        &query,
+        false,
+        &["wado-rendered", "series", &study, &series],
+    )
+    .await
 }
 
 pub(super) async fn wado_instance_rendered(
@@ -980,7 +1091,15 @@ pub(super) async fn wado_instance_rendered(
         .store
         .read_frames_for_render(&study, &series, &sop, &[1])
         .await?;
-    render_blobs_to_response(blobs, &headers, &query, false).await
+    render_blobs_to_response(
+        &state,
+        blobs,
+        &headers,
+        &query,
+        false,
+        &["wado-rendered", "instance", &study, &series, &sop],
+    )
+    .await
 }
 
 pub(super) async fn wado_frames_rendered(
@@ -995,7 +1114,15 @@ pub(super) async fn wado_frames_rendered(
         .store
         .read_frames_for_render(&study, &series, &sop, &frame_numbers)
         .await?;
-    render_blobs_to_response(blobs, &headers, &query, force_multipart).await
+    render_blobs_to_response(
+        &state,
+        blobs,
+        &headers,
+        &query,
+        force_multipart,
+        &["wado-rendered", "frames", &study, &series, &sop, &frames_str],
+    )
+    .await
 }
 
 pub(super) async fn wado_uri_retrieve(
@@ -1073,6 +1200,37 @@ pub(super) async fn wado_uri_retrieve(
                 .into_iter()
                 .next()
                 .ok_or_else(|| ApiError::NotFound("DICOM frame not found".to_string()))?;
+            let frames_ver = state.store.current_dataset_versions().await?.1.to_string();
+            let frame_key = frame_number.to_string();
+            let window_key = options
+                .window
+                .map(|w| format!("{}:{}", w.center, w.width))
+                .unwrap_or_default();
+            let viewport_key = options
+                .viewport
+                .map(|v| format!("{}x{}", v.width, v.height))
+                .unwrap_or_default();
+            let quality_key = options.quality.to_string();
+            let (etag_str, etag_val) = etag::build_strong_etag(&[
+                &frames_ver,
+                "wado-uri",
+                &parsed.study_uid,
+                &parsed.series_uid,
+                &parsed.object_uid,
+                &frame_key,
+                format.content_type(),
+                &window_key,
+                &viewport_key,
+                &quality_key,
+            ]);
+            if etag::matches_if_none_match(&headers, &etag_str) {
+                state.metrics.record_http_not_modified();
+                return etag::not_modified_response(
+                    etag_val,
+                    "private, max-age=300",
+                    Some("Accept"),
+                );
+            }
             let payload =
                 tokio::task::spawn_blocking(move || render_frame_blob(blob, format, &options))
                     .await
@@ -1081,7 +1239,8 @@ pub(super) async fn wado_uri_retrieve(
             Response::builder()
                 .status(StatusCode::OK)
                 .header(CONTENT_TYPE, format.content_type())
-                .header(CACHE_CONTROL, "public, max-age=300")
+                .header(ETAG, etag_val)
+                .header(CACHE_CONTROL, "private, max-age=300")
                 .header(VARY, "Accept")
                 .body(Body::from(payload))
                 .map_err(|e| ApiError::BadRequest(e.to_string()))
@@ -1111,7 +1270,15 @@ pub(super) async fn wado_study_thumbnail(
         .store
         .read_study_representative_frame_for_render(&study)
         .await?;
-    render_blobs_to_response(vec![rep], &headers, &thumb_query, false).await
+    render_blobs_to_response(
+        &state,
+        vec![rep],
+        &headers,
+        &thumb_query,
+        false,
+        &["wado-thumb", "study", &study],
+    )
+    .await
 }
 
 pub(super) async fn wado_series_thumbnail(
@@ -1125,7 +1292,15 @@ pub(super) async fn wado_series_thumbnail(
         .store
         .read_series_middle_frame_for_render(&study, &series)
         .await?;
-    render_blobs_to_response(vec![mid], &headers, &thumb_query, false).await
+    render_blobs_to_response(
+        &state,
+        vec![mid],
+        &headers,
+        &thumb_query,
+        false,
+        &["wado-thumb", "series", &study, &series],
+    )
+    .await
 }
 
 pub(super) async fn wado_instance_thumbnail(
@@ -1139,5 +1314,13 @@ pub(super) async fn wado_instance_thumbnail(
         .store
         .read_frames_for_render(&study, &series, &sop, &[1])
         .await?;
-    render_blobs_to_response(blobs, &headers, &thumb_query, false).await
+    render_blobs_to_response(
+        &state,
+        blobs,
+        &headers,
+        &thumb_query,
+        false,
+        &["wado-thumb", "instance", &study, &series, &sop],
+    )
+    .await
 }
