@@ -2313,6 +2313,80 @@ export async function fetchEncapsulatedPdfBlob(
   return res.blob();
 }
 
+export interface WsiLevelInfo {
+  level_index: number;
+  sop_instance_uid: string;
+  image_type: string;
+  total_width: number;
+  total_height: number;
+  tile_width: number;
+  tile_height: number;
+  tiles_x: number;
+  tiles_y: number;
+  frame_count: number;
+  downsample: number;
+  dimension_organization_type: string;
+  pixel_spacing_mm?: [number, number] | null;
+}
+
+export interface WsiPyramidDescriptor {
+  study_instance_uid: string;
+  series_instance_uid: string;
+  base_width: number;
+  base_height: number;
+  imaged_volume_width_mm?: number | null;
+  imaged_volume_height_mm?: number | null;
+  levels: WsiLevelInfo[];
+  ancillary_images: WsiLevelInfo[];
+}
+
+export function buildWsiTileUrl(
+  studyUid: string,
+  seriesUid: string,
+  level: number,
+  col: number,
+  row: number,
+  format: 'jpeg' | 'png' = 'jpeg',
+): string {
+  return `/api/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}/wsi/tiles/${level}/${col}/${row}?format=${format}`;
+}
+
+export async function fetchWsiPyramid(
+  studyUid: string,
+  seriesUid: string,
+): Promise<WsiPyramidDescriptor> {
+  const res = await apiFetch(
+    `/api/studies/${encodeURIComponent(studyUid)}/series/${encodeURIComponent(seriesUid)}/wsi/pyramid`,
+    {
+      headers: { Accept: 'application/json' },
+    },
+  );
+  if (!res.ok) {
+    throw new Error(`Failed loading WSI pyramid (${res.status})`);
+  }
+  return (await res.json()) as WsiPyramidDescriptor;
+}
+
+export async function fetchWsiTileBlob(
+  studyUid: string,
+  seriesUid: string,
+  level: number,
+  col: number,
+  row: number,
+  format: 'jpeg' | 'png' = 'jpeg',
+): Promise<Blob | null> {
+  const res = await apiFetch(buildWsiTileUrl(studyUid, seriesUid, level, col, row, format), {
+    headers: { Accept: format === 'png' ? 'image/png' : 'image/jpeg' },
+  });
+  if (res.status === 204) {
+    return null;
+  }
+  if (!res.ok) {
+    throw new Error(`Failed fetching WSI tile ${level}/${col}/${row} (${res.status})`);
+  }
+  return res.blob();
+}
+
 export interface FhirTaskResource {
   resourceType: 'Task';
   id?: string;

@@ -1084,7 +1084,10 @@ pub fn parse_dicom_instances_with_deid(
                         && f.columns == first_f.columns
                         && f.samples_per_pixel == 1
                 });
-                let volumetric = modality != "SEG" && frames.len() >= 3 && uniform_dims;
+                let volumetric = modality != "SEG"
+                    && modality != "SM"
+                    && frames.len() >= 3
+                    && uniform_dims;
                 let mid = &frames[frames.len() / 2];
                 let thumbnail = render_thumbnail_png(mid)?;
 

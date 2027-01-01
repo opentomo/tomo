@@ -40,3 +40,4 @@ pub mod stow_client;
 pub mod ups;
 pub mod wado_uri;
 pub mod webhooks;
+pub mod wsi;

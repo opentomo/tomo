@@ -9,6 +9,7 @@ import {
   buildWadoImageId,
   buildWadoRsSeriesMetadataUrl,
   buildWadoUriInstanceUrl,
+  buildWsiTileUrl,
   bulkUpdateSeriesTags,
   cancelJob,
   compactDatasets,
@@ -47,6 +48,8 @@ import {
   fetchSeriesRtStructs,
   fetchStudyDocuments,
   fetchWebhooks,
+  fetchWsiPyramid,
+  fetchWsiTileBlob,
   type FrameDescriptor,
   getApiBaseUrl,
   getAuthHeaders,
@@ -1959,6 +1962,60 @@ describe('DICOM Lance API helpers', () => {
 
     const blob = await fetchEncapsulatedPdfBlob('1.2.3', '2.25.40', '2.25.41');
     expect(blob.size).toBe(8);
+  });
+
+  it('fetches WSI pyramid metadata and tiles (including 204 sparse tiles)', async () => {
+    expect(buildWsiTileUrl('1.2', '1.2.3', 0, 1, 2, 'png')).toBe(
+      '/api/studies/1.2/series/1.2.3/wsi/tiles/0/1/2?format=png',
+    );
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            study_instance_uid: '1.2',
+            series_instance_uid: '1.2.3',
+            base_width: 128,
+            base_height: 128,
+            levels: [
+              {
+                level_index: 0,
+                sop_instance_uid: '1.2.3.1',
+                image_type: 'VOLUME',
+                total_width: 128,
+                total_height: 128,
+                tile_width: 64,
+                tile_height: 64,
+                tiles_x: 2,
+                tiles_y: 2,
+                frame_count: 4,
+                downsample: 1,
+                dimension_organization_type: 'TILED_FULL',
+              },
+            ],
+            ancillary_images: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(new Uint8Array([0xff, 0xd8, 0xff]), {
+          status: 200,
+          headers: { 'Content-Type': 'image/jpeg' },
+        }),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const pyr = await fetchWsiPyramid('1.2', '1.2.3');
+    expect(pyr.levels).toHaveLength(1);
+    expect(pyr.base_width).toBe(128);
+
+    const tile = await fetchWsiTileBlob('1.2', '1.2.3', 0, 0, 0, 'jpeg');
+    expect(tile?.size).toBe(3);
+
+    const sparseMissing = await fetchWsiTileBlob('1.2', '1.2.3', 0, 1, 1, 'jpeg');
+    expect(sparseMissing).toBeNull();
   });
 
   it('builds Arrow IPC cohort URLs, manages saved SQL queries, and computes cohort analytics', async () => {
