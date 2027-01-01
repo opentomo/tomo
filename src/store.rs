@@ -41,6 +41,7 @@ use crate::embedding::{rrf_fuse, EmbedError, Embedder, LocalMultimodalEmbedder};
 use crate::gsps::{parse_gsps_from_dicom_json, GspsSummary};
 use crate::nifti::NiftiSliceInput;
 use crate::part10::InstanceReconstructionInput;
+use crate::rtstruct::RtStructSummary;
 use crate::schema::{
     build_frames_batch, build_series_batch, decode_cohort_tags, decode_uid_list,
     encode_cohort_tags, FrameRecord, SchemaError, SeriesRecord, EMBEDDING_DIM,
@@ -3946,6 +3947,56 @@ impl DicomLanceStore {
             a.pr_series_instance_uid
                 .cmp(&b.pr_series_instance_uid)
                 .then_with(|| a.pr_sop_instance_uid.cmp(&b.pr_sop_instance_uid))
+        });
+        Ok(out)
+    }
+
+    pub async fn get_series_rtstructs(
+        &self,
+        study_uid: &str,
+        referenced_series_uid: &str,
+    ) -> Result<Vec<RtStructSummary>, StoreError> {
+        let safe_study = validate_sql_literal(study_uid, "study_instance_uid")?;
+        let safe_ref_series = validate_sql_literal(referenced_series_uid, "series_instance_uid")?;
+
+        let Some(series_ds) = self.get_series_dataset().await? else {
+            return Ok(Vec::new());
+        };
+
+        let mut s_scan = series_ds.scan();
+        s_scan.project(&["series_instance_uid", "sr_text"])?;
+        s_scan.filter(&format!(
+            "study_instance_uid = '{safe_study}' AND modality = 'RTSTRUCT'"
+        ))?;
+        let s_batches: Vec<RecordBatch> = s_scan.try_into_stream().await?.try_collect().await?;
+
+        let mut out = Vec::new();
+        for batch in s_batches {
+            let sr_texts = batch["sr_text"].as_string::<i32>();
+            for i in 0..batch.num_rows() {
+                let raw_text = sr_texts.value(i);
+                for part in raw_text.split("\n---\n") {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(summary) = serde_json::from_str::<RtStructSummary>(trimmed) {
+                        let matches_series = summary.referenced_series_uids.is_empty()
+                            || summary
+                                .referenced_series_uids
+                                .contains(&safe_ref_series);
+                        if matches_series {
+                            out.push(summary);
+                        }
+                    }
+                }
+            }
+        }
+
+        out.sort_by(|a, b| {
+            a.rt_series_instance_uid
+                .cmp(&b.rt_series_instance_uid)
+                .then_with(|| a.rt_sop_instance_uid.cmp(&b.rt_sop_instance_uid))
         });
         Ok(out)
     }

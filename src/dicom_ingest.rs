@@ -10,6 +10,9 @@ use dicom_pixeldata::{PixelDecoder, PixelRepresentation};
 
 use crate::deid::DeidConfig;
 use crate::gsps::{parse_gsps_from_dicom_json, GSPS_SOP_CLASS_UID};
+use crate::rtstruct::{
+    extract_rtstruct_referenced_series_uids, parse_rtstruct_from_dicom_object, RTSTRUCT_SOP_CLASS_UID,
+};
 use crate::schema::{FrameRecord, SeriesRecord};
 use crate::seg::{extract_seg_summary_text, unpack_bitpacked_frames, SEGMENTATION_STORAGE_UID};
 
@@ -473,6 +476,7 @@ fn extract_referenced_series_uids(ds: &InMemDicomObject) -> Vec<String> {
             }
         }
     }
+    set.extend(extract_rtstruct_referenced_series_uids(ds));
     set.into_iter().collect()
 }
 
@@ -708,6 +712,7 @@ fn parse_single_dicom(bytes: &[u8], deid: Option<&DeidConfig>) -> Result<ParsedI
 
     let is_seg = modality == "SEG" || sop_class_uid == SEGMENTATION_STORAGE_UID;
     let is_pr = modality == "PR" || sop_class_uid == GSPS_SOP_CLASS_UID;
+    let is_rtstruct = modality == "RTSTRUCT" || sop_class_uid == RTSTRUCT_SOP_CLASS_UID;
 
     let sr_text = if modality == "SR" || ds.element_opt(tags::CONTENT_SEQUENCE).ok().flatten().is_some()
     {
@@ -730,6 +735,18 @@ fn parse_single_dicom(bytes: &[u8], deid: Option<&DeidConfig>) -> Result<ParsedI
             }
         } else {
             hdr
+        }
+    } else if is_rtstruct {
+        if let Some(summary) = parse_rtstruct_from_dicom_object(
+            ds,
+            &study_uid,
+            &series_uid,
+            &sop_uid,
+            &series_description,
+        ) {
+            serde_json::to_string(&summary)?
+        } else {
+            build_header_json(&file_obj, EXPLICIT_VR_LITTLE_ENDIAN_UID, None, false)?
         }
     } else {
         String::new()

@@ -56,6 +56,7 @@ use crate::fhir::{
     FHIR_JSON_CONTENT_TYPE,
 };
 use crate::gsps::{build_gsps_part10, CreateGspsRequest};
+use crate::rtstruct::{build_rtstruct_part10, CreateRtStructRequest};
 use crate::inference::{
     available_models, execute_inference, mask_u8_to_decoded_nifti, InferenceConfig,
     InferenceError, InferenceRequest, MODEL_RADIOMICS_QC,
@@ -1009,6 +1010,10 @@ pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> 
         .route(
             "/api/studies/{study}/series/{series}/presentation-states",
             get(get_series_presentation_states).post(create_series_presentation_state),
+        )
+        .route(
+            "/api/studies/{study}/series/{series}/rtstructs",
+            get(get_series_rtstructs).post(create_series_rtstruct),
         )
         .route(
             "/api/studies/{study}/series/{series}/secondary-capture",
@@ -4431,6 +4436,109 @@ async fn create_series_presentation_state(
         Json(serde_json::json!({
             "pr_series_instance_uid": generated.series_instance_uid,
             "pr_sop_instance_uid": generated.sop_instance_uid,
+            "summary": generated.summary,
+            "ingested_instances": report.series_ingested,
+        })),
+    )
+        .into_response())
+}
+
+async fn get_series_rtstructs(
+    State(state): State<AppState>,
+    AxumPath((study, series)): AxumPath<(String, String)>,
+) -> Result<impl IntoResponse, ApiError> {
+    let rtstructs = state.store.get_series_rtstructs(&study, &series).await?;
+    Ok(Json(serde_json::json!({
+        "study_instance_uid": study,
+        "referenced_series_instance_uid": series,
+        "rtstructs": rtstructs,
+    })))
+}
+
+async fn create_series_rtstruct(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath((study, series)): AxumPath<(String, String)>,
+    Json(req): Json<CreateRtStructRequest>,
+) -> Result<Response, ApiError> {
+    let parent = state
+        .store
+        .get_series_summary(&study, &series)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("series not found: {study}/{series}")))?;
+
+    let frames = state
+        .store
+        .get_series_frame_descriptors(&study, &series)
+        .await?;
+
+    let inferred_for_uid = if req.frame_of_reference_uid.is_none() {
+        state
+            .store
+            .get_series_wado_metadata(&study, &series)
+            .await
+            .ok()
+            .and_then(|list| {
+                list.into_iter().find_map(|obj| {
+                    obj.get("00200052")
+                        .and_then(|e| e.get("Value"))
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|s| s.as_str())
+                        .map(str::to_string)
+                })
+            })
+    } else {
+        None
+    };
+
+    let deid = effective_deid(&state.config.deid, req.deidentify);
+    let generated = build_rtstruct_part10(&parent, &frames, inferred_for_uid.as_deref(), &req)
+        .map_err(ApiError::BadRequest)?;
+    let raw_bytes = Bytes::from(generated.dcm_bytes.clone());
+    let parsed = tokio::task::spawn_blocking(move || {
+        parse_dicom_instances_with_deid(&[raw_bytes], deid.as_ref())
+    })
+    .await
+    .map_err(|e| ApiError::BadRequest(e.to_string()))??;
+
+    let report = state.store.ingest(&parsed).await?;
+    state.store.invalidate_cache().await;
+    state
+        .metrics
+        .record_ingest(report.series_ingested, report.frames_ingested);
+    state.metrics.record_rtstruct_created();
+    state.audit.record(
+        "rtstruct_created",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "study_instance_uid": generated.study_instance_uid,
+            "referenced_series_uid": series,
+            "rt_series_instance_uid": generated.series_instance_uid,
+            "rt_sop_instance_uid": generated.sop_instance_uid,
+            "label": generated.summary.structure_set_label,
+            "roi_count": generated.summary.rois.len(),
+        }),
+    );
+    emit_domain_event(
+        &state,
+        "rtstruct.created",
+        serde_json::json!({
+            "study_instance_uid": generated.study_instance_uid,
+            "referenced_series_uid": series,
+            "rt_series_instance_uid": generated.series_instance_uid,
+            "rt_sop_instance_uid": generated.sop_instance_uid,
+            "label": generated.summary.structure_set_label,
+            "roi_count": generated.summary.rois.len(),
+        }),
+    );
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "rt_series_instance_uid": generated.series_instance_uid,
+            "rt_sop_instance_uid": generated.sop_instance_uid,
             "summary": generated.summary,
             "ingested_instances": report.series_ingested,
         })),

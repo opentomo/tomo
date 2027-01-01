@@ -604,6 +604,14 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/studies/{study}/series/{series}/rtstructs",
+        json!({
+            "get": op("List paired DICOM RT Structure Sets (RTSTRUCT) and 3D ROI contours for a series", "read", &["Studies"], None),
+            "post": op("Create and ingest a DICOM RT Structure Set (RTSTRUCT) Part-10 object with 3D ROI contours", "annotate", &["Studies"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/studies/{study}/series/{series}/secondary-capture",
         json!({
             "post": op("Render and ingest a DICOM Secondary Capture (SC) Part-10 RGB image with optional burned-in overlays", "annotate", &["Studies"], None)
