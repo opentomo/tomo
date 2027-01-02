@@ -82,7 +82,7 @@ Tomo provides a pure-Rust asynchronous DICOM Upper Layer (`PS3.8`), `DIMSE-C` (`
 
 ### 3.2 Storage SOP Classes (`DEFAULT_C_GET_STORAGE_SOP_CLASSES`)
 
-Tomo accepts Storage SOP Classes as an SCP via `C-STORE` and proposes the following 28 clinical and AI Storage SOP Classes during `C-GET` (`DEFAULT_C_GET_STORAGE_SOP_CLASSES`):
+Tomo accepts Storage SOP Classes as an SCP via `C-STORE` and proposes the following 30 clinical and AI Storage SOP Classes during `C-GET` (`DEFAULT_C_GET_STORAGE_SOP_CLASSES`):
 
 | # | SOP Class Name | SOP Class UID |
 | --- | --- | --- |
@@ -110,10 +110,12 @@ Tomo accepts Storage SOP Classes as an SCP via `C-STORE` and proposes the follow
 | 22 | Enhanced SR Storage | `1.2.840.10008.5.1.4.1.1.88.22` |
 | 23 | Comprehensive SR Storage | `1.2.840.10008.5.1.4.1.1.88.33` |
 | 24 | Comprehensive 3D SR Storage | `1.2.840.10008.5.1.4.1.1.88.34` |
-| 25 | RT Structure Set Storage | `1.2.840.10008.5.1.4.1.1.481.3` |
-| 26 | RT Dose Storage | `1.2.840.10008.5.1.4.1.1.481.2` |
-| 27 | RT Plan Storage | `1.2.840.10008.5.1.4.1.1.481.5` |
-| 28 | VL Whole Slide Microscopy Image Storage | `1.2.840.10008.5.1.4.1.1.77.1.6` |
+| 25 | Key Object Selection Document Storage | `1.2.840.10008.5.1.4.1.1.88.59` |
+| 26 | Encapsulated PDF Storage | `1.2.840.10008.5.1.4.1.1.104.1` |
+| 27 | RT Structure Set Storage | `1.2.840.10008.5.1.4.1.1.481.3` |
+| 28 | RT Dose Storage | `1.2.840.10008.5.1.4.1.1.481.2` |
+| 29 | RT Plan Storage | `1.2.840.10008.5.1.4.1.1.481.5` |
+| 30 | VL Whole Slide Microscopy Image Storage | `1.2.840.10008.5.1.4.1.1.77.1.6` |
 
 ---
 
