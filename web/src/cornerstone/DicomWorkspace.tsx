@@ -67,7 +67,12 @@ import {
   computeIntensityHistogram,
   type IntensityHistogramResult,
 } from './histogram';
-import { initCornerstoneOnce, prepareSeriesImageIds, type ToolMode } from './init';
+import {
+  initCornerstoneOnce,
+  prepareSeriesImageIds,
+  purgeCornerstoneMemory,
+  type ToolMode,
+} from './init';
 import {
   collectMeasurementsForSeries,
   type SerializedMeasurement,
@@ -990,6 +995,12 @@ export function DicomWorkspace({
       viewportIdsRef.current = [];
     };
   }, [series?.series_instance_uid, viewMode, activeCompareSeriesUid, engineId, toolGroupId]);
+
+  useEffect(() => {
+    return () => {
+      purgeCornerstoneMemory();
+    };
+  }, []);
 
   useEffect(() => {
     applyActiveTool(toolGroupId, toolMode, viewMode);

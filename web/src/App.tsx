@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   apiFetch,
   ApiForbiddenError,
@@ -21,8 +21,6 @@ import {
   type StoreStats,
   type StudySummary,
 } from './api/client';
-import { DicomWorkspace } from './cornerstone/DicomWorkspace';
-import { purgeCornerstoneMemory } from './cornerstone/init';
 import { INITIAL_CATALOG_STATUS, resolveStatusAfterRefresh } from './statusMessage';
 import {
   formatDicomDateIso,
@@ -49,6 +47,12 @@ import { RouteStudyModal, type RouteStudyModalHandle } from './components/RouteS
 import { SecondaryCaptureModal, type SecondaryCaptureModalHandle } from './components/SecondaryCaptureModal';
 import { ShortcutsModal, type ShortcutsModalHandle } from './components/ShortcutsModal';
 import { UploadModal, type UploadModalHandle } from './components/UploadModal';
+
+const LazyDicomWorkspace = lazy(() =>
+  import('./cornerstone/DicomWorkspace').then((mod) => ({
+    default: mod.DicomWorkspace,
+  })),
+);
 
 const MODALITY_FILTERS = ['ALL', 'CT', 'MR', 'SR', 'SEG'];
 const SEARCH_MODES: { id: SearchMode; label: string }[] = [
@@ -233,9 +237,6 @@ export function App() {
     void refreshData('', 'ALL', 'hybrid', {}).catch((err) => {
       handleApiError(err, 'Failed to load catalog');
     });
-    return () => {
-      purgeCornerstoneMemory();
-    };
   }, [refreshData, handleApiError]);
 
   useEffect(() => {
@@ -1466,25 +1467,48 @@ export function App() {
         </aside>
 
         <main className="viewer-main" aria-label="DICOM Viewport">
-          <DicomWorkspace
-            series={selectedSeries}
-            siblingSeries={selectedStudy?.series ?? []}
-            allImagingSeries={allImagingSeries}
-            availableTags={stats?.available_tags ?? []}
-            onSelectSeries={setSelectedSeries}
-            onNavigateToSlice={handleNavigateToSlice}
-            requestedSliceIndex={pendingSliceIndex}
-            onConsumedRequestedSlice={() => setPendingSliceIndex(null)}
-            requestedCompareSeriesUid={pendingCompareSeriesUid}
-            onConsumedRequestedCompare={() => setPendingCompareSeriesUid(null)}
-            deidentifyEnabled={Boolean(stats?.deidentify_enabled)}
-            canAnnotate={canAnnotate}
-            onCatalogUpdated={() =>
-              refreshData(query, modality, searchMode, currentFacetFilters(), {
-                preserveStatus: true,
-              })
-            }
-          />
+          {selectedSeries ? (
+            <Suspense
+              fallback={
+                <section className="empty-stage" aria-label="Loading Viewer">
+                  <div>
+                    <h2>Loading DICOM Workstation…</h2>
+                    <p>Initializing Cornerstone3D viewport and image codecs.</p>
+                  </div>
+                </section>
+              }
+            >
+              <LazyDicomWorkspace
+                series={selectedSeries}
+                siblingSeries={selectedStudy?.series ?? []}
+                allImagingSeries={allImagingSeries}
+                availableTags={stats?.available_tags ?? []}
+                onSelectSeries={setSelectedSeries}
+                onNavigateToSlice={handleNavigateToSlice}
+                requestedSliceIndex={pendingSliceIndex}
+                onConsumedRequestedSlice={() => setPendingSliceIndex(null)}
+                requestedCompareSeriesUid={pendingCompareSeriesUid}
+                onConsumedRequestedCompare={() => setPendingCompareSeriesUid(null)}
+                deidentifyEnabled={Boolean(stats?.deidentify_enabled)}
+                canAnnotate={canAnnotate}
+                onCatalogUpdated={() =>
+                  refreshData(query, modality, searchMode, currentFacetFilters(), {
+                    preserveStatus: true,
+                  })
+                }
+              />
+            </Suspense>
+          ) : (
+            <section className="empty-stage" aria-label="Empty Viewer">
+              <div>
+                <h2>No DICOM Series Selected</h2>
+                <p>
+                  Click <strong>Seed 3D Phantoms</strong> or upload Part-10 <code>.dcm</code> files to
+                  populate Lance v2.2 datasets and launch the Cornerstone3D viewer.
+                </p>
+              </div>
+            </section>
+          )}
         </main>
       </div>
 
