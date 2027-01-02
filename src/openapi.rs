@@ -901,6 +901,11 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/dicomweb/studies/{study}/rendered",
+        json!({ "get": op("PS3.18 WADO-RS server-side rendered study preview (PNG/JPEG)", "read", &["DICOMweb"], None) }),
+    );
+    add_path(
+        &mut paths,
         "/dicomweb/studies/{study}/thumbnail",
         json!({ "get": op("PS3.18 WADO-RS study thumbnail preview (PNG/JPEG, default 128x128)", "read", &["DICOMweb"], None) }),
     );
@@ -947,7 +952,7 @@ pub fn build_openapi_spec() -> Value {
     add_path(
         &mut paths,
         "/dicomweb/studies/{study}/series/{series}/instances/{sop}/bulkdata/{tag}",
-        json!({ "get": op("PS3.18 WADO-RS instance bulkdata retrieve (supports pixel data tag 7FE00010)", "read", &["DICOMweb"], None) }),
+        json!({ "get": op("PS3.18 WADO-RS instance bulkdata retrieve (pixel data 7FE00010, EncapsulatedDocument 00420011, HTTP Range 206/416, ETag/304)", "read", &["DICOMweb"], None) }),
     );
     add_path(
         &mut paths,
@@ -983,6 +988,11 @@ pub fn build_openapi_spec() -> Value {
         &mut paths,
         "/dicomweb/studies/{study}/series/{series}/instances/{sop}/frames/{frames}/rendered",
         json!({ "get": op("PS3.18 WADO-RS server-side rendered frame preview (PNG/JPEG)", "read", &["DICOMweb"], None) }),
+    );
+    add_path(
+        &mut paths,
+        "/dicomweb/studies/{study}/series/{series}/instances/{sop}/frames/{frames}/thumbnail",
+        json!({ "get": op("PS3.18 WADO-RS frame thumbnail preview (PNG/JPEG, default 128x128, multipart for multiple frames)", "read", &["DICOMweb"], None) }),
     );
     add_path(
         &mut paths,

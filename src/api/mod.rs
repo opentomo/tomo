@@ -1091,6 +1091,10 @@ pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> 
             get(dicomweb::wado_study_metadata),
         )
         .route(
+            "/dicomweb/studies/{study}/rendered",
+            get(dicomweb::wado_study_rendered),
+        )
+        .route(
             "/dicomweb/studies/{study}/thumbnail",
             get(dicomweb::wado_study_thumbnail),
         )
@@ -1151,6 +1155,10 @@ pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> 
         .route(
             "/dicomweb/studies/{study}/series/{series}/instances/{sop}/frames/{frames}/rendered",
             get(dicomweb::wado_frames_rendered),
+        )
+        .route(
+            "/dicomweb/studies/{study}/series/{series}/instances/{sop}/frames/{frames}/thumbnail",
+            get(dicomweb::wado_frames_thumbnail),
         )
         .route("/fhir/metadata", get(fhir_ups::fhir_metadata))
         .route("/fhir/Patient", get(fhir_ups::fhir_search_patients))
