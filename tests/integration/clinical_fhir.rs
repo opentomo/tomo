@@ -2283,3 +2283,325 @@ async fn test_fhir_document_reference_pdf_kos_and_diagnostic_report_filtering() 
 
     server.abort();
 }
+
+#[tokio::test]
+async fn test_fhir_patient_search_read_and_everything_operation() {
+    use dicom_core::{DataElement, PrimitiveValue, VR};
+    use dicom_dictionary_std::tags;
+    use std::io::Cursor;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DicomLanceStore::new(dir.path().to_path_buf()));
+
+    let phantom_dir = dir.path().join("raw_phantoms");
+    let phantom_paths = generate_phantom_dicom_files(&phantom_dir).unwrap();
+    let mut raw_bytes: Vec<bytes::Bytes> = Vec::with_capacity(phantom_paths.len());
+    for path in phantom_paths {
+        let orig = std::fs::read(&path).unwrap();
+        let mut obj = dicom_object::from_reader(Cursor::new(&orig)).unwrap();
+        let pid = obj
+            .element_opt(tags::PATIENT_ID)
+            .ok()
+            .flatten()
+            .and_then(|e| e.to_str().ok())
+            .map(|s| s.trim().trim_end_matches('\0').to_string())
+            .unwrap_or_default();
+        if pid == "PAT-ONC-001" {
+            obj.put_element(DataElement::new(
+                tags::PATIENT_BIRTH_DATE,
+                VR::DA,
+                PrimitiveValue::from("19780415"),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PATIENT_SEX,
+                VR::CS,
+                PrimitiveValue::from("F"),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PATIENT_NAME,
+                VR::PN,
+                PrimitiveValue::from("Rivera^Elena^M^Dr."),
+            ));
+            obj.put_element(DataElement::new(
+                tags::STUDY_DATE,
+                VR::DA,
+                PrimitiveValue::from("20261115"),
+            ));
+        } else if pid == "PAT-NEURO-002" {
+            obj.put_element(DataElement::new(
+                tags::PATIENT_BIRTH_DATE,
+                VR::DA,
+                PrimitiveValue::from("19851120"),
+            ));
+            obj.put_element(DataElement::new(
+                tags::PATIENT_SEX,
+                VR::CS,
+                PrimitiveValue::from("M"),
+            ));
+            obj.put_element(DataElement::new(
+                tags::STUDY_DATE,
+                VR::DA,
+                PrimitiveValue::from("20250601"),
+            ));
+        }
+        let mut buf = Vec::new();
+        obj.write_all(&mut buf).unwrap();
+        raw_bytes.push(bytes::Bytes::from(buf));
+    }
+
+    let parsed = tomo::dicom_ingest::parse_dicom_instances(&raw_bytes).unwrap();
+    let ct_series = parsed
+        .iter()
+        .find(|s| s.series.modality == "CT")
+        .expect("phantom CT series");
+    let ct_study_uid = ct_series.series.study_instance_uid.clone();
+    let ct_series_uid = ct_series.series.series_instance_uid.clone();
+    let ct_sop_uid = ct_series.frames[0].sop_instance_uid.clone();
+    let mr_study_uid = parsed
+        .iter()
+        .find(|s| s.series.modality == "MR")
+        .expect("phantom MR series")
+        .series
+        .study_instance_uid
+        .clone();
+    store.ingest(&parsed).await.unwrap();
+
+    let cfg = ServerConfig {
+        read_tokens: vec!["fhir-read-tok".to_string()],
+        annotate_tokens: vec!["fhir-ann-tok".to_string()],
+        admin_tokens: vec!["fhir-admin-tok".to_string()],
+        ..Default::default()
+    };
+    let app = build_router_with_config(store.clone(), None, cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let read_auth = "Bearer fhir-read-tok";
+    let ann_auth = "Bearer fhir-ann-tok";
+
+    // Create PDF, KOS, and Task on PAT-ONC-001's CT study
+    let pdf_res = client
+        .post(format!(
+            "http://{addr}/api/studies/{ct_study_uid}/series/{ct_series_uid}/documents/pdf?title=Clinical+Note"
+        ))
+        .header("Authorization", ann_auth)
+        .header("Content-Type", "application/pdf")
+        .body("%PDF-1.4\n%%EOF\n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pdf_res.status(), reqwest::StatusCode::CREATED);
+
+    let kos_res = client
+        .post(format!("http://{addr}/api/studies/{ct_study_uid}/key-objects"))
+        .header("Authorization", ann_auth)
+        .json(&serde_json::json!({
+            "title_code": "113030",
+            "description": "Patient Manifest",
+            "references": [{
+                "series_instance_uid": ct_series_uid,
+                "sop_instance_uid": ct_sop_uid,
+                "frame_numbers": [1]
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kos_res.status(), reqwest::StatusCode::CREATED);
+
+    let task_res = client
+        .post(format!("http://{addr}/fhir/Task"))
+        .header("Authorization", ann_auth)
+        .header("Content-Type", "application/fhir+json")
+        .json(&serde_json::json!({
+            "resourceType": "Task",
+            "status": "requested",
+            "priority": "urgent",
+            "code": { "text": "AI_TRIAGE" },
+            "description": "CT Lung Triage",
+            "focus": { "reference": format!("ImagingStudy/{ct_study_uid}") },
+            "for": { "identifier": { "value": "PAT-ONC-001" }, "display": "Rivera^Elena^M^Dr." }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(task_res.status(), reqwest::StatusCode::CREATED);
+    let created_task: serde_json::Value = task_res.json().await.unwrap();
+    assert_eq!(created_task["for"]["reference"], "Patient/PAT-ONC-001");
+
+    // 1. Unauthenticated request rejected with 401
+    let unauth = client
+        .get(format!("http://{addr}/fhir/Patient"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. CapabilityStatement advertises Patient + $everything
+    let cap: serde_json::Value = client
+        .get(format!("http://{addr}/fhir/metadata"))
+        .header("Authorization", read_auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pat_cap = cap["rest"][0]["resource"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["type"] == "Patient")
+        .expect("Patient capability");
+    assert_eq!(pat_cap["operation"][0]["name"], "everything");
+
+    // 3. Search returns both deduplicated patients with demographics & HumanName
+    let all_pats: serde_json::Value = client
+        .get(format!("http://{addr}/fhir/Patient"))
+        .header("Authorization", read_auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all_pats["total"], 2);
+
+    // 4. Filter by name, identifier, gender, birthdate
+    let filtered: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/fhir/Patient?name=Elena&identifier=PAT-ONC-001&gender=female&birthdate=ge1978-01-01"
+        ))
+        .header("Authorization", read_auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(filtered["total"], 1);
+    let elena = &filtered["entry"][0]["resource"];
+    assert_eq!(elena["id"], "PAT-ONC-001");
+    assert_eq!(elena["gender"], "female");
+    assert_eq!(elena["birthDate"], "1978-04-15");
+    assert_eq!(elena["name"][0]["family"], "Rivera");
+    assert_eq!(elena["name"][0]["given"], serde_json::json!(["Elena", "M"]));
+    assert_eq!(elena["name"][0]["text"], "Dr. Elena M Rivera");
+
+    // Invalid birthdate -> 400 OperationOutcome
+    let bad_bd = client
+        .get(format!("http://{addr}/fhir/Patient?birthdate=not-a-date"))
+        .header("Authorization", read_auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_bd.status(), reqwest::StatusCode::BAD_REQUEST);
+    let bad_bd_json: serde_json::Value = bad_bd.json().await.unwrap();
+    assert_eq!(bad_bd_json["resourceType"], "OperationOutcome");
+
+    // 5. Read single Patient and 404 OperationOutcome
+    let pat_res = client
+        .get(format!("http://{addr}/fhir/Patient/PAT-ONC-001"))
+        .header("Authorization", read_auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pat_res.status(), reqwest::StatusCode::OK);
+    let missing_pat = client
+        .get(format!("http://{addr}/fhir/Patient/NO-SUCH-PATIENT"))
+        .header("Authorization", read_auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_pat.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 6. Patient/$everything returns Patient first + ImagingStudy + DiagnosticReport + 2 DocumentReferences + Task
+    let everything: serde_json::Value = client
+        .get(format!("http://{addr}/fhir/Patient/PAT-ONC-001/$everything"))
+        .header("Authorization", read_auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entries = everything["entry"].as_array().unwrap();
+    assert_eq!(everything["total"], 6);
+    assert_eq!(entries[0]["resource"]["resourceType"], "Patient");
+    assert_eq!(entries[0]["resource"]["id"], "PAT-ONC-001");
+
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for entry in entries {
+        let res = &entry["resource"];
+        let rt = res["resourceType"].as_str().unwrap().to_string();
+        *counts.entry(rt.clone()).or_default() += 1;
+        if rt == "ImagingStudy" {
+            assert_ne!(res["id"], mr_study_uid);
+            assert_eq!(res["subject"]["reference"], "Patient/PAT-ONC-001");
+        } else if rt == "Task" {
+            assert_eq!(res["for"]["reference"], "Patient/PAT-ONC-001");
+        } else if rt == "DiagnosticReport" || rt == "DocumentReference" {
+            assert_eq!(res["subject"]["reference"], "Patient/PAT-ONC-001");
+        }
+    }
+    assert_eq!(counts.get("Patient"), Some(&1));
+    assert_eq!(counts.get("ImagingStudy"), Some(&1));
+    assert_eq!(counts.get("DiagnosticReport"), Some(&1));
+    assert_eq!(counts.get("DocumentReference"), Some(&2));
+    assert_eq!(counts.get("Task"), Some(&1));
+
+    // 7. Date window on $everything & invalid start -> 400
+    let windowed: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/fhir/Patient/PAT-ONC-001/$everything?start=2027-01-01"
+        ))
+        .header("Authorization", read_auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(windowed["total"], 1);
+    assert_eq!(windowed["entry"][0]["resource"]["resourceType"], "Patient");
+
+    let bad_start = client
+        .get(format!(
+            "http://{addr}/fhir/Patient/PAT-ONC-001/$everything?start=bad"
+        ))
+        .header("Authorization", read_auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_start.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 8. OpenAPI & metrics route labels
+    let spec: serde_json::Value = client
+        .get(format!("http://{addr}/api/openapi.json"))
+        .header("Authorization", read_auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(spec["paths"]["/fhir/Patient"]["get"].is_object());
+    assert!(spec["paths"]["/fhir/Patient/{id}"]["get"].is_object());
+    assert!(spec["paths"]["/fhir/Patient/{id}/$everything"]["get"].is_object());
+
+    let metrics_text = client
+        .get(format!("http://{addr}/metrics"))
+        .header("Authorization", read_auth)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_text.contains("route=\"/fhir/Patient/{id}/$everything\""));
+
+    server.abort();
+}

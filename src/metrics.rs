@@ -60,6 +60,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
         "/dicomweb/workitems" => "/dicomweb/workitems",
         "/api/workitems" => "/api/workitems",
         "/fhir/metadata" => "/fhir/metadata",
+        "/fhir/Patient" => "/fhir/Patient",
         "/fhir/ImagingStudy" => "/fhir/ImagingStudy",
         "/fhir/DiagnosticReport" => "/fhir/DiagnosticReport",
         "/fhir/DocumentReference" => "/fhir/DocumentReference",
@@ -85,6 +86,13 @@ pub fn classify_http_route(path: &str) -> &'static str {
             }
         }
         p if p.starts_with("/api/sql/saved/") => "/api/sql/saved/{id}",
+        p if p.starts_with("/fhir/Patient/") => {
+            if p.ends_with("/$everything") {
+                "/fhir/Patient/{id}/$everything"
+            } else {
+                "/fhir/Patient/{id}"
+            }
+        }
         p if p.starts_with("/fhir/ImagingStudy/") => "/fhir/ImagingStudy/{id}",
         p if p.starts_with("/fhir/DiagnosticReport/") => "/fhir/DiagnosticReport/{id}",
         p if p.starts_with("/fhir/DocumentReference/") => "/fhir/DocumentReference/{id}",

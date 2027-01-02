@@ -1153,6 +1153,12 @@ pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> 
             get(dicomweb::wado_frames_rendered),
         )
         .route("/fhir/metadata", get(fhir_ups::fhir_metadata))
+        .route("/fhir/Patient", get(fhir_ups::fhir_search_patients))
+        .route("/fhir/Patient/{id}", get(fhir_ups::fhir_get_patient))
+        .route(
+            "/fhir/Patient/{id}/$everything",
+            get(fhir_ups::fhir_patient_everything),
+        )
         .route(
             "/fhir/ImagingStudy",
             get(fhir_ups::fhir_search_imaging_studies),

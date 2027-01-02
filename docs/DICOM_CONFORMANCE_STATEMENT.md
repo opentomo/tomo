@@ -233,7 +233,7 @@ Durable per-peer egress transformations stored in `<data_dir>/peer_policies.json
 | Service | HTTP Method & Path | Notes |
 | --- | --- | --- |
 | **QIDO-RS** (Studies / Series / Instances) | `GET /dicomweb/studies`, `/dicomweb/series`, `/dicomweb/studies/{study}/series`, `/dicomweb/instances`, `/dicomweb/studies/{study}/instances`, `/dicomweb/studies/{study}/series/{series}/instances` | Tag & keyword matching, wildcards (`*`/`?`), `YYYYMMDD` date ranges, UID lists, `fuzzymatching=true`, `includefield=all\|<tag>`, `limit`/`offset` |
-| **STOW-RS** (Store) | `POST /dicomweb/studies` | `multipart/related; type="application/dicom"`; optional `?deidentify=true` |
+| **STOW-RS** (Store) | `POST /dicomweb/studies`, `POST /dicomweb/studies/{study}` | `multipart/related; type="application/dicom"`; optional `?deidentify=true`; study-scoped responses emit `ReferencedSOPSequence` (`00081199`) / `FailedSOPSequence` (`00081198`) with status codes `200`/`202`/`409`/`400` |
 | **WADO-RS** (Retrieve Part-10) | `GET /dicomweb/studies/{study}`, `.../series/{series}`, `.../instances/{sop}` | Supports transfer syntax negotiation |
 | **WADO-RS** (Metadata JSON) | `GET /dicomweb/studies/{study}/metadata`, `.../series/{series}/metadata`, `.../instances/{sop}/metadata` | Zero pixel-blob I/O; emits `BulkDataURI` for `7FE00010` |
 | **WADO-RS** (BulkData) | `GET /dicomweb/studies/{study}/series/{series}/instances/{sop}/bulkdata/{tag}` | `multipart/related` and `application/octet-stream` |
@@ -242,13 +242,23 @@ Durable per-peer egress transformations stored in `<data_dir>/peer_policies.json
 | **WADO-URI** (Legacy) | `GET /wado?requestType=WADO&studyUID=...&seriesUID=...&objectUID=...` | `application/dicom` (`transferSyntax`, `anonymize=yes`), `image/jpeg`, `image/png` |
 | **UPS-RS** (Workitems) | `GET/POST /dicomweb/workitems`, `GET /dicomweb/workitems/{uid}`, `PUT /dicomweb/workitems/{uid}/state`, `POST /dicomweb/workitems/{uid}/cancelrequest` | Enforces `TransactionUID` locking & terminal state immutability |
 
+### 7.1 HL7 FHIR R4 Bridge
+
+| Resource / Operation | HTTP Method & Path | Notes |
+| --- | --- | --- |
+| **CapabilityStatement** | `GET /fhir/metadata` | Declares `Patient`, `$everything`, `ImagingStudy`, `DiagnosticReport`, `DocumentReference`, and `Task` |
+| **Patient** | `GET /fhir/Patient`, `GET /fhir/Patient/{id}` | Deduplicated from stored DICOM studies with optional `PatientBirthDate` / `PatientSex` and `HumanName` parsing |
+| **Patient `$everything`** | `GET /fhir/Patient/{id}/$everything` | Returns `searchset` `Bundle` with `Patient`, `ImagingStudy`, `DiagnosticReport`, `DocumentReference`, and `Task` (optional `start`/`end` window) |
+| **ImagingStudy / DiagnosticReport / DocumentReference** | `GET /fhir/ImagingStudy[/{id}]`, `GET /fhir/DiagnosticReport[/{id}]`, `GET /fhir/DocumentReference[/{id}]` | Links `subject.reference` to `Patient/{id}`; `DocumentReference` exposes Encapsulated PDF (`DOC`) and KOS (`KO`) manifests |
+| **Task** | `GET/POST /fhir/Task`, `GET/PUT /fhir/Task/{id}` | Bidirectional sync with the shared `UpsWorklist` |
+
 ---
 
 ## 8. IHE Radiology Profiles
 
 | Profile | Role / Capability | Implementation |
 | --- | --- | --- |
-| **AIR** (AI Results) | Generator / Consumer | Generates & serves valid DICOM **SEG** (`1.2.840.10008.5.1.4.1.1.66.4`), **SR TID 1500** (`1.2.840.10008.5.1.4.1.1.88.33`), **GSPS** (`1.2.840.10008.5.1.4.1.1.11.1`), **SC** (`1.2.840.10008.5.1.4.1.1.7`), **RTSTRUCT** (`1.2.840.10008.5.1.4.1.1.481.3`, `GET/POST /api/studies/{study}/series/{series}/rtstructs` with 3D ROI contour overlays), **Encapsulated PDF** (`1.2.840.10008.5.1.4.1.1.104.1`, `GET /api/studies/{study}/documents`, `POST /api/studies/{study}/series/{series}/documents/pdf`, `GET .../instances/{sop}/pdf`), and **Whole-Slide Imaging (SM)** (`1.2.840.10008.5.1.4.1.1.77.1.6`, `GET /api/studies/{study}/series/{series}/wsi/pyramid`, `GET .../wsi/tiles/{level}/{col}/{row}` supporting `TILED_FULL` and `TILED_SPARSE`) referencing parent CT/MR SOPs |
+| **AIR** (AI Results) | Generator / Consumer | Generates & serves valid DICOM **SEG** (`1.2.840.10008.5.1.4.1.1.66.4`), **SR TID 1500** (`1.2.840.10008.5.1.4.1.1.88.33`), **Key Object Selection (`KO`)** (`1.2.840.10008.5.1.4.1.1.88.59`, `GET/POST /api/studies/{study}/key-objects`, `GET .../dicom`), **GSPS** (`1.2.840.10008.5.1.4.1.1.11.1`), **SC** (`1.2.840.10008.5.1.4.1.1.7`), **RTSTRUCT** (`1.2.840.10008.5.1.4.1.1.481.3`, `GET/POST /api/studies/{study}/series/{series}/rtstructs` with 3D ROI contour overlays), **Encapsulated PDF** (`1.2.840.10008.5.1.4.1.1.104.1`, `GET /api/studies/{study}/documents`, `POST /api/studies/{study}/series/{series}/documents/pdf`, `GET .../instances/{sop}/pdf`), and **Whole-Slide Imaging (SM)** (`1.2.840.10008.5.1.4.1.1.77.1.6`, `GET /api/studies/{study}/series/{series}/wsi/pyramid`, `GET .../wsi/tiles/{level}/{col}/{row}` supporting `TILED_FULL` and `TILED_SPARSE`) referencing parent CT/MR SOPs |
 | **AIW-I** (AI Workflow for Imaging) | Worklist Manager | `UPS-RS` state machine (`SCHEDULED` → `IN PROGRESS` → `COMPLETED` / `CANCELED`) with `TransactionUID` enforcement and bidirectional HL7 FHIR R4 `Task` sync (`/fhir/Task`) |
 | **SWF.b** (Scheduled Workflow) | Modality Worklist SCU | `MODALITY_WORKLIST_FIND_UID` (`1.2.840.10008.5.1.4.31`) queries via `POST /api/gateway/mwl/query` and gRPC `QueryMwl` (PS3.4 Annex K `ScheduledProcedureStepSequence` `(0040,0100)`) |
 | **ATNA-aligned** (Audit & Secure Node) | Secure Transport & Audit | BCP 195 TLS/mTLS for DIMSE, OIDC/Bearer RBAC for HTTP, append-only SHA-256 hash-chained NDJSON audit sink (`AUDIT_LOG_PATH`, `GET /api/audit`), and zero-PHI structured JSON stdout audit logs (`--audit-stdout-json`) |

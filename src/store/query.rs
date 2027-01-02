@@ -1112,4 +1112,85 @@ impl DicomLanceStore {
 
         Ok(Self::group_studies(flat))
     }
+
+    /// Scans only scalar metadata (`slice_sort_index = 0`) from `dicom_frames.lance` to collect
+    /// optional `PatientBirthDate (0010,0030)` and `PatientSex (0010,0040)` per study with zero pixel I/O.
+    pub async fn get_study_patient_demographics(
+        &self,
+        study_uids: Option<&[String]>,
+    ) -> Result<HashMap<String, (Option<String>, Option<String>)>, StoreError> {
+        let mut out: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+        if let Some(uids) = study_uids {
+            if uids.is_empty() {
+                return Ok(out);
+            }
+        }
+        let Some(dataset) = self.get_frames_dataset().await? else {
+            return Ok(out);
+        };
+        if dataset.count_rows(None).await? == 0 {
+            return Ok(out);
+        }
+
+        let mut filter = "slice_sort_index = 0".to_string();
+        if let Some(uids) = study_uids {
+            let mut quoted = Vec::with_capacity(uids.len());
+            for uid in uids {
+                let safe = validate_sql_literal(uid.trim(), "study_instance_uid")?;
+                quoted.push(format!("'{safe}'"));
+            }
+            filter.push_str(&format!(" AND study_instance_uid IN ({})", quoted.join(", ")));
+        }
+
+        let mut scanner = dataset.scan();
+        scanner.project(&["study_instance_uid", "dicom_json_header"])?;
+        scanner.filter(&filter)?;
+        scanner.prefilter(true);
+
+        let batches: Vec<RecordBatch> = scanner.try_into_stream().await?.try_collect().await?;
+        for batch in &batches {
+            let st_col = batch["study_instance_uid"].as_string::<i32>();
+            let json_col = batch["dicom_json_header"].as_string::<i32>();
+            for i in 0..batch.num_rows() {
+                if st_col.is_null(i) || json_col.is_null(i) {
+                    continue;
+                }
+                let st_uid = st_col.value(i);
+                let entry = out.entry(st_uid.to_string()).or_insert((None, None));
+                if entry.0.is_some() && entry.1.is_some() {
+                    continue;
+                }
+                let raw_json = json_col.value(i);
+                if raw_json.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+                    continue;
+                };
+                if entry.0.is_none() {
+                    entry.0 = val
+                        .get("00100030")
+                        .and_then(|t| t.get("Value"))
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+                if entry.1.is_none() {
+                    entry.1 = val
+                        .get("00100040")
+                        .and_then(|t| t.get("Value"))
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+            }
+        }
+        Ok(out)
+    }
 }

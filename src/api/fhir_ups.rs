@@ -11,9 +11,11 @@ use serde::Deserialize;
 use crate::encapsulated_pdf::EncapsulatedPdfSummary;
 use crate::fhir::{
     build_capability_statement, build_diagnostic_report, build_fhir_task, build_imaging_study,
-    build_kos_document_reference, build_pdf_document_reference, build_searchset_bundle,
-    fhir_operation_outcome, fhir_priority_to_ups, fhir_task_status_to_ups, match_fhir_date_param,
-    parse_fhir_task_create, parse_fhir_task_update, FHIR_JSON_CONTENT_TYPE,
+    build_kos_document_reference, build_patient, build_pdf_document_reference,
+    build_searchset_bundle, dicom_sex_to_fhir_gender, fhir_operation_outcome,
+    fhir_patient_logical_id, fhir_priority_to_ups, fhir_task_status_to_ups, match_fhir_date_param,
+    parse_fhir_task_create, parse_fhir_task_update, parse_dicom_pn_to_fhir_human_name,
+    FhirPatientRecord, FHIR_JSON_CONTENT_TYPE,
 };
 use crate::kos::KosSummary;
 use crate::store::{DicomLanceStore, SeriesSummary, StudySummary};
@@ -25,6 +27,24 @@ use crate::ups::{
 
 use super::dicomweb::extract_request_origin;
 use super::*;
+
+#[derive(Debug, Deserialize, Default)]
+pub(super) struct FhirPatientQuery {
+    identifier: Option<String>,
+    name: Option<String>,
+    gender: Option<String>,
+    birthdate: Option<String>,
+    _count: Option<usize>,
+    _offset: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub(super) struct FhirPatientEverythingQuery {
+    start: Option<String>,
+    end: Option<String>,
+    _count: Option<usize>,
+    _offset: Option<usize>,
+}
 
 #[derive(Debug, Deserialize, Default)]
 pub(super) struct FhirImagingStudyQuery {
@@ -120,6 +140,364 @@ pub(super) async fn fhir_metadata(State(state): State<AppState>) -> Result<Respo
         StatusCode::OK,
         build_capability_statement(env!("CARGO_PKG_VERSION")),
     )
+}
+
+async fn collect_patients(
+    state: &AppState,
+    studies: &[StudySummary],
+    study_uids_scope: Option<&[String]>,
+) -> Result<Vec<(FhirPatientRecord, Vec<usize>)>, ApiError> {
+    let mut by_pid: BTreeMap<String, (FhirPatientRecord, Vec<usize>)> = BTreeMap::new();
+    for (idx, st) in studies.iter().enumerate() {
+        let pid = st.patient_id.trim();
+        if pid.is_empty() {
+            continue;
+        }
+        let entry = by_pid.entry(pid.to_string()).or_insert_with(|| {
+            (
+                FhirPatientRecord {
+                    patient_id: pid.to_string(),
+                    patient_name: String::new(),
+                    birth_date: None,
+                    sex: None,
+                },
+                Vec::new(),
+            )
+        });
+        if entry.0.patient_name.trim().is_empty() && !st.patient_name.trim().is_empty() {
+            entry.0.patient_name = st.patient_name.trim().to_string();
+        }
+        entry.1.push(idx);
+    }
+
+    if !by_pid.is_empty() {
+        let demographics = state
+            .store
+            .get_study_patient_demographics(study_uids_scope)
+            .await?;
+        for (rec, indices) in by_pid.values_mut() {
+            for &idx in indices.iter() {
+                if rec.birth_date.is_some() && rec.sex.is_some() {
+                    break;
+                }
+                if let Some((bd, sx)) = demographics.get(&studies[idx].study_instance_uid) {
+                    if rec.birth_date.is_none() {
+                        rec.birth_date = bd.clone();
+                    }
+                    if rec.sex.is_none() {
+                        rec.sex = sx.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(by_pid.into_values().collect())
+}
+
+fn find_patient_entry(
+    patients: Vec<(FhirPatientRecord, Vec<usize>)>,
+    id: &str,
+) -> Option<(FhirPatientRecord, Vec<usize>)> {
+    let trimmed = id.trim();
+    if let Some(pos) = patients.iter().position(|(rec, _)| {
+        fhir_patient_logical_id(&rec.patient_id) == trimmed || rec.patient_id == trimmed
+    }) {
+        return Some(patients.into_iter().nth(pos).unwrap());
+    }
+    patients
+        .into_iter()
+        .find(|(rec, _)| rec.patient_id.eq_ignore_ascii_case(trimmed))
+}
+
+fn date_in_window(dicom_date: &str, start: Option<&str>, end: Option<&str>) -> bool {
+    if let Some(s) = start {
+        if !match_fhir_date_param(dicom_date, &format!("ge{s}")).unwrap_or(false) {
+            return false;
+        }
+    }
+    if let Some(e) = end {
+        if !match_fhir_date_param(dicom_date, &format!("le{e}")).unwrap_or(false) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) async fn fhir_search_patients(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FhirPatientQuery>,
+) -> Result<Response, ApiError> {
+    state.metrics.record_fhir_request();
+    let birthdate_filter = query
+        .birthdate
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(bd_param) = birthdate_filter {
+        if let Err(msg) = match_fhir_date_param("20260101", bd_param) {
+            return fhir_json_response(
+                StatusCode::BAD_REQUEST,
+                fhir_operation_outcome("error", "invalid", &msg),
+            );
+        }
+    }
+
+    let base_url = extract_request_origin(&headers).unwrap_or_default();
+    let rows = state.store.query_series_rows(None, None, None).await?;
+    let mut studies = DicomLanceStore::group_studies(rows);
+    studies.sort_by(|a, b| a.study_instance_uid.cmp(&b.study_instance_uid));
+
+    let patients = collect_patients(&state, &studies, None).await?;
+
+    let ident_filter = query
+        .identifier
+        .as_deref()
+        .map(token_value)
+        .filter(|s| !s.is_empty());
+    let name_filter = query
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let gender_raw = query
+        .gender
+        .as_deref()
+        .map(token_value)
+        .filter(|s| !s.is_empty());
+    let gender_filter = gender_raw.map(dicom_sex_to_fhir_gender);
+
+    let mut matched = Vec::new();
+    for (rec, _) in patients {
+        let logical_id = fhir_patient_logical_id(&rec.patient_id);
+        if let Some(ident) = ident_filter {
+            if !rec.patient_id.eq_ignore_ascii_case(ident)
+                && !logical_id.eq_ignore_ascii_case(ident)
+            {
+                continue;
+            }
+        }
+        if let Some(name_q) = name_filter.as_deref() {
+            let raw_matches = rec.patient_name.to_ascii_lowercase().contains(name_q);
+            let formatted_matches = parse_dicom_pn_to_fhir_human_name(&rec.patient_name)
+                .and_then(|hn| hn.get("text").and_then(serde_json::Value::as_str).map(str::to_ascii_lowercase))
+                .is_some_and(|t| t.contains(name_q));
+            if !raw_matches && !formatted_matches {
+                continue;
+            }
+        }
+        if let Some(expected_opt) = gender_filter {
+            let Some(expected) = expected_opt else {
+                continue;
+            };
+            if rec.sex.as_deref().and_then(dicom_sex_to_fhir_gender) != Some(expected) {
+                continue;
+            }
+        }
+        if let Some(bd_param) = birthdate_filter {
+            let bd_raw = rec.birth_date.as_deref().unwrap_or("");
+            if !match_fhir_date_param(bd_raw, bd_param).unwrap_or(false) {
+                continue;
+            }
+        }
+        let full_url = if base_url.is_empty() {
+            format!("/fhir/Patient/{logical_id}")
+        } else {
+            format!("{base_url}/fhir/Patient/{logical_id}")
+        };
+        matched.push((full_url, build_patient(&rec)));
+    }
+
+    let total = matched.len();
+    let offset = query._offset.unwrap_or(0).min(total);
+    let count = query._count.unwrap_or(50).clamp(1, 200);
+    let paged = matched.into_iter().skip(offset).take(count).collect();
+    fhir_json_response(StatusCode::OK, build_searchset_bundle(paged, total))
+}
+
+pub(super) async fn fhir_get_patient(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    state.metrics.record_fhir_request();
+    let rows = state.store.query_series_rows(None, None, None).await?;
+    let mut studies = DicomLanceStore::group_studies(rows);
+    studies.sort_by(|a, b| a.study_instance_uid.cmp(&b.study_instance_uid));
+
+    let matched_uids: Vec<String> = studies
+        .iter()
+        .filter(|s| {
+            let pid = s.patient_id.trim();
+            !pid.is_empty()
+                && (fhir_patient_logical_id(pid) == id.trim()
+                    || pid.eq_ignore_ascii_case(id.trim()))
+        })
+        .map(|s| s.study_instance_uid.clone())
+        .collect();
+    if matched_uids.is_empty() {
+        return fhir_json_response(
+            StatusCode::NOT_FOUND,
+            fhir_operation_outcome("error", "not-found", &format!("Patient/{id} not found")),
+        );
+    }
+    let patients = collect_patients(&state, &studies, Some(&matched_uids)).await?;
+    let Some((rec, _)) = find_patient_entry(patients, &id) else {
+        return fhir_json_response(
+            StatusCode::NOT_FOUND,
+            fhir_operation_outcome("error", "not-found", &format!("Patient/{id} not found")),
+        );
+    };
+    fhir_json_response(StatusCode::OK, build_patient(&rec))
+}
+
+pub(super) async fn fhir_patient_everything(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<FhirPatientEverythingQuery>,
+) -> Result<Response, ApiError> {
+    state.metrics.record_fhir_request();
+    let start_filter = query
+        .start
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let end_filter = query
+        .end
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(s) = start_filter {
+        if let Err(msg) = match_fhir_date_param("20260101", &format!("ge{s}")) {
+            return fhir_json_response(
+                StatusCode::BAD_REQUEST,
+                fhir_operation_outcome("error", "invalid", &msg),
+            );
+        }
+    }
+    if let Some(e) = end_filter {
+        if let Err(msg) = match_fhir_date_param("20260101", &format!("le{e}")) {
+            return fhir_json_response(
+                StatusCode::BAD_REQUEST,
+                fhir_operation_outcome("error", "invalid", &msg),
+            );
+        }
+    }
+
+    let base_url = extract_request_origin(&headers).unwrap_or_default();
+    let rows = state.store.query_series_rows(None, None, None).await?;
+    let mut studies = DicomLanceStore::group_studies(rows);
+    studies.sort_by(|a, b| a.study_instance_uid.cmp(&b.study_instance_uid));
+
+    let matched_uids: Vec<String> = studies
+        .iter()
+        .filter(|s| {
+            let pid = s.patient_id.trim();
+            !pid.is_empty()
+                && (fhir_patient_logical_id(pid) == id.trim()
+                    || pid.eq_ignore_ascii_case(id.trim()))
+        })
+        .map(|s| s.study_instance_uid.clone())
+        .collect();
+    if matched_uids.is_empty() {
+        return fhir_json_response(
+            StatusCode::NOT_FOUND,
+            fhir_operation_outcome("error", "not-found", &format!("Patient/{id} not found")),
+        );
+    }
+
+    let patients = collect_patients(&state, &studies, Some(&matched_uids)).await?;
+    let Some((rec, study_indices)) = find_patient_entry(patients, &id) else {
+        return fhir_json_response(
+            StatusCode::NOT_FOUND,
+            fhir_operation_outcome("error", "not-found", &format!("Patient/{id} not found")),
+        );
+    };
+
+    let logical_id = fhir_patient_logical_id(&rec.patient_id);
+    let make_url = |rel: String| {
+        if base_url.is_empty() {
+            rel
+        } else {
+            format!("{base_url}{rel}")
+        }
+    };
+
+    let mut entries: Vec<(String, serde_json::Value)> = Vec::new();
+    entries.push((make_url(format!("/fhir/Patient/{logical_id}")), build_patient(&rec)));
+
+    let all_patient_study_uids: HashSet<String> = study_indices
+        .iter()
+        .map(|&idx| studies[idx].study_instance_uid.clone())
+        .collect();
+    let mut matched_study_uids: HashSet<String> = HashSet::new();
+
+    for idx in study_indices {
+        let st = &studies[idx];
+        if !date_in_window(&st.study_date, start_filter, end_filter) {
+            continue;
+        }
+        matched_study_uids.insert(st.study_instance_uid.clone());
+        entries.push((
+            make_url(format!("/fhir/ImagingStudy/{}", st.study_instance_uid)),
+            build_imaging_study(st, &base_url),
+        ));
+        for ser in &st.series {
+            if is_fhir_diagnostic_report_series(ser) {
+                entries.push((
+                    make_url(format!("/fhir/DiagnosticReport/{}", ser.series_instance_uid)),
+                    build_diagnostic_report(st, ser),
+                ));
+            }
+        }
+        let mut docs = collect_study_documents(st);
+        docs.sort_by(|a, b| a.sop_instance_uid().cmp(b.sop_instance_uid()));
+        for doc in docs {
+            if date_in_window(doc.content_date(&st.study_date), start_filter, end_filter) {
+                entries.push((
+                    make_url(format!("/fhir/DocumentReference/{}", doc.sop_instance_uid())),
+                    doc.to_fhir_resource(st, &base_url),
+                ));
+            }
+        }
+    }
+
+    let has_date_window = start_filter.is_some() || end_filter.is_some();
+    let mut tasks: Vec<UpsWorkitem> = state
+        .worklist
+        .list(&UpsFilter::default())
+        .into_iter()
+        .filter(|item| {
+            let belongs_to_patient = item.patient_id.eq_ignore_ascii_case(&rec.patient_id)
+                || all_patient_study_uids.contains(&item.study_instance_uid);
+            if !belongs_to_patient {
+                return false;
+            }
+            if has_date_window {
+                matched_study_uids.contains(&item.study_instance_uid)
+            } else {
+                true
+            }
+        })
+        .collect();
+    tasks.sort_by(|a, b| a.workitem_uid.cmp(&b.workitem_uid));
+    let mut seen_tasks = HashSet::new();
+    for item in tasks {
+        if seen_tasks.insert(item.workitem_uid.clone()) {
+            entries.push((
+                make_url(format!("/fhir/Task/{}", item.workitem_uid)),
+                build_fhir_task(&item, &base_url),
+            ));
+        }
+    }
+
+    let total = entries.len();
+    let offset = query._offset.unwrap_or(0).min(total);
+    let count = query._count.unwrap_or(100).clamp(1, 500);
+    let paged = entries.into_iter().skip(offset).take(count).collect();
+    fhir_json_response(StatusCode::OK, build_searchset_bundle(paged, total))
 }
 
 pub(super) async fn fhir_search_imaging_studies(
