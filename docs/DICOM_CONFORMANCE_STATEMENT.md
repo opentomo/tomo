@@ -234,11 +234,11 @@ Durable per-peer egress transformations stored in `<data_dir>/peer_policies.json
 | --- | --- | --- |
 | **QIDO-RS** (Studies / Series / Instances) | `GET /dicomweb/studies`, `/dicomweb/series`, `/dicomweb/studies/{study}/series`, `/dicomweb/instances`, `/dicomweb/studies/{study}/instances`, `/dicomweb/studies/{study}/series/{series}/instances` | Tag & keyword matching, wildcards (`*`/`?`), `YYYYMMDD` date ranges, UID lists, `fuzzymatching=true`, `includefield=all\|<tag>`, `limit`/`offset` |
 | **STOW-RS** (Store) | `POST /dicomweb/studies`, `POST /dicomweb/studies/{study}` | `multipart/related; type="application/dicom"`; optional `?deidentify=true`; study-scoped responses emit `ReferencedSOPSequence` (`00081199`) / `FailedSOPSequence` (`00081198`) with status codes `200`/`202`/`409`/`400` |
-| **WADO-RS** (Retrieve Part-10) | `GET /dicomweb/studies/{study}`, `.../series/{series}`, `.../instances/{sop}` | Supports transfer syntax negotiation |
-| **WADO-RS** (Metadata JSON) | `GET /dicomweb/studies/{study}/metadata`, `.../series/{series}/metadata`, `.../instances/{sop}/metadata` | Zero pixel-blob I/O; emits `BulkDataURI` for `7FE00010` |
-| **WADO-RS** (BulkData) | `GET /dicomweb/studies/{study}/series/{series}/instances/{sop}/bulkdata/{tag}` | `multipart/related` and `application/octet-stream` |
-| **WADO-RS** (Frames) | `GET /dicomweb/.../instances/{sop}/frames/{frames}` | Streaming, HTTP `Range`, quality-weighted `Accept` TS negotiation |
-| **WADO-RS** (Rendered & Thumbnails) | `GET /dicomweb/.../rendered`, `GET /dicomweb/.../thumbnail` | `image/png`, `image/jpeg`, `window`, `viewport`, `quality`, `MONOCHROME1` |
+| **WADO-RS** (Retrieve Part-10) | `GET /dicomweb/studies/{study}`, `.../series/{series}`, `.../instances/{sop}` | Supports transfer syntax negotiation and zero-blob-I/O `ETag` / `If-None-Match` (`304`) |
+| **WADO-RS** (Metadata JSON) | `GET /dicomweb/studies/{study}/metadata`, `.../series/{series}/metadata`, `.../instances/{sop}/metadata` | Zero pixel-blob I/O; emits `BulkDataURI` for `7FE00010` and `00420011` (`EncapsulatedDocument`) |
+| **WADO-RS** (BulkData) | `GET /dicomweb/studies/{study}/series/{series}/instances/{sop}/bulkdata/{tag}` | `7FE00010` and `00420011`; `multipart/related`, `application/octet-stream`, `application/pdf`, HTTP `Range` (`206`/`416`), and `ETag` / `If-None-Match` (`304`) |
+| **WADO-RS** (Frames) | `GET /dicomweb/.../instances/{sop}/frames/{frames}` | Streaming, HTTP `Range`, quality-weighted `Accept` TS negotiation, and `ETag` / `If-None-Match` (`304`) |
+| **WADO-RS** (Rendered & Thumbnails) | `GET /dicomweb/studies/{study}/rendered`, `.../thumbnail`, `.../series/{series}/rendered`, `.../thumbnail`, `.../instances/{sop}/rendered`, `.../thumbnail`, `.../frames/{frames}/rendered`, `.../thumbnail` | `image/png`, `image/jpeg`, `window`, `viewport`, `quality`, `MONOCHROME1`, `multipart/related` for multi-frame, and `ETag` / `If-None-Match` (`304`) |
 | **WADO-URI** (Legacy) | `GET /wado?requestType=WADO&studyUID=...&seriesUID=...&objectUID=...` | `application/dicom` (`transferSyntax`, `anonymize=yes`), `image/jpeg`, `image/png` |
 | **UPS-RS** (Workitems) | `GET/POST /dicomweb/workitems`, `GET /dicomweb/workitems/{uid}`, `PUT /dicomweb/workitems/{uid}/state`, `POST /dicomweb/workitems/{uid}/cancelrequest` | Enforces `TransactionUID` locking & terminal state immutability |
 

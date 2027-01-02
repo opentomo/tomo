@@ -9,6 +9,7 @@ use futures::TryStreamExt;
 use lance::Dataset;
 use lance_core::ROW_ID;
 
+use crate::encapsulated_pdf::ENCAPSULATED_PDF_SOP_CLASS_UID;
 use crate::nifti::NiftiSliceInput;
 use crate::part10::InstanceReconstructionInput;
 
@@ -53,20 +54,40 @@ impl DicomLanceStore {
         rows: i32,
         bits_allocated: i32,
     ) {
-        if rows <= 0 {
+        if rows > 0 {
+            if let Some(obj) = val.as_object_mut() {
+                let vr = if bits_allocated > 8 { "OW" } else { "OB" };
+                obj.insert(
+                    "7FE00010".to_string(),
+                    serde_json::json!({
+                        "vr": vr,
+                        "BulkDataURI": format!(
+                            "/dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/bulkdata/7FE00010"
+                        ),
+                    }),
+                );
+            }
             return;
         }
-        if let Some(obj) = val.as_object_mut() {
-            let vr = if bits_allocated > 8 { "OW" } else { "OB" };
-            obj.insert(
-                "7FE00010".to_string(),
-                serde_json::json!({
-                    "vr": vr,
-                    "BulkDataURI": format!(
-                        "/dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/bulkdata/7FE00010"
-                    ),
-                }),
-            );
+        let sop_class = val
+            .get("00080016")
+            .and_then(|t| t.get("Value"))
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|s| s.as_str())
+            .map(str::trim);
+        if sop_class == Some(ENCAPSULATED_PDF_SOP_CLASS_UID) {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "00420011".to_string(),
+                    serde_json::json!({
+                        "vr": "OB",
+                        "BulkDataURI": format!(
+                            "/dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/bulkdata/00420011"
+                        ),
+                    }),
+                );
+            }
         }
     }
 

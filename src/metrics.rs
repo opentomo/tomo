@@ -180,14 +180,18 @@ pub fn classify_http_route(path: &str) -> &'static str {
         p if p.starts_with("/dicomweb/studies/") => {
             if p.ends_with("/rendered") && p.contains("/frames/") {
                 "/dicomweb/.../frames/{frames}/rendered"
+            } else if p.ends_with("/thumbnail") && p.contains("/frames/") {
+                "/dicomweb/.../frames/{frames}/thumbnail"
             } else if p.contains("/frames/") {
                 "/dicomweb/.../frames/{frames}"
             } else if p.contains("/bulkdata/") && p.contains("/instances/") {
                 "/dicomweb/.../instances/{sop}/bulkdata/{tag}"
             } else if p.ends_with("/rendered") && p.contains("/instances/") {
                 "/dicomweb/.../instances/{sop}/rendered"
-            } else if p.ends_with("/rendered") {
+            } else if p.ends_with("/rendered") && p.contains("/series/") {
                 "/dicomweb/.../series/{series}/rendered"
+            } else if p.ends_with("/rendered") {
+                "/dicomweb/studies/{study}/rendered"
             } else if p.ends_with("/thumbnail") && p.contains("/instances/") {
                 "/dicomweb/.../instances/{sop}/thumbnail"
             } else if p.ends_with("/thumbnail") && p.contains("/series/") {

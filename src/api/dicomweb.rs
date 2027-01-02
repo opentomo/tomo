@@ -6,7 +6,8 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::{
-    ACCEPT, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, ETAG, RANGE, VARY,
+    ACCEPT, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+    RANGE, VARY,
 };
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
@@ -20,6 +21,7 @@ use crate::codecs::{
 };
 use crate::deid::DeidConfig;
 use crate::dicom_ingest::parse_stow_instances_with_deid;
+use crate::encapsulated_pdf::ENCAPSULATED_PDF_SOP_CLASS_UID;
 use crate::metrics::{audit_ingest, AppMetrics};
 use crate::part10::{
     encode_reconstructed_part10, encode_reconstructed_part10_with_deid,
@@ -530,13 +532,15 @@ fn apply_request_origin_to_bulkdata_uris(meta: &mut [serde_json::Value], headers
         return;
     };
     for obj in meta {
-        if let Some(uri_val) = obj
-            .get_mut("7FE00010")
-            .and_then(|tag| tag.as_object_mut())
-            .and_then(|tag_obj| tag_obj.get_mut("BulkDataURI"))
-        {
-            if let Some(rel) = uri_val.as_str().filter(|s| s.starts_with('/')) {
-                *uri_val = serde_json::Value::String(format!("{origin}{rel}"));
+        for tag in ["7FE00010", "00420011"] {
+            if let Some(uri_val) = obj
+                .get_mut(tag)
+                .and_then(|entry| entry.as_object_mut())
+                .and_then(|tag_obj| tag_obj.get_mut("BulkDataURI"))
+            {
+                if let Some(rel) = uri_val.as_str().filter(|s| s.starts_with('/')) {
+                    *uri_val = serde_json::Value::String(format!("{origin}{rel}"));
+                }
             }
         }
     }
@@ -651,7 +655,7 @@ pub(super) async fn wado_instance_bulkdata(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let clean_tag = tag.trim().to_ascii_uppercase();
-    if clean_tag != "7FE00010" {
+    if clean_tag != "7FE00010" && clean_tag != "00420011" {
         return Err(ApiError::NotFound(format!(
             "bulkdata tag {clean_tag} is not available for instance {sop}"
         )));
@@ -666,23 +670,15 @@ pub(super) async fn wado_instance_bulkdata(
             "no instance found for bulkdata {sop}"
         )));
     };
-    if handle.rows <= 0 {
+    if clean_tag == "7FE00010" && handle.rows <= 0 {
         return Err(ApiError::NotFound(format!(
             "instance {sop} does not contain pixel bulkdata"
         )));
     }
-
-    let input = DicomLanceStore::read_resolved_instance(&dataset, handle).await?;
-    if input.frames.is_empty() {
+    if clean_tag == "00420011" && handle.sop_class_uid != ENCAPSULATED_PDF_SOP_CLASS_UID {
         return Err(ApiError::NotFound(format!(
-            "instance {sop} has empty pixel bulkdata"
+            "instance {sop} does not contain EncapsulatedDocument bulkdata"
         )));
-    }
-
-    let total_bytes: usize = input.frames.iter().map(Vec::len).sum();
-    let mut pixel_bytes = Vec::with_capacity(total_bytes);
-    for frame in &input.frames {
-        pixel_bytes.extend_from_slice(frame);
     }
 
     let accept_raw = headers
@@ -690,22 +686,116 @@ pub(super) async fn wado_instance_bulkdata(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let wants_raw_octet = accept_raw.contains("application/octet-stream")
-        && !accept_raw.contains("multipart/related");
-
-    let (content_type, body_bytes) = if wants_raw_octet {
-        ("application/octet-stream".to_string(), pixel_bytes)
+    let has_multipart = accept_raw.contains("multipart/related");
+    let (is_multipart, part_ct) = if clean_tag == "7FE00010" {
+        let wants_raw_octet = accept_raw.contains("application/octet-stream") && !has_multipart;
+        (!wants_raw_octet, "application/octet-stream")
+    } else if accept_raw.contains("application/pdf") && !has_multipart {
+        (false, "application/pdf")
+    } else if accept_raw.contains("application/octet-stream") && !has_multipart {
+        (false, "application/octet-stream")
+    } else if accept_raw.contains("type=\"application/octet-stream\"")
+        || accept_raw.contains("type=application/octet-stream")
+    {
+        (true, "application/octet-stream")
     } else {
-        let body = encode_multipart_related(
-            WADO_BOUNDARY,
-            &[("application/octet-stream", pixel_bytes.as_slice())],
-        );
+        (true, "application/pdf")
+    };
+
+    let has_range = headers.contains_key(RANGE);
+    let frames_ver = dataset.version().version.to_string();
+    let framing_key = if is_multipart { "mp" } else { "raw" };
+    let (etag_str, etag_val) = etag::build_strong_etag(&[
+        &frames_ver,
+        "wado-bulkdata",
+        &study,
+        &series,
+        &sop,
+        &clean_tag,
+        part_ct,
+        framing_key,
+    ]);
+    if !has_range && etag::matches_if_none_match(&headers, &etag_str) {
+        state.metrics.record_http_not_modified();
+        return etag::not_modified_response(etag_val, "private, max-age=300", Some("Accept"));
+    }
+
+    let input = DicomLanceStore::read_resolved_instance(&dataset, handle).await?;
+    if input.frames.is_empty() {
+        return Err(ApiError::NotFound(format!(
+            "instance {sop} has empty bulkdata for tag {clean_tag}"
+        )));
+    }
+
+    let raw_bytes: Vec<u8> = if clean_tag == "00420011" {
+        input.frames.into_iter().next().unwrap_or_default()
+    } else {
+        let total_bytes: usize = input.frames.iter().map(Vec::len).sum();
+        let mut buf = Vec::with_capacity(total_bytes);
+        for frame in &input.frames {
+            buf.extend_from_slice(frame);
+        }
+        buf
+    };
+    if raw_bytes.is_empty() {
+        return Err(ApiError::NotFound(format!(
+            "instance {sop} has empty bulkdata for tag {clean_tag}"
+        )));
+    }
+
+    if has_range {
+        let total_len = raw_bytes.len() as u64;
+        let Some(range) = parse_range_header(&headers).filter(|r| r.start < total_len) else {
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(CONTENT_RANGE, format!("bytes */{total_len}"))
+                .header(ACCEPT_RANGES, "bytes")
+                .header(VARY, "Accept")
+                .body(Body::empty())
+                .map_err(|e| ApiError::BadRequest(e.to_string()));
+        };
+        let start = range.start as usize;
+        let end = range.end.min(total_len) as usize;
+        let slice = &raw_bytes[start..end];
+        let content_range = format!("bytes {start}-{}/{total_len}", end - 1);
+        let (content_type, body_bytes) = if is_multipart {
+            let mut body = Vec::new();
+            let part_header = format!(
+                "--{WADO_BOUNDARY}\r\nContent-Type: {part_ct}\r\nContent-Range: {content_range}\r\nContent-Length: {}\r\n\r\n",
+                slice.len()
+            );
+            body.extend_from_slice(part_header.as_bytes());
+            body.extend_from_slice(slice);
+            body.extend_from_slice(format!("\r\n--{WADO_BOUNDARY}--\r\n").as_bytes());
+            (
+                format!("multipart/related; type=\"{part_ct}\"; boundary=\"{WADO_BOUNDARY}\""),
+                body,
+            )
+        } else {
+            (part_ct.to_string(), slice.to_vec())
+        };
+        state
+            .metrics
+            .record_wado_frames_bytes(body_bytes.len() as u64);
+        return Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(CONTENT_TYPE, content_type)
+            .header(CONTENT_RANGE, content_range)
+            .header(ACCEPT_RANGES, "bytes")
+            .header(CACHE_CONTROL, "private, max-age=300")
+            .header(VARY, "Accept")
+            .body(Body::from(body_bytes))
+            .map_err(|e| ApiError::BadRequest(e.to_string()));
+    }
+
+    let (content_type, body_bytes) = if is_multipart {
+        let body = encode_multipart_related(WADO_BOUNDARY, &[(part_ct, raw_bytes.as_slice())]);
         (
-            format!(
-                "multipart/related; type=\"application/octet-stream\"; boundary=\"{WADO_BOUNDARY}\""
-            ),
+            format!("multipart/related; type=\"{part_ct}\"; boundary=\"{WADO_BOUNDARY}\""),
             body,
         )
+    } else {
+        (part_ct.to_string(), raw_bytes)
     };
     state
         .metrics
@@ -714,6 +804,9 @@ pub(super) async fn wado_instance_bulkdata(
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, content_type)
+        .header(ETAG, etag_val)
+        .header(CACHE_CONTROL, "private, max-age=300")
+        .header(ACCEPT_RANGES, "bytes")
         .header(VARY, "Accept")
         .body(Body::from(body_bytes))
         .map_err(|e| ApiError::BadRequest(e.to_string()))
@@ -793,6 +886,22 @@ async fn wado_retrieve_instances(
         .resolve_instance_handles(&study, series.as_deref(), sop.as_deref())
         .await?;
 
+    let frames_ver = dataset.version().version.to_string();
+    let mode_key = if negotiated.multipart { "mp" } else { "single" };
+    let (etag_str, etag_val) = etag::build_strong_etag(&[
+        &frames_ver,
+        "wado-part10",
+        &study,
+        series.as_deref().unwrap_or(""),
+        sop.as_deref().unwrap_or(""),
+        &negotiated.part_content_type,
+        mode_key,
+    ]);
+    if etag::matches_if_none_match(&headers, &etag_str) {
+        state.metrics.record_http_not_modified();
+        return etag::not_modified_response(etag_val, "private, max-age=300", Some("Accept"));
+    }
+
     if !negotiated.multipart {
         let handle = handles
             .into_iter()
@@ -809,6 +918,8 @@ async fn wado_retrieve_instances(
         return Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, negotiated.part_content_type)
+            .header(ETAG, etag_val)
+            .header(CACHE_CONTROL, "private, max-age=300")
             .header(VARY, "Accept")
             .body(Body::from(part10))
             .map_err(|e| ApiError::BadRequest(e.to_string()));
@@ -870,6 +981,8 @@ async fn wado_retrieve_instances(
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, ct_header)
+        .header(ETAG, etag_val)
+        .header(CACHE_CONTROL, "private, max-age=300")
         .header(VARY, "Accept")
         .body(Body::from_stream(body_stream))
         .map_err(|e| ApiError::BadRequest(e.to_string()))
@@ -1186,6 +1299,27 @@ async fn render_blobs_to_response(
     }
 }
 
+pub(super) async fn wado_study_rendered(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<RenderedQuery>,
+    AxumPath(study): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let rep = state
+        .store
+        .read_study_representative_frame_for_render(&study)
+        .await?;
+    render_blobs_to_response(
+        &state,
+        vec![rep],
+        &headers,
+        &query,
+        false,
+        &["wado-rendered", "study", &study],
+    )
+    .await
+}
+
 pub(super) async fn wado_series_rendered(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1447,6 +1581,30 @@ pub(super) async fn wado_instance_thumbnail(
         &thumb_query,
         false,
         &["wado-thumb", "instance", &study, &series, &sop],
+    )
+    .await
+}
+
+pub(super) async fn wado_frames_thumbnail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<RenderedQuery>,
+    AxumPath((study, series, sop, frames_str)): AxumPath<(String, String, String, String)>,
+) -> Result<Response, ApiError> {
+    let frame_numbers = parse_frame_numbers(&frames_str)?;
+    let force_multipart = frame_numbers.len() > 1;
+    let thumb_query = with_default_thumbnail_viewport(query);
+    let blobs = state
+        .store
+        .read_frames_for_render(&study, &series, &sop, &frame_numbers)
+        .await?;
+    render_blobs_to_response(
+        &state,
+        blobs,
+        &headers,
+        &thumb_query,
+        force_multipart,
+        &["wado-thumb", "frames", &study, &series, &sop, &frames_str],
     )
     .await
 }

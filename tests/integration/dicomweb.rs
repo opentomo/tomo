@@ -2853,3 +2853,378 @@ async fn test_stow_rs_study_scoped_referenced_and_failed_sop_sequences() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn test_wado_rs_study_rendered_frame_thumbnail_pdf_bulkdata_range_and_part10_etag() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DicomLanceStore::new(dir.path().to_path_buf()));
+
+    let study_uid = "1.2.826.0.1.3680043.99.10";
+    let wsi_series_uid = "1.2.826.0.1.3680043.99.10.1";
+    let wsi_files = tomo::wsi::build_synthetic_wsi_pyramid_part10(
+        study_uid,
+        wsi_series_uid,
+        64,
+        &[(2, 2), (1, 1)],
+    )
+    .unwrap();
+    let raw_bytes: Vec<bytes::Bytes> = wsi_files.into_iter().map(bytes::Bytes::from).collect();
+    let parsed = tomo::dicom_ingest::parse_dicom_instances(&raw_bytes).unwrap();
+    let wsi_sop_uid = parsed[0].frames[0].sop_instance_uid.clone();
+    store.ingest(&parsed).await.unwrap();
+
+    let cfg = ServerConfig {
+        api_token: Some("wado-ext-tok".to_string()),
+        ..Default::default()
+    };
+    let app = build_router_with_config(store.clone(), None, cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let auth = "Bearer wado-ext-tok";
+
+    // Upload Encapsulated PDF to the study
+    let pdf_payload = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n";
+    let pdf_upload = client
+        .post(format!(
+            "http://{addr}/api/studies/{study_uid}/series/{wsi_series_uid}/documents/pdf?title=WADO+PDF"
+        ))
+        .header("Authorization", auth)
+        .header("Content-Type", "application/pdf")
+        .body(pdf_payload.as_slice())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pdf_upload.status(), reqwest::StatusCode::CREATED);
+    let pdf_json: serde_json::Value = pdf_upload.json().await.unwrap();
+    let pdf_series_uid = pdf_json["series_instance_uid"].as_str().unwrap().to_string();
+    let pdf_sop_uid = pdf_json["sop_instance_uid"].as_str().unwrap().to_string();
+
+    // 1. WADO-RS Study Rendered: 200 -> 304
+    let study_rendered_url = format!("http://{addr}/dicomweb/studies/{study_uid}/rendered");
+    let sr_res = client
+        .get(&study_rendered_url)
+        .header("Authorization", auth)
+        .header("Accept", "image/png")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sr_res.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        sr_res.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("image/png")
+    );
+    let sr_etag = sr_res
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("study rendered ETag")
+        .to_string();
+    let sr_body = sr_res.bytes().await.unwrap();
+    assert!(sr_body.starts_with(b"\x89PNG"));
+
+    let sr_304 = client
+        .get(&study_rendered_url)
+        .header("Authorization", auth)
+        .header("Accept", "image/png")
+        .header("If-None-Match", &sr_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sr_304.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+    // 2. WADO-RS Frame Thumbnail: single PNG (200 -> 304) and multi-frame JPEG multipart
+    let single_thumb_url = format!(
+        "http://{addr}/dicomweb/studies/{study_uid}/series/{wsi_series_uid}/instances/{wsi_sop_uid}/frames/1/thumbnail"
+    );
+    let st_res = client
+        .get(&single_thumb_url)
+        .header("Authorization", auth)
+        .header("Accept", "image/png")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(st_res.status(), reqwest::StatusCode::OK);
+    let st_etag = st_res
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("frame thumb ETag")
+        .to_string();
+    assert!(st_res.bytes().await.unwrap().starts_with(b"\x89PNG"));
+
+    let st_304 = client
+        .get(&single_thumb_url)
+        .header("Authorization", auth)
+        .header("Accept", "image/png")
+        .header("If-None-Match", &st_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(st_304.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+    let multi_thumb_url = format!(
+        "http://{addr}/dicomweb/studies/{study_uid}/series/{wsi_series_uid}/instances/{wsi_sop_uid}/frames/1,2/thumbnail"
+    );
+    let mt_res = client
+        .get(&multi_thumb_url)
+        .header("Authorization", auth)
+        .header("Accept", "multipart/related; type=\"image/jpeg\"")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mt_res.status(), reqwest::StatusCode::OK);
+    let mt_ct = mt_res
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    let mt_boundary = tomo::api::extract_boundary(&mt_ct).expect("multipart boundary");
+    let mt_parts = split_multipart_related(&mt_res.bytes().await.unwrap(), &mt_boundary);
+    assert_eq!(mt_parts.len(), 2);
+    assert!(mt_parts[0].starts_with(&[0xFF, 0xD8, 0xFF]));
+    assert!(mt_parts[1].starts_with(&[0xFF, 0xD8, 0xFF]));
+
+    // 3. EncapsulatedDocument (00420011) BulkDataURI in metadata + raw/multipart/Range/304
+    let pdf_meta: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/dicomweb/studies/{study_uid}/series/{pdf_series_uid}/instances/{pdf_sop_uid}/metadata"
+        ))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pdf_meta[0]["00420011"]["vr"], "OB");
+    let pdf_bulk_uri = pdf_meta[0]["00420011"]["BulkDataURI"]
+        .as_str()
+        .expect("00420011 BulkDataURI");
+    assert!(pdf_bulk_uri.starts_with(&format!("http://{addr}")));
+    assert!(pdf_bulk_uri.ends_with("/bulkdata/00420011"));
+
+    let pdf_raw_res = client
+        .get(pdf_bulk_uri)
+        .header("Authorization", auth)
+        .header("Accept", "application/pdf")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pdf_raw_res.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        pdf_raw_res.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/pdf")
+    );
+    assert_eq!(
+        pdf_raw_res.headers().get("accept-ranges").and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    let pdf_bulk_etag = pdf_raw_res
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("PDF bulkdata ETag")
+        .to_string();
+    let pdf_bulk_bytes = pdf_raw_res.bytes().await.unwrap();
+    assert!(pdf_bulk_bytes.starts_with(b"%PDF-"));
+
+    let pdf_bulk_304 = client
+        .get(pdf_bulk_uri)
+        .header("Authorization", auth)
+        .header("Accept", "application/pdf")
+        .header("If-None-Match", &pdf_bulk_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pdf_bulk_304.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+    let pdf_mp_res = client
+        .get(pdf_bulk_uri)
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pdf_mp_res.status(), reqwest::StatusCode::OK);
+    let pdf_mp_ct = pdf_mp_res
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    assert!(pdf_mp_ct.contains("application/pdf"));
+    let pdf_mp_boundary = tomo::api::extract_boundary(&pdf_mp_ct).unwrap();
+    let pdf_mp_parts = split_multipart_related(&pdf_mp_res.bytes().await.unwrap(), &pdf_mp_boundary);
+    assert_eq!(pdf_mp_parts.len(), 1);
+    assert!(pdf_mp_parts[0].starts_with(b"%PDF-"));
+
+    let pdf_range_res = client
+        .get(pdf_bulk_uri)
+        .header("Authorization", auth)
+        .header("Accept", "application/pdf")
+        .header("Range", "bytes=0-4")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pdf_range_res.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        pdf_range_res.headers().get("content-range").and_then(|v| v.to_str().ok()),
+        Some(format!("bytes 0-4/{}", pdf_bulk_bytes.len()).as_str())
+    );
+    assert_eq!(pdf_range_res.bytes().await.unwrap().as_ref(), b"%PDF-");
+
+    let pdf_416 = client
+        .get(pdf_bulk_uri)
+        .header("Authorization", auth)
+        .header("Accept", "application/pdf")
+        .header("Range", "bytes=999999-")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pdf_416.status(), reqwest::StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(
+        pdf_416.headers().get("content-range").and_then(|v| v.to_str().ok()),
+        Some(format!("bytes */{}", pdf_bulk_bytes.len()).as_str())
+    );
+
+    // 4. Pixel BulkData (7FE00010) ETag/304 & Range 206
+    let pix_bulk_url = format!(
+        "http://{addr}/dicomweb/studies/{study_uid}/series/{wsi_series_uid}/instances/{wsi_sop_uid}/bulkdata/7FE00010"
+    );
+    let pix_res = client
+        .get(&pix_bulk_url)
+        .header("Authorization", auth)
+        .header("Accept", "application/octet-stream")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pix_res.status(), reqwest::StatusCode::OK);
+    let pix_etag = pix_res
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("pixel bulkdata ETag")
+        .to_string();
+    let pix_len = pix_res.bytes().await.unwrap().len();
+    assert!(pix_len >= 16);
+
+    let pix_304 = client
+        .get(&pix_bulk_url)
+        .header("Authorization", auth)
+        .header("Accept", "application/octet-stream")
+        .header("If-None-Match", &pix_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pix_304.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+    let pix_range = client
+        .get(&pix_bulk_url)
+        .header("Authorization", auth)
+        .header("Accept", "application/octet-stream")
+        .header("Range", "bytes=0-15")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pix_range.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        pix_range.headers().get("content-range").and_then(|v| v.to_str().ok()),
+        Some(format!("bytes 0-15/{pix_len}").as_str())
+    );
+    assert_eq!(pix_range.bytes().await.unwrap().len(), 16);
+
+    // 5. Part-10 retrieve ETag/304 (study multipart & single instance)
+    let study_p10_url = format!("http://{addr}/dicomweb/studies/{study_uid}");
+    let sp10 = client
+        .get(&study_p10_url)
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sp10.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        sp10.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("private, max-age=300")
+    );
+    let sp10_etag = sp10
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("study Part-10 ETag")
+        .to_string();
+    let _ = sp10.bytes().await.unwrap();
+
+    let sp10_304 = client
+        .get(&study_p10_url)
+        .header("Authorization", auth)
+        .header("If-None-Match", &sp10_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sp10_304.status(), reqwest::StatusCode::NOT_MODIFIED);
+    assert!(sp10_304.bytes().await.unwrap().is_empty());
+
+    let inst_p10_url = format!(
+        "http://{addr}/dicomweb/studies/{study_uid}/series/{wsi_series_uid}/instances/{wsi_sop_uid}"
+    );
+    let ip10 = client
+        .get(&inst_p10_url)
+        .header("Authorization", auth)
+        .header("Accept", "application/dicom")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ip10.status(), reqwest::StatusCode::OK);
+    let ip10_etag = ip10
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("instance Part-10 ETag")
+        .to_string();
+    let _ = ip10.bytes().await.unwrap();
+
+    let ip10_304 = client
+        .get(&inst_p10_url)
+        .header("Authorization", auth)
+        .header("Accept", "application/dicom")
+        .header("If-None-Match", &ip10_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ip10_304.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+    // 6. OpenAPI & metrics route labels
+    let spec: serde_json::Value = client
+        .get(format!("http://{addr}/api/openapi.json"))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(spec["paths"]["/dicomweb/studies/{study}/rendered"]["get"].is_object());
+    assert!(
+        spec["paths"]["/dicomweb/studies/{study}/series/{series}/instances/{sop}/frames/{frames}/thumbnail"]["get"]
+            .is_object()
+    );
+
+    let metrics_text = client
+        .get(format!("http://{addr}/metrics"))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_text.contains("route=\"/dicomweb/studies/{study}/rendered\""));
+    assert!(metrics_text.contains("route=\"/dicomweb/.../frames/{frames}/thumbnail\""));
+    assert!(metrics_text.contains("tomo_http_not_modified_total 6"));
+
+    server.abort();
+}
