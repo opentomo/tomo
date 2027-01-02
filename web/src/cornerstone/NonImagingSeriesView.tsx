@@ -1,10 +1,16 @@
+import { lazy, Suspense } from 'react';
 import type {
   EncapsulatedPdfSummary,
   GspsSummary,
   RtStructSummary,
   SeriesSummary,
 } from '../api/client';
-import { WsiViewerPanel } from './WsiViewerPanel';
+
+const LazyWsiViewerPanel = lazy(() =>
+  import('./WsiViewerPanel').then((mod) => ({
+    default: mod.WsiViewerPanel,
+  })),
+);
 
 interface NonImagingSeriesViewProps {
   series: SeriesSummary;
@@ -124,7 +130,17 @@ export function NonImagingSeriesView({
   }
 
   if (series.modality === 'SM') {
-    return <WsiViewerPanel series={series} />;
+    return (
+      <Suspense
+        fallback={
+          <section className="sr-report-card" aria-label="Loading WSI Viewer">
+            <p className="similar-status">Loading whole-slide pathology viewer…</p>
+          </section>
+        }
+      >
+        <LazyWsiViewerPanel series={series} />
+      </Suspense>
+    );
   }
 
   if (series.modality === 'DOC') {

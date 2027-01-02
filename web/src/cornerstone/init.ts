@@ -112,6 +112,9 @@ export function prepareSeriesImageIds(
 }
 
 export function purgeCornerstoneMemory(): void {
+  if (!initPromise) {
+    return;
+  }
   cache.purgeCache();
   wadors.metaDataManager.purge();
 }
