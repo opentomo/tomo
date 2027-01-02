@@ -11,6 +11,7 @@ use lance_linalg::distance::MetricType;
 
 use crate::encapsulated_pdf::{EncapsulatedPdfSummary, ENCAPSULATED_PDF_SOP_CLASS_UID};
 use crate::gsps::{parse_gsps_from_dicom_json, GspsSummary};
+use crate::kos::KosSummary;
 use crate::rtstruct::RtStructSummary;
 use crate::schema::{decode_cohort_tags, FrameRecord};
 use crate::seg::{
@@ -280,6 +281,47 @@ impl DicomLanceStore {
             a.series_instance_uid
                 .cmp(&b.series_instance_uid)
                 .then_with(|| a.sop_instance_uid.cmp(&b.sop_instance_uid))
+        });
+        Ok(out)
+    }
+
+    pub async fn get_study_key_objects(
+        &self,
+        study_uid: &str,
+    ) -> Result<Vec<KosSummary>, StoreError> {
+        let safe_study = validate_sql_literal(study_uid, "study_instance_uid")?;
+        let Some(series_ds) = self.get_series_dataset().await? else {
+            return Ok(Vec::new());
+        };
+
+        let mut s_scan = series_ds.scan();
+        s_scan.project(&["series_instance_uid", "sr_text"])?;
+        s_scan.filter(&format!(
+            "study_instance_uid = '{safe_study}' AND modality = 'KO'"
+        ))?;
+        let s_batches: Vec<RecordBatch> = s_scan.try_into_stream().await?.try_collect().await?;
+
+        let mut out = Vec::new();
+        for batch in s_batches {
+            let sr_texts = batch["sr_text"].as_string::<i32>();
+            for i in 0..batch.num_rows() {
+                let raw_text = sr_texts.value(i);
+                for part in raw_text.split("\n---\n") {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(summary) = serde_json::from_str::<KosSummary>(trimmed) {
+                        out.push(summary);
+                    }
+                }
+            }
+        }
+
+        out.sort_by(|a, b| {
+            a.kos_series_instance_uid
+                .cmp(&b.kos_series_instance_uid)
+                .then_with(|| a.kos_sop_instance_uid.cmp(&b.kos_sop_instance_uid))
         });
         Ok(out)
     }

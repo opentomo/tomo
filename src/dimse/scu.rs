@@ -642,6 +642,7 @@ pub const DEFAULT_C_GET_STORAGE_SOP_CLASSES: &[&str] = &[
     "1.2.840.10008.5.1.4.1.1.88.22",  // Enhanced SR Storage
     "1.2.840.10008.5.1.4.1.1.88.33",  // Comprehensive SR Storage
     "1.2.840.10008.5.1.4.1.1.88.34",  // Comprehensive 3D SR Storage
+    "1.2.840.10008.5.1.4.1.1.88.59",  // Key Object Selection Document Storage
     "1.2.840.10008.5.1.4.1.1.104.1",  // Encapsulated PDF Storage
     "1.2.840.10008.5.1.4.1.1.481.3",  // RT Structure Set Storage
     "1.2.840.10008.5.1.4.1.1.481.2",  // RT Dose Storage

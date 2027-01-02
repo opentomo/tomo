@@ -16,6 +16,7 @@ pub mod grpc;
 pub mod gsps;
 pub mod inference;
 pub mod jobs;
+pub mod kos;
 pub mod metrics;
 pub mod mwl;
 pub mod nifti;

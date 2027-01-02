@@ -268,6 +268,7 @@ export function App() {
           ev.event === 'gsps.created' ||
           ev.event === 'rtstruct.created' ||
           ev.event === 'document.created' ||
+          ev.event === 'kos.created' ||
           ev.event === 'inference.completed' ||
           ev.event === 'seg.imported' ||
           ev.event === 'study.deleted' ||

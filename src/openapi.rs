@@ -619,6 +619,21 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/api/studies/{study}/key-objects",
+        json!({
+            "get": op("List DICOM Key Object Selection (KOS / KO) documents for a study", "read", &["Studies"], None),
+            "post": op("Create and ingest a DICOM Key Object Selection (KOS) Part-10 document with CID 7010 title code", "annotate", &["Studies"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/api/studies/{study}/key-objects/{series}/{sop}/dicom",
+        json!({
+            "get": op("Download a DICOM Key Object Selection (KOS) document as Part-10 application/dicom", "read", &["Studies"], None)
+        }),
+    );
+    add_path(
+        &mut paths,
         "/api/studies/{study}/series/{series}/documents/pdf",
         json!({
             "post": op("Wrap a raw application/pdf payload into a DICOM Encapsulated PDF Part-10 object and ingest into Lance Blob V2", "annotate", &["Studies"], None)

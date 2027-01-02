@@ -16382,3 +16382,214 @@ async fn test_dicomweb_and_wsi_etag_conditional_304_and_version_invalidation() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn test_kos_ingest_create_list_download_and_metrics() {
+    use std::io::Cursor;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DicomLanceStore::new(dir.path().to_path_buf()));
+
+    let phantom_dir = dir.path().join("raw_phantoms");
+    let phantom_paths = generate_phantom_dicom_files(&phantom_dir).unwrap();
+    let raw_bytes: Vec<bytes::Bytes> = phantom_paths
+        .into_iter()
+        .map(|p| bytes::Bytes::from(std::fs::read(p).unwrap()))
+        .collect();
+    let parsed = tomo::dicom_ingest::parse_dicom_instances(&raw_bytes).unwrap();
+    let ct_series = parsed
+        .iter()
+        .find(|s| s.series.modality == "CT")
+        .expect("phantom CT series");
+    let study_uid = ct_series.series.study_instance_uid.clone();
+    let series_uid = ct_series.series.series_instance_uid.clone();
+    let sop_uid = ct_series.frames[0].sop_instance_uid.clone();
+    store.ingest(&parsed).await.unwrap();
+
+    let cfg = ServerConfig {
+        read_tokens: vec!["kos-read".to_string()],
+        annotate_tokens: vec!["kos-annotate".to_string()],
+        admin_tokens: vec!["kos-admin".to_string()],
+        ..Default::default()
+    };
+    let app = build_router_with_config(store.clone(), None, cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+
+    let kos_url = format!("http://{addr}/api/studies/{study_uid}/key-objects");
+
+    // 1. Read token cannot create KOS (403)
+    let forbidden = client
+        .post(&kos_url)
+        .header("Authorization", "Bearer kos-read")
+        .json(&serde_json::json!({
+            "title_code": "113004",
+            "references": [{
+                "series_instance_uid": series_uid,
+                "sop_instance_uid": sop_uid,
+                "frame_numbers": [1]
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 2. Empty references rejected (400)
+    let bad_req = client
+        .post(&kos_url)
+        .header("Authorization", "Bearer kos-annotate")
+        .json(&serde_json::json!({
+            "title_code": "113004",
+            "references": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_req.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 3. Annotate token creates KOS (201)
+    let created_res = client
+        .post(&kos_url)
+        .header("Authorization", "Bearer kos-annotate")
+        .json(&serde_json::json!({
+            "title_code": "113004",
+            "description": "Teaching case RUL nodule",
+            "references": [{
+                "series_instance_uid": series_uid,
+                "sop_instance_uid": sop_uid,
+                "frame_numbers": [1]
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created_res.status(), reqwest::StatusCode::CREATED);
+    let created_json: serde_json::Value = created_res.json().await.unwrap();
+    let kos_series_uid = created_json["kos_series_instance_uid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let kos_sop_uid = created_json["kos_sop_instance_uid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(created_json["summary"]["title"]["code_value"], "113004");
+    assert_eq!(
+        created_json["summary"]["title"]["code_meaning"],
+        "For Teaching"
+    );
+
+    // 4. Read token lists created KOS
+    let list_json: serde_json::Value = client
+        .get(&kos_url)
+        .header("Authorization", "Bearer kos-read")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items = list_json["key_objects"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["kos_sop_instance_uid"], kos_sop_uid);
+    assert_eq!(items[0]["referenced_objects"][0]["sop_instance_uid"], sop_uid);
+    assert_eq!(items[0]["referenced_objects"][0]["frame_numbers"], serde_json::json!([1]));
+
+    // 5. Download Part-10 .dcm and verify DICOM headers
+    let dcm_url = format!(
+        "http://{addr}/api/studies/{study_uid}/key-objects/{kos_series_uid}/{kos_sop_uid}/dicom"
+    );
+    let dcm_res = client
+        .get(&dcm_url)
+        .header("Authorization", "Bearer kos-read")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dcm_res.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        dcm_res.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/dicom")
+    );
+    let dcm_bytes = dcm_res.bytes().await.unwrap();
+    let obj = dicom_object::from_reader(Cursor::new(&dcm_bytes)).unwrap();
+    assert_eq!(
+        obj.element(dicom_dictionary_std::tags::SOP_CLASS_UID)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim_end_matches('\0'),
+        tomo::kos::KOS_SOP_CLASS_UID
+    );
+    assert_eq!(
+        obj.element(dicom_dictionary_std::tags::MODALITY)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim(),
+        "KO"
+    );
+    assert!(obj.element_opt(dicom_core::Tag(0x0040, 0xA375)).unwrap().is_some());
+
+    // 6. Direct ingest of an external IHE XDS-I.b Manifest KOS (113030)
+    let parent_summary = store
+        .get_study_first_series_summary(&study_uid)
+        .await
+        .unwrap()
+        .unwrap();
+    let manifest_gen = tomo::kos::build_kos_part10(
+        &parent_summary,
+        &tomo::kos::CreateKosRequest {
+            title_code: Some("113030".to_string()),
+            description: Some("XDS-I.b manifest".to_string()),
+            retrieve_ae_title: Some("TOMO_PACS".to_string()),
+            ..Default::default()
+        },
+        &[tomo::kos::KosReferencedObject {
+            study_instance_uid: study_uid.clone(),
+            series_instance_uid: series_uid.clone(),
+            sop_instance_uid: sop_uid.clone(),
+            sop_class_uid: "1.2.840.10008.5.1.4.1.1.2".to_string(),
+            frame_numbers: Vec::new(),
+        }],
+    )
+    .unwrap();
+    let manifest_parsed =
+        tomo::dicom_ingest::parse_dicom_instances(&[bytes::Bytes::from(manifest_gen.dcm_bytes)])
+            .unwrap();
+    store.ingest(&manifest_parsed).await.unwrap();
+    store.invalidate_cache().await;
+
+    let list_after: serde_json::Value = client
+        .get(&kos_url)
+        .header("Authorization", "Bearer kos-read")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items_after = list_after["key_objects"].as_array().unwrap();
+    assert_eq!(items_after.len(), 2);
+    assert!(items_after.iter().any(|k| {
+        k["title"]["code_value"] == "113030" && k["retrieve_ae_title"] == "TOMO_PACS"
+    }));
+
+    // 7. Prometheus counter reflects API-created KOS
+    let metrics_text = client
+        .get(format!("http://{addr}/metrics"))
+        .header("Authorization", "Bearer kos-admin")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_text.contains("tomo_kos_created_total 1"));
+
+    server.abort();
+}
