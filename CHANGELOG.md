@@ -4,6 +4,26 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.31.0] - 2027-01-01
+
+### Added
+- **PS3.18 Study-Scoped STOW-RS & Referenced/Failed SOP Sequences (`#83`)**:
+  - Added `POST /dicomweb/studies/{study}` (`large_body_routes` 512 MiB limit, `Role::Annotate`, OpenAPI 3.1 docs) with strictly opt-in de-identification preserved.
+  - Added `parse_stow_instances_with_deid` sharing `group_parsed_instances` in `src/dicom_ingest.rs` to isolate `0xC000` parse failures and `0x0110` study-UID mismatches while still returning `400` for all-malformed uploads.
+  - Returned PS3.18 `application/dicom+json` payloads containing `00081199` (`ReferencedSOPSequence`), `00081198` (`FailedSOPSequence`), and status codes `200`/`202`/`409`/`400`.
+- **FHIR R4 `DocumentReference` for Encapsulated PDF & KOS Manifests (`#80`)**:
+  - Added `GET /fhir/DocumentReference` (filters: `patient`, `type`, `category`, `related`, `date`, `identifier`, `_count`, `_offset`) and `GET /fhir/DocumentReference/{id}`, and registered `DocumentReference` in `CapabilityStatement` (`src/fhir.rs`, `src/api/fhir_ups.rs`, `src/metrics.rs`, `src/openapi.rs`).
+  - Added `build_pdf_document_reference` and `build_kos_document_reference`, and excluded `RTSTRUCT`, `DOC`, and `KO` from `DiagnosticReport` (`is_fhir_diagnostic_report_series`).
+
+### Fixed
+- **Spool Preservation for `RTSTRUCT` & Workstation Accessibility (`#81`)**:
+  - Added `RTSTRUCT` (`1.2.840.10008.5.1.4.1.1.481.3`) to `is_non_pixel_result_sop_class` in `src/spool.rs`.
+  - Added `aria-label="Zoom out"` / `"Zoom in"` on `WsiViewerPanel.tsx` and `aria-hidden="true"` on the ROI color swatch in `RtStructDrawer.tsx`.
+
+### Testing & Changed
+- **Playwright E2E & WCAG 2.2 AA Coverage (`#81`)**: Added a 14th E2E + Axe WCAG 2.2 AA (`target-size` enabled) + Zero Browser Storage test covering RTSTRUCT overlays, `KeyObjectsDrawer`, `DocumentsDrawer` / inline PDF viewer, and lazy-loaded `WsiViewerPanel`.
+- **Integration Test Modularization (`#82`)**: Split `tests/integration_test.rs` (16,837 lines) into cohesive single-binary domain submodules under `tests/integration/` (`common.rs`, `cli.rs`, `clinical_fhir.rs`, `cohort_sql_jobs.rs`, `dicomweb.rs`, `dimse.rs`, `gateway_grpc.rs`, `search_storage.rs`, `security_deid.rs`) preserving all tests verbatim.
+
 ## [0.30.0] - 2027-01-01
 
 ### Added
