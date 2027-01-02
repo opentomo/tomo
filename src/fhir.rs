@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::encapsulated_pdf::EncapsulatedPdfSummary;
 use crate::kos::KosSummary;
@@ -10,6 +11,173 @@ use crate::ups::{
 };
 
 pub const FHIR_JSON_CONTENT_TYPE: &str = "application/fhir+json; charset=utf-8";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FhirPatientRecord {
+    pub patient_id: String,
+    pub patient_name: String,
+    pub birth_date: Option<String>,
+    pub sex: Option<String>,
+}
+
+/// Returns a deterministic, valid HL7 FHIR R4 logical `id` (`[A-Za-z0-9\-\.]{1,64}`)
+/// for a DICOM `PatientID`. Clean IDs are preserved verbatim.
+pub fn fhir_patient_logical_id(patient_id: &str) -> String {
+    let trimmed = patient_id.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return trimmed.to_string();
+    }
+
+    let mut prefix = String::new();
+    let mut prev_dash = false;
+    for b in trimmed.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'.' {
+            prefix.push(b as char);
+            prev_dash = false;
+        } else if !prev_dash {
+            prefix.push('-');
+            prev_dash = true;
+        }
+    }
+    let clean = prefix.trim_matches(['-', '.']);
+    let capped: String = clean.chars().take(40).collect();
+    let base = if capped.is_empty() {
+        "pat"
+    } else {
+        capped.trim_end_matches(['-', '.'])
+    };
+    let digest = Sha256::digest(trimmed.as_bytes());
+    format!(
+        "{base}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+    )
+}
+
+/// Converts DICOM `PatientSex (0010,0040)` (`M`/`F`/`O`/`U`) to FHIR R4 `AdministrativeGender`.
+pub fn dicom_sex_to_fhir_gender(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "m" | "male" => Some("male"),
+        "f" | "female" => Some("female"),
+        "o" | "other" => Some("other"),
+        "u" | "unknown" => Some("unknown"),
+        _ => None,
+    }
+}
+
+/// Parses a DICOM `PN` (`Family^Given^Middle^Prefix^Suffix=Ideographic=Phonetic`) string
+/// into an HL7 FHIR R4 `HumanName` object.
+pub fn parse_dicom_pn_to_fhir_human_name(raw_pn: &str) -> Option<Value> {
+    let trimmed = raw_pn.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let alpha = trimmed
+        .split('=')
+        .map(str::trim)
+        .find(|s| !s.is_empty())?;
+    let has_carets = alpha.contains('^');
+    let parts: Vec<&str> = alpha.split('^').map(str::trim).collect();
+    let family = parts.first().copied().unwrap_or("");
+    let given_first = parts.get(1).copied().unwrap_or("");
+    let given_middle = parts.get(2).copied().unwrap_or("");
+    let prefix = parts.get(3).copied().unwrap_or("");
+    let suffix = parts.get(4).copied().unwrap_or("");
+
+    let text = if has_carets {
+        let joined: Vec<&str> = [prefix, given_first, given_middle, family, suffix]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        if joined.is_empty() {
+            alpha.to_string()
+        } else {
+            joined.join(" ")
+        }
+    } else {
+        alpha.to_string()
+    };
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("use".to_string(), Value::String("official".to_string()));
+    obj.insert("text".to_string(), Value::String(text));
+    if has_carets {
+        if !family.is_empty() {
+            obj.insert("family".to_string(), Value::String(family.to_string()));
+        }
+        let given: Vec<Value> = [given_first, given_middle]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .map(|s| Value::String(s.to_string()))
+            .collect();
+        if !given.is_empty() {
+            obj.insert("given".to_string(), Value::Array(given));
+        }
+        if !prefix.is_empty() {
+            obj.insert("prefix".to_string(), json!([prefix]));
+        }
+        if !suffix.is_empty() {
+            obj.insert("suffix".to_string(), json!([suffix]));
+        }
+    }
+    Some(Value::Object(obj))
+}
+
+fn build_patient_reference(patient_id: &str, patient_name: &str) -> Value {
+    let mut obj = json!({
+        "identifier": {
+            "value": patient_id,
+        },
+        "display": patient_name,
+    });
+    if !patient_id.trim().is_empty() {
+        if let Some(map) = obj.as_object_mut() {
+            map.insert(
+                "reference".to_string(),
+                Value::String(format!("Patient/{}", fhir_patient_logical_id(patient_id))),
+            );
+        }
+    }
+    obj
+}
+
+/// Converts a `FhirPatientRecord` into an HL7 FHIR R4 `Patient` resource.
+pub fn build_patient(record: &FhirPatientRecord) -> Value {
+    let mut out = json!({
+        "resourceType": "Patient",
+        "id": fhir_patient_logical_id(&record.patient_id),
+        "active": true,
+        "identifier": [{
+            "use": "official",
+            "type": {
+                "coding": [{
+                    "system": "http://terminology.hl7.org/CodeSystem/v2-0203",
+                    "code": "MR",
+                    "display": "Medical record number"
+                }]
+            },
+            "value": record.patient_id,
+        }]
+    });
+
+    if let Some(map) = out.as_object_mut() {
+        if let Some(hn) = parse_dicom_pn_to_fhir_human_name(&record.patient_name) {
+            map.insert("name".to_string(), Value::Array(vec![hn]));
+        }
+        if let Some(gender) = record.sex.as_deref().and_then(dicom_sex_to_fhir_gender) {
+            map.insert("gender".to_string(), Value::String(gender.to_string()));
+        }
+        if let Some(bd) = record.birth_date.as_deref().and_then(dicom_date_to_fhir) {
+            map.insert("birthDate".to_string(), Value::String(bd));
+        }
+    }
+
+    out
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DateCmp {
@@ -140,8 +308,27 @@ pub fn build_capability_statement(version: &str) -> Value {
         "format": ["json", "application/fhir+json"],
         "rest": [{
             "mode": "server",
-            "documentation": "HL7 FHIR R4 Imaging & Workflow Bridge (ImagingStudy, DiagnosticReport, DocumentReference, bidirectional Task <-> UPS-RS) over Lance v2.2 DICOMweb lakehouse",
+            "documentation": "HL7 FHIR R4 Imaging & Workflow Bridge (Patient, $everything, ImagingStudy, DiagnosticReport, DocumentReference, bidirectional Task <-> UPS-RS) over Lance v2.2 DICOMweb lakehouse",
             "resource": [
+                {
+                    "type": "Patient",
+                    "interaction": [
+                        { "code": "read" },
+                        { "code": "search-type" }
+                    ],
+                    "searchParam": [
+                        { "name": "identifier", "type": "token" },
+                        { "name": "name", "type": "string" },
+                        { "name": "gender", "type": "token" },
+                        { "name": "birthdate", "type": "date" }
+                    ],
+                    "operation": [
+                        {
+                            "name": "everything",
+                            "definition": "http://hl7.org/fhir/OperationDefinition/Patient-everything"
+                        }
+                    ]
+                },
                 {
                     "type": "ImagingStudy",
                     "interaction": [
@@ -300,12 +487,7 @@ pub fn build_imaging_study(study: &StudySummary, base_url: &str) -> Value {
         "identifier": identifiers,
         "status": "available",
         "modality": modality_codings,
-        "subject": {
-            "identifier": {
-                "value": study.patient_id,
-            },
-            "display": study.patient_name,
-        },
+        "subject": build_patient_reference(&study.patient_id, &study.patient_name),
         "endpoint": [{
             "reference": "#wado-rs",
         }],
@@ -344,12 +526,7 @@ pub fn build_diagnostic_report(study: &StudySummary, sr_series: &SeriesSummary) 
                 sr_series.series_description.clone()
             }
         },
-        "subject": {
-            "identifier": {
-                "value": study.patient_id,
-            },
-            "display": study.patient_name,
-        },
+        "subject": build_patient_reference(&study.patient_id, &study.patient_name),
         "imagingStudy": [{
             "reference": format!("ImagingStudy/{}", study.study_instance_uid),
         }],
@@ -405,12 +582,7 @@ pub fn build_pdf_document_reference(
                 "display": "Radiology"
             }]
         }],
-        "subject": {
-            "identifier": {
-                "value": study.patient_id,
-            },
-            "display": study.patient_name,
-        },
+        "subject": build_patient_reference(&study.patient_id, &study.patient_name),
         "description": title,
         "content": [{
             "attachment": {
@@ -478,12 +650,7 @@ pub fn build_kos_document_reference(
                 "display": "Key Object Selection"
             }]
         }],
-        "subject": {
-            "identifier": {
-                "value": study.patient_id,
-            },
-            "display": study.patient_name,
-        },
+        "subject": build_patient_reference(&study.patient_id, &study.patient_name),
         "description": description,
         "content": [{
             "attachment": {
@@ -651,10 +818,7 @@ pub fn build_fhir_task(item: &UpsWorkitem, _base_url: &str) -> Value {
         "focus": {
             "reference": format!("ImagingStudy/{}", item.study_instance_uid),
         },
-        "for": {
-            "identifier": { "value": item.patient_id },
-            "display": item.patient_name,
-        },
+        "for": build_patient_reference(&item.patient_id, &item.patient_name),
         "authoredOn": unix_secs_to_iso8601_utc(item.created_at_unix_secs),
         "lastModified": unix_secs_to_iso8601_utc(item.updated_at_unix_secs),
     });
@@ -1166,5 +1330,80 @@ mod tests {
             kos_doc["content"][0]["attachment"]["url"],
             "https://tomo.example.org/api/studies/1.2.826.0.1.3680043.10.5432.1001/key-objects/2.25.20/2.25.21/dicom"
         );
+        assert_eq!(pdf_doc["subject"]["reference"], "Patient/PAT-DOC-1");
+        assert_eq!(kos_doc["subject"]["reference"], "Patient/PAT-DOC-1");
+    }
+
+    #[test]
+    fn fhir_patient_helpers_builder_and_references() {
+        assert_eq!(fhir_patient_logical_id("PAT-ONC-001"), "PAT-ONC-001");
+        let dirty = fhir_patient_logical_id("PAT / 123_abc");
+        assert!(dirty.len() <= 64);
+        assert!(dirty
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'));
+        assert_eq!(dirty, fhir_patient_logical_id("PAT / 123_abc"));
+        assert_ne!(dirty, fhir_patient_logical_id("PAT / 123_abd"));
+
+        let long_id = "A".repeat(80);
+        let hashed_long = fhir_patient_logical_id(&long_id);
+        assert!(hashed_long.len() <= 64);
+        assert!(hashed_long
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.'));
+
+        assert_eq!(dicom_sex_to_fhir_gender("M"), Some("male"));
+        assert_eq!(dicom_sex_to_fhir_gender(" f "), Some("female"));
+        assert_eq!(dicom_sex_to_fhir_gender("O"), Some("other"));
+        assert_eq!(dicom_sex_to_fhir_gender("U"), Some("unknown"));
+        assert_eq!(dicom_sex_to_fhir_gender("X"), None);
+
+        let hn = parse_dicom_pn_to_fhir_human_name("Rivera^Elena^M^Dr.^MD").unwrap();
+        assert_eq!(hn["use"], "official");
+        assert_eq!(hn["family"], "Rivera");
+        assert_eq!(hn["given"], json!(["Elena", "M"]));
+        assert_eq!(hn["prefix"], json!(["Dr."]));
+        assert_eq!(hn["suffix"], json!(["MD"]));
+        assert_eq!(hn["text"], "Dr. Elena M Rivera MD");
+
+        let hn_multi = parse_dicom_pn_to_fhir_human_name("Doe^John=山田^太郎").unwrap();
+        assert_eq!(hn_multi["family"], "Doe");
+        assert_eq!(hn_multi["given"], json!(["John"]));
+        assert_eq!(hn_multi["text"], "John Doe");
+
+        let hn_plain = parse_dicom_pn_to_fhir_human_name("Jane Doe").unwrap();
+        assert_eq!(hn_plain["text"], "Jane Doe");
+        assert!(hn_plain.get("family").is_none());
+        assert!(parse_dicom_pn_to_fhir_human_name("   ").is_none());
+
+        let pat = build_patient(&FhirPatientRecord {
+            patient_id: "PAT-001".to_string(),
+            patient_name: "Rivera^Elena".to_string(),
+            birth_date: Some("19780415".to_string()),
+            sex: Some("F".to_string()),
+        });
+        assert_eq!(pat["resourceType"], "Patient");
+        assert_eq!(pat["id"], "PAT-001");
+        assert_eq!(pat["active"], true);
+        assert_eq!(pat["identifier"][0]["value"], "PAT-001");
+        assert_eq!(pat["identifier"][0]["type"]["coding"][0]["code"], "MR");
+        assert_eq!(pat["name"][0]["family"], "Rivera");
+        assert_eq!(pat["gender"], "female");
+        assert_eq!(pat["birthDate"], "1978-04-15");
+
+        let cap = build_capability_statement("0.31.0");
+        let pat_cap = cap["rest"][0]["resource"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["type"] == "Patient")
+            .expect("Patient capability");
+        assert_eq!(pat_cap["operation"][0]["name"], "everything");
+
+        let st = sample_study();
+        let img = build_imaging_study(&st, "https://tomo.example.org");
+        assert_eq!(img["subject"]["reference"], "Patient/PAT-001");
+        let dr = build_diagnostic_report(&st, &st.series[1]);
+        assert_eq!(dr["subject"]["reference"], "Patient/PAT-001");
     }
 }

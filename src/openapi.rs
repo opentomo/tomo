@@ -1038,7 +1038,52 @@ pub fn build_openapi_spec() -> Value {
     add_path(
         &mut paths,
         "/fhir/metadata",
-        json!({ "get": op("HL7 FHIR R4 CapabilityStatement for ImagingStudy, DiagnosticReport & bidirectional Task bridge", "read", &["FHIR R4"], None) }),
+        json!({ "get": op("HL7 FHIR R4 CapabilityStatement for Patient, $everything, ImagingStudy, DiagnosticReport, DocumentReference & bidirectional Task bridge", "read", &["FHIR R4"], None) }),
+    );
+    add_path(
+        &mut paths,
+        "/fhir/Patient",
+        json!({
+            "get": op(
+                "HL7 FHIR R4 search Patient resources aggregated from stored DICOM studies",
+                "read",
+                &["FHIR R4"],
+                Some(json!({
+                    "parameters": [
+                        { "name": "identifier", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "name", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "gender", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "birthdate", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "_count", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200 } },
+                        { "name": "_offset", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } }
+                    ]
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/fhir/Patient/{id}",
+        json!({ "get": op("HL7 FHIR R4 read Patient resource by logical ID or DICOM PatientID", "read", &["FHIR R4"], None) }),
+    );
+    add_path(
+        &mut paths,
+        "/fhir/Patient/{id}/$everything",
+        json!({
+            "get": op(
+                "HL7 FHIR R4 Patient/$everything operation returning Patient, ImagingStudy, DiagnosticReport, DocumentReference, and Task resources",
+                "read",
+                &["FHIR R4"],
+                Some(json!({
+                    "parameters": [
+                        { "name": "start", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "end", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "_count", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 500 } },
+                        { "name": "_offset", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } }
+                    ]
+                })),
+            )
+        }),
     );
     add_path(
         &mut paths,

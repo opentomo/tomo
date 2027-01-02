@@ -701,5 +701,21 @@ mod tests {
             required_role_for_request(&Method::GET, "/dicomweb/studies/1.2.3"),
             Role::Read
         );
+        assert_eq!(
+            required_role_for_request(&Method::GET, "/fhir/Patient"),
+            Role::Read
+        );
+        assert_eq!(
+            required_role_for_request(&Method::GET, "/fhir/Patient/PAT-001"),
+            Role::Read
+        );
+        assert_eq!(
+            required_role_for_request(&Method::GET, "/fhir/Patient/PAT-001/$everything"),
+            Role::Read
+        );
+        assert_eq!(
+            required_role_for_request(&Method::POST, "/fhir/Patient"),
+            Role::Admin
+        );
     }
 }
