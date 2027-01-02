@@ -889,7 +889,10 @@ pub fn build_openapi_spec() -> Value {
     add_path(
         &mut paths,
         "/dicomweb/studies/{study}",
-        json!({ "get": op("PS3.18 WADO-RS study Part-10 retrieve", "read", &["DICOMweb"], None) }),
+        json!({
+            "get": op("PS3.18 WADO-RS study Part-10 retrieve", "read", &["DICOMweb"], None),
+            "post": op("PS3.18 study-scoped STOW-RS store (validates StudyInstanceUID; returns 200/202/409 with 00081199/00081198)", "annotate", &["DICOMweb"], None)
+        }),
     );
     add_path(
         &mut paths,

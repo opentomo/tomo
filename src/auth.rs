@@ -150,7 +150,11 @@ pub fn required_role_for_request(method: &Method, path: &str) -> Role {
                 || (*method == Method::POST && path.ends_with("/secondary-capture"))
                 || path.ends_with("/route")
                 || path.ends_with("/prefetch")))
-        || (*method == Method::POST && path == "/dicomweb/studies")
+        || (*method == Method::POST
+            && (path == "/dicomweb/studies"
+                || path
+                    .strip_prefix("/dicomweb/studies/")
+                    .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))))
         || ((path == "/dicomweb/workitems"
             || path.starts_with("/dicomweb/workitems/")
             || path == "/api/workitems"
@@ -687,6 +691,14 @@ mod tests {
         );
         assert_eq!(
             required_role_for_request(&Method::POST, "/api/gateway/mwl/query"),
+            Role::Read
+        );
+        assert_eq!(
+            required_role_for_request(&Method::POST, "/dicomweb/studies/1.2.3"),
+            Role::Annotate
+        );
+        assert_eq!(
+            required_role_for_request(&Method::GET, "/dicomweb/studies/1.2.3"),
             Role::Read
         );
     }

@@ -329,6 +329,7 @@ struct ParsedInstance {
     study_uid: String,
     series_uid: String,
     sop_uid: String,
+    sop_class_uid: String,
     instance_number: i32,
     patient_id: String,
     patient_name: String,
@@ -953,6 +954,7 @@ fn parse_single_dicom(bytes: &[u8], deid: Option<&DeidConfig>) -> Result<ParsedI
         study_uid,
         series_uid,
         sop_uid,
+        sop_class_uid,
         instance_number,
         patient_id,
         patient_name,
@@ -981,6 +983,32 @@ fn parse_single_dicom(bytes: &[u8], deid: Option<&DeidConfig>) -> Result<ParsedI
     })
 }
 
+pub const STOW_FAILURE_PROCESSING_FAILURE: u16 = 0x0110;
+pub const STOW_FAILURE_CANNOT_UNDERSTAND: u16 = 0xC000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StowInstanceRef {
+    pub study_uid: String,
+    pub series_uid: String,
+    pub sop_uid: String,
+    pub sop_class_uid: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StowFailedInstance {
+    pub sop_uid: Option<String>,
+    pub sop_class_uid: Option<String>,
+    pub failure_reason: u16,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StowParseOutcome {
+    pub ingested: Vec<IngestedSeries>,
+    pub referenced: Vec<StowInstanceRef>,
+    pub failed: Vec<StowFailedInstance>,
+}
+
 pub fn parse_dicom_instances(raw_files: &[Bytes]) -> Result<Vec<IngestedSeries>, IngestError> {
     parse_dicom_instances_with_deid(raw_files, None)
 }
@@ -1001,6 +1029,87 @@ pub fn parse_dicom_instances_with_deid(
             .or_default()
             .push(parsed);
     }
+
+    group_parsed_instances(grouped)
+}
+
+/// Parses a STOW-RS batch per DICOM PS3.18 §10.5.1, isolating per-part parse failures
+/// (`0xC000`) and study-UID mismatches (`0x0110`) into `FailedSOPSequence` entries while
+/// returning `Err` only if every part failed DICOM parsing (so malformed uploads return 400).
+pub fn parse_stow_instances_with_deid(
+    raw_files: &[Bytes],
+    target_study_uid: Option<&str>,
+    deid: Option<&DeidConfig>,
+) -> Result<StowParseOutcome, IngestError> {
+    if raw_files.is_empty() {
+        return Err(IngestError::Invalid("no DICOM files provided".to_string()));
+    }
+
+    let mut grouped: BTreeMap<(String, String), Vec<ParsedInstance>> = BTreeMap::new();
+    let mut referenced = Vec::new();
+    let mut failed = Vec::new();
+    let mut first_parse_err: Option<IngestError> = None;
+    let mut saw_study_mismatch = false;
+
+    for bytes in raw_files {
+        match parse_single_dicom(bytes, deid) {
+            Err(err) => {
+                let message = err.to_string();
+                if first_parse_err.is_none() {
+                    first_parse_err = Some(err);
+                }
+                failed.push(StowFailedInstance {
+                    sop_uid: None,
+                    sop_class_uid: None,
+                    failure_reason: STOW_FAILURE_CANNOT_UNDERSTAND,
+                    message,
+                });
+            }
+            Ok(parsed) => {
+                if let Some(expected) = target_study_uid {
+                    if parsed.study_uid != expected {
+                        saw_study_mismatch = true;
+                        let study_uid = parsed.study_uid;
+                        failed.push(StowFailedInstance {
+                            sop_uid: Some(parsed.sop_uid),
+                            sop_class_uid: Some(parsed.sop_class_uid),
+                            failure_reason: STOW_FAILURE_PROCESSING_FAILURE,
+                            message: format!(
+                                "StudyInstanceUID {study_uid} does not match target study {expected}"
+                            ),
+                        });
+                        continue;
+                    }
+                }
+                referenced.push(StowInstanceRef {
+                    study_uid: parsed.study_uid.clone(),
+                    series_uid: parsed.series_uid.clone(),
+                    sop_uid: parsed.sop_uid.clone(),
+                    sop_class_uid: parsed.sop_class_uid.clone(),
+                });
+                grouped
+                    .entry((parsed.study_uid.clone(), parsed.series_uid.clone()))
+                    .or_default()
+                    .push(parsed);
+            }
+        }
+    }
+
+    if referenced.is_empty() && !saw_study_mismatch {
+        return Err(first_parse_err
+            .unwrap_or_else(|| IngestError::Invalid("no valid DICOM instances".to_string())));
+    }
+
+    Ok(StowParseOutcome {
+        ingested: group_parsed_instances(grouped)?,
+        referenced,
+        failed,
+    })
+}
+
+fn group_parsed_instances(
+    grouped: BTreeMap<(String, String), Vec<ParsedInstance>>,
+) -> Result<Vec<IngestedSeries>, IngestError> {
 
     let updated_at = now_micros();
     let mut output = Vec::with_capacity(grouped.len());

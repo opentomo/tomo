@@ -1087,10 +1087,6 @@ pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> 
             post(search_export::ingest_directory),
         )
         .route(
-            "/dicomweb/studies/{study}",
-            get(dicomweb::wado_retrieve_study),
-        )
-        .route(
             "/dicomweb/studies/{study}/metadata",
             get(dicomweb::wado_study_metadata),
         )
@@ -1237,6 +1233,10 @@ pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> 
         .route(
             "/dicomweb/studies",
             get(dicomweb::qido_studies).post(dicomweb::stow_studies),
+        )
+        .route(
+            "/dicomweb/studies/{study}",
+            get(dicomweb::wado_retrieve_study).post(dicomweb::stow_study_instances),
         )
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024));
 
