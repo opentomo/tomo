@@ -33,6 +33,7 @@ use crate::ups::{ChangeUpsStateRequest, UpsState};
 use crate::wsi::{parse_wsi_pyramid_from_wado_metadata, resolve_wsi_tile_frame_number};
 
 use super::dicomweb::render_frame_blob;
+use super::etag;
 use super::fhir_ups::record_ups_updated_audit_and_webhook;
 use super::*;
 
@@ -468,6 +469,24 @@ pub(super) async fn get_wsi_tile(
         quality,
     };
 
+    let frames_ver = state.store.current_dataset_versions().await?.1.to_string();
+    let frame_key = frame_number.to_string();
+    let quality_key = quality.to_string();
+    let (etag_str, etag_val) = etag::build_strong_etag(&[
+        &frames_ver,
+        "wsi-tile",
+        &study,
+        &series,
+        &level_info.sop_instance_uid,
+        &frame_key,
+        format.content_type(),
+        &quality_key,
+    ]);
+    if etag::matches_if_none_match(&headers, &etag_str) {
+        state.metrics.record_http_not_modified();
+        return etag::not_modified_response(etag_val, "private, max-age=300", Some("Accept"));
+    }
+
     let mut blobs = state
         .store
         .read_frames_for_render(
@@ -492,7 +511,9 @@ pub(super) async fn get_wsi_tile(
     Response::builder()
         .status(StatusCode::OK)
         .header(axum::http::header::CONTENT_TYPE, format.content_type())
+        .header(axum::http::header::ETAG, etag_val)
         .header(axum::http::header::CACHE_CONTROL, "private, max-age=300")
+        .header(axum::http::header::VARY, "Accept")
         .header(axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(Body::from(encoded))
         .map_err(|e| ApiError::BadRequest(e.to_string()))

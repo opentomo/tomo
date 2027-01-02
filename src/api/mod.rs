@@ -1,6 +1,7 @@
 mod admin;
 mod clinical;
 mod dicomweb;
+mod etag;
 mod fhir_ups;
 mod gateway;
 mod search_export;
@@ -15,7 +16,8 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::header::{
-    ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RANGE, WWW_AUTHENTICATE,
+    ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE,
+    WWW_AUTHENTICATE,
 };
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -1255,12 +1257,14 @@ pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> 
                 Method::DELETE,
                 Method::OPTIONS,
             ])
-            .allow_headers([AUTHORIZATION, CONTENT_TYPE, ACCEPT, RANGE])
+            .allow_headers([AUTHORIZATION, CONTENT_TYPE, ACCEPT, RANGE, IF_NONE_MATCH])
+            .expose_headers([ETAG])
     } else {
         CorsLayer::new()
             .allow_origin(Any)
             .allow_methods(Any)
             .allow_headers(Any)
+            .expose_headers([ETAG])
     };
 
     let corp_value = if has_cors_allowlist {

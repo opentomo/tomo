@@ -16154,3 +16154,231 @@ async fn test_wsi_pyramid_ingest_metadata_and_single_tile_rendering() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn test_dicomweb_and_wsi_etag_conditional_304_and_version_invalidation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DicomLanceStore::new(dir.path().to_path_buf()));
+    let study_uid = "1.2.826.0.1.3680043.88.1";
+    let series_uid = "1.2.826.0.1.3680043.88.1.1";
+
+    let wsi_files = tomo::wsi::build_synthetic_wsi_pyramid_part10(
+        study_uid,
+        series_uid,
+        64,
+        &[(2, 2), (1, 1)],
+    )
+    .unwrap();
+    let raw_bytes: Vec<bytes::Bytes> = wsi_files.into_iter().map(bytes::Bytes::from).collect();
+    let parsed = tomo::dicom_ingest::parse_dicom_instances(&raw_bytes).unwrap();
+    let sop_uid = parsed[0].frames[0].sop_instance_uid.clone();
+    store.ingest(&parsed).await.unwrap();
+
+    let cfg = ServerConfig {
+        api_token: Some("etag-token".to_string()),
+        ..Default::default()
+    };
+    let app = build_router_with_config(store.clone(), None, cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+
+    // 1. WADO-RS series metadata: 200 -> 304 (exact & weak)
+    let meta_url = format!("http://{addr}/dicomweb/studies/{study_uid}/series/{series_uid}/metadata");
+    let meta_res = client
+        .get(&meta_url)
+        .header("Authorization", "Bearer etag-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(meta_res.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        meta_res.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("private, no-cache")
+    );
+    let meta_etag = meta_res
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("metadata ETag header")
+        .to_string();
+    assert!(meta_etag.starts_with('"') && meta_etag.ends_with('"'));
+
+    let meta_304 = client
+        .get(&meta_url)
+        .header("Authorization", "Bearer etag-token")
+        .header("If-None-Match", &meta_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(meta_304.status(), reqwest::StatusCode::NOT_MODIFIED);
+    assert!(meta_304.bytes().await.unwrap().is_empty());
+
+    let meta_weak_304 = client
+        .get(&meta_url)
+        .header("Authorization", "Bearer etag-token")
+        .header("If-None-Match", format!("W/{meta_etag}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(meta_weak_304.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+    // 2. WADO-RS frames: 200 -> 304 (short-circuits before Blob V2 streaming)
+    let frames_url = format!(
+        "http://{addr}/dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/frames/1"
+    );
+    let frames_res = client
+        .get(&frames_url)
+        .header("Authorization", "Bearer etag-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(frames_res.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        frames_res.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("private, max-age=300")
+    );
+    let frames_etag = frames_res
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("frames ETag header")
+        .to_string();
+    let frames_304 = client
+        .get(&frames_url)
+        .header("Authorization", "Bearer etag-token")
+        .header("If-None-Match", &frames_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(frames_304.status(), reqwest::StatusCode::NOT_MODIFIED);
+    assert!(frames_304.bytes().await.unwrap().is_empty());
+
+    // 3. WADO-RS rendered: PHI-safe private Cache-Control, Accept-varying ETag
+    let rendered_url = format!(
+        "http://{addr}/dicomweb/studies/{study_uid}/series/{series_uid}/rendered"
+    );
+    let png_res = client
+        .get(&rendered_url)
+        .header("Authorization", "Bearer etag-token")
+        .header("Accept", "image/png")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(png_res.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        png_res.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("private, max-age=300")
+    );
+    let png_etag = png_res
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("rendered PNG ETag")
+        .to_string();
+    let jpg_res = client
+        .get(&rendered_url)
+        .header("Authorization", "Bearer etag-token")
+        .header("Accept", "image/jpeg")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(jpg_res.status(), reqwest::StatusCode::OK);
+    let jpg_etag = jpg_res
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("rendered JPEG ETag")
+        .to_string();
+    assert_ne!(png_etag, jpg_etag);
+    let rendered_304 = client
+        .get(&rendered_url)
+        .header("Authorization", "Bearer etag-token")
+        .header("Accept", "image/png")
+        .header("If-None-Match", &png_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rendered_304.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+    // 4. WSI tile: 304 short-circuits BEFORE Blob V2 read & metric increment
+    let tile_url = format!(
+        "http://{addr}/api/studies/{study_uid}/series/{series_uid}/wsi/tiles/0/0/0?format=png"
+    );
+    let tile_res = client
+        .get(&tile_url)
+        .header("Authorization", "Bearer etag-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tile_res.status(), reqwest::StatusCode::OK);
+    let tile_etag = tile_res
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("WSI tile ETag")
+        .to_string();
+    let tile_304 = client
+        .get(&tile_url)
+        .header("Authorization", "Bearer etag-token")
+        .header("If-None-Match", &tile_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tile_304.status(), reqwest::StatusCode::NOT_MODIFIED);
+
+    let metrics_before = client
+        .get(format!("http://{addr}/metrics"))
+        .header("Authorization", "Bearer etag-token")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_before.contains("tomo_wsi_tiles_served_total 1"));
+    assert!(metrics_before.contains("tomo_http_not_modified_total 5"));
+
+    // 5. Missing resource with If-None-Match: * still returns 404 (never 304)
+    let missing_res = client
+        .get(format!("http://{addr}/dicomweb/studies/1.2.3.404/series/1.2.3.404.1/metadata"))
+        .header("Authorization", "Bearer etag-token")
+        .header("If-None-Match", "*")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_res.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 6. New ingest bumps Lance dataset version, invalidating prior ETag
+    let wsi_files_2 = tomo::wsi::build_synthetic_wsi_pyramid_part10(
+        "1.2.826.0.1.3680043.88.2",
+        "1.2.826.0.1.3680043.88.2.1",
+        64,
+        &[(1, 1)],
+    )
+    .unwrap();
+    let raw_bytes_2: Vec<bytes::Bytes> = wsi_files_2.into_iter().map(bytes::Bytes::from).collect();
+    let parsed_2 = tomo::dicom_ingest::parse_dicom_instances(&raw_bytes_2).unwrap();
+    store.ingest(&parsed_2).await.unwrap();
+
+    let meta_after = client
+        .get(&meta_url)
+        .header("Authorization", "Bearer etag-token")
+        .header("If-None-Match", &meta_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(meta_after.status(), reqwest::StatusCode::OK);
+    let meta_etag_2 = meta_after
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_string();
+    assert_ne!(meta_etag, meta_etag_2);
+
+    server.abort();
+}

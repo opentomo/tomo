@@ -328,6 +328,7 @@ pub struct AppMetrics {
     rtstructs_created_total: AtomicU64,
     documents_created_total: AtomicU64,
     wsi_tiles_served_total: AtomicU64,
+    http_not_modified_total: AtomicU64,
     sc_created_total: AtomicU64,
     stow_pushes_total: RwLock<BTreeMap<&'static str, u64>>,
     study_complete_duration: LatencyHistogram,
@@ -394,6 +395,7 @@ impl AppMetrics {
             rtstructs_created_total: AtomicU64::new(0),
             documents_created_total: AtomicU64::new(0),
             wsi_tiles_served_total: AtomicU64::new(0),
+            http_not_modified_total: AtomicU64::new(0),
             sc_created_total: AtomicU64::new(0),
             stow_pushes_total: RwLock::new(BTreeMap::new()),
             study_complete_duration: LatencyHistogram::default(),
@@ -585,6 +587,10 @@ impl AppMetrics {
 
     pub fn record_wsi_tile_served(&self) {
         self.wsi_tiles_served_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_http_not_modified(&self) {
+        self.http_not_modified_total.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_sc_created(&self) {
@@ -1132,6 +1138,17 @@ impl AppMetrics {
             out,
             "tomo_wsi_tiles_served_total {}",
             self.wsi_tiles_served_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP tomo_http_not_modified_total Total HTTP 304 Not Modified responses served via ETag conditional requests."
+        );
+        let _ = writeln!(out, "# TYPE tomo_http_not_modified_total counter");
+        let _ = writeln!(
+            out,
+            "tomo_http_not_modified_total {}",
+            self.http_not_modified_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
