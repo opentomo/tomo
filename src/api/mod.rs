@@ -1174,6 +1174,14 @@ pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> 
             get(fhir_ups::fhir_get_diagnostic_report),
         )
         .route(
+            "/fhir/DocumentReference",
+            get(fhir_ups::fhir_search_document_references),
+        )
+        .route(
+            "/fhir/DocumentReference/{id}",
+            get(fhir_ups::fhir_get_document_reference),
+        )
+        .route(
             "/fhir/Task",
             get(fhir_ups::fhir_search_tasks).post(fhir_ups::fhir_create_task),
         )
