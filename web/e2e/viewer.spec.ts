@@ -348,6 +348,14 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
       }),
     );
 
+    await page.route('**/api/studies/**/key-objects', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ key_objects: [] }),
+      }),
+    );
+
     await page.route('**/api/sql/saved**', (route) =>
       route.fulfill({
         status: 200,

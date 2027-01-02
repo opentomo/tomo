@@ -1,9 +1,11 @@
 import { lazy, Suspense } from 'react';
-import type {
-  EncapsulatedPdfSummary,
-  GspsSummary,
-  RtStructSummary,
-  SeriesSummary,
+import {
+  type EncapsulatedPdfSummary,
+  fetchKeyObjectDicomBlob,
+  type GspsSummary,
+  type KosSummary,
+  type RtStructSummary,
+  type SeriesSummary,
 } from '../api/client';
 
 const LazyWsiViewerPanel = lazy(() =>
@@ -198,6 +200,86 @@ export function NonImagingSeriesView({
           />
         ) : (
           <p className="similar-status">Loading PDF document…</p>
+        )}
+      </section>
+    );
+  }
+
+  if (series.modality === 'KO') {
+    let parsedKos: KosSummary | null = null;
+    try {
+      const rawKos = series.sr_text.split('\n---\n')[0]?.trim();
+      if (rawKos?.startsWith('{')) {
+        parsedKos = JSON.parse(rawKos) as KosSummary;
+      }
+    } catch {
+      parsedKos = null;
+    }
+    return (
+      <section className="sr-report-card" aria-label="Key Object Selection">
+        <h2>
+          {parsedKos
+            ? `KOS: ${parsedKos.title.code_value} · ${parsedKos.title.code_meaning}`
+            : series.series_description}
+        </h2>
+        <p>
+          <strong>Patient:</strong> {series.patient_name} ({series.patient_id}) ·{' '}
+          <strong>Study:</strong> {series.study_description}
+        </p>
+        {parsedKos ? (
+          <>
+            <pre className="sr-report-pre">
+              {[
+                `Title: ${parsedKos.title.code_value} (${parsedKos.title.coding_scheme_designator}) — ${parsedKos.title.code_meaning}`,
+                parsedKos.description ? `Description: ${parsedKos.description}` : null,
+                parsedKos.retrieve_ae_title
+                  ? `Retrieve AE Title: ${parsedKos.retrieve_ae_title}`
+                  : null,
+                `Referenced Series: ${parsedKos.referenced_series_uids.length}`,
+                `Referenced Objects: ${parsedKos.referenced_objects.length}`,
+                ...parsedKos.referenced_objects.map(
+                  (obj, idx) =>
+                    `  [${idx + 1}] Series ${obj.series_instance_uid} / SOP ${obj.sop_instance_uid}${obj.frame_numbers.length > 0 ? ` (frames ${obj.frame_numbers.join(', ')})` : ''}`,
+                ),
+              ]
+                .filter((line): line is string => line !== null)
+                .join('\n')}
+            </pre>
+            <div className="toolbar-group">
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  void fetchKeyObjectDicomBlob(
+                    parsedKos.study_instance_uid,
+                    parsedKos.kos_series_instance_uid,
+                    parsedKos.kos_sop_instance_uid,
+                  ).then((blob) => {
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    const safeSop = parsedKos.kos_sop_instance_uid.replace(/[^a-zA-Z0-9._-]/g, '_');
+                    a.download = `kos-${safeSop}.dcm`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  });
+                }}
+              >
+                Download .dcm
+              </button>
+              {volumetricSibling && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => onSelectSeries(volumetricSibling)}
+                >
+                  Open Paired {volumetricSibling.modality} Volume ({volumetricSibling.frame_count} slices)
+                </button>
+              )}
+            </div>
+          </>
+        ) : (
+          <pre className="sr-report-pre">{series.sr_text || 'DICOM Key Object Selection (KO)'}</pre>
         )}
       </section>
     );

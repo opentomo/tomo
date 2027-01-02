@@ -2299,6 +2299,130 @@ export async function uploadSeriesEncapsulatedPdf(
   return (await res.json()) as CreateEncapsulatedPdfResponse;
 }
 
+export interface KosTitleCode {
+  code_value: string;
+  coding_scheme_designator: string;
+  code_meaning: string;
+}
+
+export interface KosReferencedObject {
+  study_instance_uid: string;
+  series_instance_uid: string;
+  sop_instance_uid: string;
+  sop_class_uid: string;
+  frame_numbers: number[];
+}
+
+export interface KosSummary {
+  study_instance_uid: string;
+  kos_series_instance_uid: string;
+  kos_sop_instance_uid: string;
+  series_description: string;
+  content_date: string;
+  content_time: string;
+  title: KosTitleCode;
+  description: string;
+  retrieve_ae_title?: string | null;
+  referenced_series_uids: string[];
+  referenced_objects: KosReferencedObject[];
+}
+
+export interface CreateKosReferenceInput {
+  series_instance_uid: string;
+  sop_instance_uid: string;
+  sop_class_uid?: string;
+  frame_numbers?: number[];
+}
+
+export interface CreateKosRequest {
+  title_code?: string;
+  title_meaning?: string;
+  description?: string;
+  series_description?: string;
+  retrieve_ae_title?: string;
+  references: CreateKosReferenceInput[];
+  deidentify?: boolean;
+}
+
+export interface CreateKosResponse {
+  kos_series_instance_uid: string;
+  kos_sop_instance_uid: string;
+  summary: KosSummary;
+  ingested_instances: number;
+}
+
+export const KOS_CID7010_TITLES: readonly KosTitleCode[] = [
+  { code_value: '113000', coding_scheme_designator: 'DCM', code_meaning: 'Of Interest' },
+  { code_value: '113001', coding_scheme_designator: 'DCM', code_meaning: 'Rejected for Quality Reasons' },
+  { code_value: '113002', coding_scheme_designator: 'DCM', code_meaning: 'For Referring Provider' },
+  { code_value: '113003', coding_scheme_designator: 'DCM', code_meaning: 'For Surgery' },
+  { code_value: '113004', coding_scheme_designator: 'DCM', code_meaning: 'For Teaching' },
+  { code_value: '113005', coding_scheme_designator: 'DCM', code_meaning: 'For Conference' },
+  { code_value: '113006', coding_scheme_designator: 'DCM', code_meaning: 'For Therapy' },
+  { code_value: '113007', coding_scheme_designator: 'DCM', code_meaning: 'For Patient' },
+  { code_value: '113008', coding_scheme_designator: 'DCM', code_meaning: 'For Peer Review' },
+  { code_value: '113009', coding_scheme_designator: 'DCM', code_meaning: 'For Research' },
+  { code_value: '113010', coding_scheme_designator: 'DCM', code_meaning: 'Quality Issue' },
+  { code_value: '113013', coding_scheme_designator: 'DCM', code_meaning: 'Best In Set' },
+  { code_value: '113018', coding_scheme_designator: 'DCM', code_meaning: 'For Printing' },
+  { code_value: '113020', coding_scheme_designator: 'DCM', code_meaning: 'For Report Attachment' },
+  { code_value: '113030', coding_scheme_designator: 'DCM', code_meaning: 'Manifest' },
+  { code_value: '113031', coding_scheme_designator: 'DCM', code_meaning: 'Signed Manifest' },
+];
+
+export async function fetchStudyKeyObjects(studyUid: string): Promise<KosSummary[]> {
+  const res = await apiFetch(
+    `/api/studies/${encodeURIComponent(studyUid)}/key-objects`,
+    {
+      headers: { Accept: 'application/json' },
+    },
+  );
+  if (!res.ok) {
+    throw new Error(`Failed loading key objects (${res.status})`);
+  }
+  const json = (await res.json()) as { key_objects?: KosSummary[] };
+  return json.key_objects ?? [];
+}
+
+export async function createStudyKeyObject(
+  studyUid: string,
+  req: CreateKosRequest,
+): Promise<CreateKosResponse> {
+  const res = await apiFetch(
+    `/api/studies/${encodeURIComponent(studyUid)}/key-objects`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(req),
+    },
+  );
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Failed creating key object (${res.status}): ${errText}`);
+  }
+  return (await res.json()) as CreateKosResponse;
+}
+
+export async function fetchKeyObjectDicomBlob(
+  studyUid: string,
+  kosSeriesUid: string,
+  kosSopUid: string,
+): Promise<Blob> {
+  const res = await apiFetch(
+    `/api/studies/${encodeURIComponent(studyUid)}/key-objects/${encodeURIComponent(kosSeriesUid)}/${encodeURIComponent(kosSopUid)}/dicom`,
+    {
+      headers: { Accept: 'application/dicom' },
+    },
+  );
+  if (!res.ok) {
+    throw new Error(`Failed downloading KOS DICOM (${res.status})`);
+  }
+  return res.blob();
+}
+
 export async function fetchEncapsulatedPdfBlob(
   studyUid: string,
   seriesUid: string,

@@ -128,6 +128,10 @@ pub fn classify_http_route(path: &str) -> &'static str {
                 "/api/studies/{study}/series/{series}/documents/pdf"
             } else if p.ends_with("/documents") {
                 "/api/studies/{study}/documents"
+            } else if p.ends_with("/key-objects") {
+                "/api/studies/{study}/key-objects"
+            } else if p.contains("/key-objects/") && p.ends_with("/dicom") {
+                "/api/studies/{study}/key-objects/{series}/{sop}/dicom"
             } else if p.ends_with("/pdf") {
                 "/api/studies/{study}/series/{series}/instances/{sop}/pdf"
             } else if p.ends_with("/wsi/pyramid") {
@@ -327,6 +331,7 @@ pub struct AppMetrics {
     gsps_created_total: AtomicU64,
     rtstructs_created_total: AtomicU64,
     documents_created_total: AtomicU64,
+    kos_created_total: AtomicU64,
     wsi_tiles_served_total: AtomicU64,
     http_not_modified_total: AtomicU64,
     sc_created_total: AtomicU64,
@@ -394,6 +399,7 @@ impl AppMetrics {
             gsps_created_total: AtomicU64::new(0),
             rtstructs_created_total: AtomicU64::new(0),
             documents_created_total: AtomicU64::new(0),
+            kos_created_total: AtomicU64::new(0),
             wsi_tiles_served_total: AtomicU64::new(0),
             http_not_modified_total: AtomicU64::new(0),
             sc_created_total: AtomicU64::new(0),
@@ -583,6 +589,10 @@ impl AppMetrics {
 
     pub fn record_document_created(&self) {
         self.documents_created_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_kos_created(&self) {
+        self.kos_created_total.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_wsi_tile_served(&self) {
@@ -1127,6 +1137,17 @@ impl AppMetrics {
             out,
             "tomo_documents_created_total {}",
             self.documents_created_total.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP tomo_kos_created_total Total DICOM Key Object Selection (KOS) documents created."
+        );
+        let _ = writeln!(out, "# TYPE tomo_kos_created_total counter");
+        let _ = writeln!(
+            out,
+            "tomo_kos_created_total {}",
+            self.kos_created_total.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(

@@ -17,6 +17,7 @@ use crate::inference::{
     available_models, execute_inference, mask_u8_to_decoded_nifti, InferenceRequest,
     MODEL_RADIOMICS_QC,
 };
+use crate::kos::{build_kos_part10, rebuild_kos_part10, CreateKosRequest, KosReferencedObject};
 use crate::metrics::audit_ingest;
 use crate::nifti::{
     build_dicom_seg_from_nifti_mask, decode_nifti_volume, encode_nifti_volume,
@@ -264,6 +265,180 @@ pub(super) async fn get_study_documents(
         "study_instance_uid": study,
         "documents": documents,
     })))
+}
+
+pub(super) async fn get_study_key_objects(
+    State(state): State<AppState>,
+    AxumPath(study): AxumPath<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let key_objects = state.store.get_study_key_objects(&study).await?;
+    Ok(Json(serde_json::json!({
+        "study_instance_uid": study,
+        "key_objects": key_objects,
+    })))
+}
+
+pub(super) async fn create_study_key_object(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath(study): AxumPath<String>,
+    Json(req): Json<CreateKosRequest>,
+) -> Result<Response, ApiError> {
+    if req.references.is_empty() {
+        return Err(ApiError::BadRequest(
+            "KOS must reference at least one DICOM object".to_string(),
+        ));
+    }
+
+    let study_parent = state
+        .store
+        .get_study_first_series_summary(&study)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("study not found: {study}")))?;
+
+    let mut sop_classes: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut distinct_series: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for r in &req.references {
+        if r.sop_class_uid.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            distinct_series.insert(r.series_instance_uid.clone());
+        }
+    }
+    for ref_series in distinct_series {
+        if let Ok(frames) = state
+            .store
+            .get_series_frame_descriptors(&study, &ref_series)
+            .await
+        {
+            for f in frames {
+                if !f.sop_class_uid.trim().is_empty() {
+                    sop_classes.insert((ref_series.clone(), f.sop_instance_uid), f.sop_class_uid);
+                }
+            }
+        }
+    }
+
+    let resolved_refs: Vec<KosReferencedObject> = req
+        .references
+        .iter()
+        .map(|r| {
+            let sop_class_uid = r
+                .sop_class_uid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    sop_classes
+                        .get(&(r.series_instance_uid.clone(), r.sop_instance_uid.clone()))
+                        .cloned()
+                })
+                .unwrap_or_else(|| "1.2.840.10008.5.1.4.1.1.2".to_string());
+            KosReferencedObject {
+                study_instance_uid: study.clone(),
+                series_instance_uid: r.series_instance_uid.trim().to_string(),
+                sop_instance_uid: r.sop_instance_uid.trim().to_string(),
+                sop_class_uid,
+                frame_numbers: r.frame_numbers.clone(),
+            }
+        })
+        .collect();
+
+    let deid = effective_deid(&state.config.deid, req.deidentify);
+    let generated = build_kos_part10(&study_parent, &req, &resolved_refs)
+        .map_err(ApiError::BadRequest)?;
+    let raw_bytes = Bytes::from(generated.dcm_bytes.clone());
+    let parsed = tokio::task::spawn_blocking(move || {
+        parse_dicom_instances_with_deid(&[raw_bytes], deid.as_ref())
+    })
+    .await
+    .map_err(|e| ApiError::BadRequest(e.to_string()))??;
+
+    let report = state.store.ingest(&parsed).await?;
+    state.store.invalidate_cache().await;
+    state
+        .metrics
+        .record_ingest(report.series_ingested, report.frames_ingested);
+    state.metrics.record_kos_created();
+    state.audit.record(
+        "kos_created",
+        "ok",
+        auth_ext.as_ref().map(|Extension(c)| c),
+        serde_json::json!({
+            "study_instance_uid": generated.study_instance_uid,
+            "kos_series_instance_uid": generated.series_instance_uid,
+            "kos_sop_instance_uid": generated.sop_instance_uid,
+            "title_code": generated.summary.title.code_value,
+            "title_meaning": generated.summary.title.code_meaning,
+            "reference_count": generated.summary.referenced_objects.len(),
+        }),
+    );
+    emit_domain_event(
+        &state,
+        "kos.created",
+        serde_json::json!({
+            "study_instance_uid": generated.study_instance_uid,
+            "kos_series_instance_uid": generated.series_instance_uid,
+            "kos_sop_instance_uid": generated.sop_instance_uid,
+            "title_code": generated.summary.title.code_value,
+            "title_meaning": generated.summary.title.code_meaning,
+            "reference_count": generated.summary.referenced_objects.len(),
+        }),
+    );
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "kos_series_instance_uid": generated.series_instance_uid,
+            "kos_sop_instance_uid": generated.sop_instance_uid,
+            "summary": generated.summary,
+            "ingested_instances": report.series_ingested,
+        })),
+    )
+        .into_response())
+}
+
+pub(super) async fn download_study_key_object_dicom(
+    State(state): State<AppState>,
+    AxumPath((study, series, sop)): AxumPath<(String, String, String)>,
+) -> Result<Response, ApiError> {
+    let key_objects = state.store.get_study_key_objects(&study).await?;
+    let Some(summary) = key_objects
+        .into_iter()
+        .find(|k| k.kos_series_instance_uid == series && k.kos_sop_instance_uid == sop)
+    else {
+        return Err(ApiError::NotFound(format!(
+            "key object selection not found: {study}/{series}/{sop}"
+        )));
+    };
+    let kos_series = state
+        .store
+        .get_series_summary(&study, &series)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("KOS series not found: {study}/{series}")))?;
+
+    let dcm_bytes = rebuild_kos_part10(&kos_series, &summary).map_err(ApiError::BadRequest)?;
+    let safe_sop: String = sop
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    let filename = if safe_sop.is_empty() {
+        "kos.dcm".to_string()
+    } else {
+        format!("kos-{safe_sop}.dcm")
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/dicom")
+        .header(
+            CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .header(axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(axum::http::header::CACHE_CONTROL, "private, no-store")
+        .body(Body::from(dcm_bytes))
+        .map_err(|e| ApiError::BadRequest(e.to_string()))
 }
 
 pub(super) async fn get_encapsulated_pdf(

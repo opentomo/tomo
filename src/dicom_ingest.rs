@@ -14,6 +14,7 @@ use crate::encapsulated_pdf::{
     TAG_ENCAPSULATED_DOCUMENT,
 };
 use crate::gsps::{parse_gsps_from_dicom_json, GSPS_SOP_CLASS_UID};
+use crate::kos::{parse_kos_from_dicom_object, KOS_SOP_CLASS_UID};
 use crate::rtstruct::{
     extract_rtstruct_referenced_series_uids, parse_rtstruct_from_dicom_object, RTSTRUCT_SOP_CLASS_UID,
 };
@@ -675,7 +676,7 @@ fn parse_single_dicom(bytes: &[u8], deid: Option<&DeidConfig>) -> Result<ParsedI
     let study_date = opt_str(ds, tags::STUDY_DATE).unwrap_or_default();
     let study_description =
         opt_str(ds, tags::STUDY_DESCRIPTION).unwrap_or_else(|| "DICOM Study".to_string());
-    let modality = opt_str(ds, tags::MODALITY).unwrap_or_else(|| "OT".to_string());
+    let mut modality = opt_str(ds, tags::MODALITY).unwrap_or_else(|| "OT".to_string());
     let body_part_examined = opt_str(ds, tags::BODY_PART_EXAMINED).unwrap_or_default();
     let series_number = opt_i32(ds, tags::SERIES_NUMBER).unwrap_or(1);
     let series_description =
@@ -718,6 +719,10 @@ fn parse_single_dicom(bytes: &[u8], deid: Option<&DeidConfig>) -> Result<ParsedI
     let is_seg = modality == "SEG" || sop_class_uid == SEGMENTATION_STORAGE_UID;
     let is_pr = modality == "PR" || sop_class_uid == GSPS_SOP_CLASS_UID;
     let is_rtstruct = modality == "RTSTRUCT" || sop_class_uid == RTSTRUCT_SOP_CLASS_UID;
+    let is_kos = modality == "KO" || sop_class_uid == KOS_SOP_CLASS_UID;
+    if is_kos && modality != "KO" {
+        modality = "KO".to_string();
+    }
     let is_encapsulated_pdf = sop_class_uid == ENCAPSULATED_PDF_SOP_CLASS_UID;
     let encapsulated_pdf_bytes = if is_encapsulated_pdf {
         extract_encapsulated_pdf_bytes(ds)
@@ -725,7 +730,24 @@ fn parse_single_dicom(bytes: &[u8], deid: Option<&DeidConfig>) -> Result<ParsedI
         None
     };
 
-    let sr_text = if modality == "SR" || ds.element_opt(tags::CONTENT_SEQUENCE).ok().flatten().is_some()
+    let sr_text = if is_kos {
+        if let Some(summary) = parse_kos_from_dicom_object(
+            ds,
+            &study_uid,
+            &series_uid,
+            &sop_uid,
+            &series_description,
+        ) {
+            serde_json::to_string(&summary)?
+        } else {
+            extract_sr_text(ds)
+        }
+    } else if modality == "SR"
+        || ds
+            .element_opt(tags::CONTENT_SEQUENCE)
+            .ok()
+            .flatten()
+            .is_some()
     {
         extract_sr_text(ds)
     } else if is_seg {

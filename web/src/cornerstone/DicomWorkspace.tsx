@@ -39,10 +39,13 @@ import {
   fetchSeriesSegmentations,
   fetchSimilarFrames,
   fetchStudyDocuments,
+  fetchStudyKeyObjects,
   type FrameDescriptor,
   getPresetsForModality,
   type GspsSummary,
   type GspsTextAnnotation,
+  type KosReferencedObject,
+  type KosSummary,
   projectRtPointToPixel,
   type RtStructSummary,
   type SegmentationMetadata,
@@ -113,6 +116,7 @@ import { DocumentsDrawer } from './drawers/DocumentsDrawer';
 import { GspsDrawer } from './drawers/GspsDrawer';
 import { HeaderInspectorDrawer } from './drawers/HeaderInspectorDrawer';
 import { HistogramDrawer } from './drawers/HistogramDrawer';
+import { KeyObjectsDrawer } from './drawers/KeyObjectsDrawer';
 import { MeasurementsDrawer } from './drawers/MeasurementsDrawer';
 import { RtStructDrawer } from './drawers/RtStructDrawer';
 import { SimilarSlicesDrawer } from './drawers/SimilarSlicesDrawer';
@@ -124,6 +128,7 @@ import {
   COHORT_TAG_PATTERN,
   EMPTY_DOCUMENTS,
   EMPTY_FRAMES,
+  EMPTY_KEY_OBJECTS,
   EMPTY_PRESENTATION_STATES,
   EMPTY_RTSTRUCTS,
   EMPTY_SEGMENTATIONS,
@@ -198,6 +203,7 @@ export function DicomWorkspace({
     presentationStates: GspsSummary[];
     rtstructs: RtStructSummary[];
     documents: EncapsulatedPdfSummary[];
+    keyObjects: KosSummary[];
     frameGeometries: Record<string, SliceGeometry>;
   }>({
     seriesUid: null,
@@ -206,6 +212,7 @@ export function DicomWorkspace({
     presentationStates: EMPTY_PRESENTATION_STATES,
     rtstructs: EMPTY_RTSTRUCTS,
     documents: EMPTY_DOCUMENTS,
+    keyObjects: EMPTY_KEY_OBJECTS,
     frameGeometries: {},
   });
   const isSeriesDataCurrent =
@@ -219,6 +226,7 @@ export function DicomWorkspace({
     : EMPTY_PRESENTATION_STATES;
   const rtstructs = isSeriesDataCurrent ? seriesData.rtstructs : EMPTY_RTSTRUCTS;
   const documents = isSeriesDataCurrent ? seriesData.documents : EMPTY_DOCUMENTS;
+  const keyObjects = isSeriesDataCurrent ? seriesData.keyObjects : EMPTY_KEY_OBJECTS;
   const frameGeometries = isSeriesDataCurrent ? seriesData.frameGeometries : {};
   const [sliceIndex, setSliceIndex] = useState<number>(0);
   const [loadStatus, setLoadStatus] = useState<string>('Select a series to load');
@@ -275,6 +283,7 @@ export function DicomWorkspace({
   const [hiddenRtRois, setHiddenRtRois] = useState<Record<string, boolean>>({});
   const [rtFillOpacity, setRtFillOpacity] = useState<number>(0.18);
   const [showDocuments, setShowDocuments] = useState<boolean>(false);
+  const [showKeyObjects, setShowKeyObjects] = useState<boolean>(false);
   const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
   const [pdfLoadError, setPdfLoadError] = useState<string | null>(null);
   const [pdfTitleInput, setPdfTitleInput] = useState<string>('Clinical Report');
@@ -399,6 +408,7 @@ export function DicomWorkspace({
       presentationStates: EMPTY_PRESENTATION_STATES,
       rtstructs: EMPTY_RTSTRUCTS,
       documents: EMPTY_DOCUMENTS,
+      keyObjects: EMPTY_KEY_OBJECTS,
       frameGeometries: {},
     });
     setCompareFrames(EMPTY_FRAMES);
@@ -442,6 +452,7 @@ export function DicomWorkspace({
     setShowRtStructs(false);
     setHiddenRtRois({});
     setShowDocuments(false);
+    setShowKeyObjects(false);
     setPdfUploadStatus(null);
     setPdfUploadError(null);
     headerCacheRef.current.clear();
@@ -537,7 +548,7 @@ export function DicomWorkspace({
 
       try {
         await initCornerstoneOnce();
-        const [metaList, manifest, segList, gspsList, rtList, docList] = await Promise.all([
+        const [metaList, manifest, segList, gspsList, rtList, docList, kosList] = await Promise.all([
           fetchSeriesMetadata(
             activeSeries.study_instance_uid,
             activeSeries.series_instance_uid,
@@ -549,7 +560,8 @@ export function DicomWorkspace({
           activeSeries.modality === 'SEG' ||
           activeSeries.modality === 'PR' ||
           activeSeries.modality === 'RTSTRUCT' ||
-          activeSeries.modality === 'DOC'
+          activeSeries.modality === 'DOC' ||
+          activeSeries.modality === 'KO'
             ? Promise.resolve([])
             : fetchSeriesSegmentations(
                 activeSeries.study_instance_uid,
@@ -558,7 +570,8 @@ export function DicomWorkspace({
           activeSeries.modality === 'SEG' ||
           activeSeries.modality === 'PR' ||
           activeSeries.modality === 'RTSTRUCT' ||
-          activeSeries.modality === 'DOC'
+          activeSeries.modality === 'DOC' ||
+          activeSeries.modality === 'KO'
             ? Promise.resolve([])
             : fetchSeriesPresentationStates(
                 activeSeries.study_instance_uid,
@@ -567,7 +580,8 @@ export function DicomWorkspace({
           activeSeries.modality === 'SEG' ||
           activeSeries.modality === 'PR' ||
           activeSeries.modality === 'RTSTRUCT' ||
-          activeSeries.modality === 'DOC'
+          activeSeries.modality === 'DOC' ||
+          activeSeries.modality === 'KO'
             ? Promise.resolve([])
             : fetchSeriesRtStructs(
                 activeSeries.study_instance_uid,
@@ -576,9 +590,17 @@ export function DicomWorkspace({
           activeSeries.modality === 'SEG' ||
           activeSeries.modality === 'PR' ||
           activeSeries.modality === 'RTSTRUCT' ||
-          activeSeries.modality === 'DOC'
+          activeSeries.modality === 'DOC' ||
+          activeSeries.modality === 'KO'
             ? Promise.resolve([])
             : fetchStudyDocuments(activeSeries.study_instance_uid).catch(() => []),
+          activeSeries.modality === 'SEG' ||
+          activeSeries.modality === 'PR' ||
+          activeSeries.modality === 'RTSTRUCT' ||
+          activeSeries.modality === 'DOC' ||
+          activeSeries.modality === 'KO'
+            ? Promise.resolve([])
+            : fetchStudyKeyObjects(activeSeries.study_instance_uid).catch(() => []),
         ]);
 
         if (cancelled) return;
@@ -590,6 +612,7 @@ export function DicomWorkspace({
           presentationStates: gspsList,
           rtstructs: rtList,
           documents: docList,
+          keyObjects: kosList,
           frameGeometries: extractFrameGeometries(
             metaList,
             activeSeries.rows,
@@ -1537,6 +1560,7 @@ export function DicomWorkspace({
     setShowHeaderInspector(false);
     setShowHistogram(false);
     setShowGsps(false);
+    setShowKeyObjects(false);
     setShowSimilar(true);
     setSimilarLoading(true);
     setSimilarError(null);
@@ -1564,6 +1588,7 @@ export function DicomWorkspace({
     setShowHeaderInspector(false);
     setShowHistogram(false);
     setShowGsps(false);
+    setShowKeyObjects(false);
     setShowMeasurements((prev) => !prev);
     syncMeasurements();
   };
@@ -1575,6 +1600,7 @@ export function DicomWorkspace({
     setShowHeaderInspector(false);
     setShowHistogram(false);
     setShowGsps(false);
+    setShowKeyObjects(false);
     setReportCopyStatus(null);
     setShowReports((prev) => !prev);
   };
@@ -1586,6 +1612,7 @@ export function DicomWorkspace({
     setShowHeaderInspector(false);
     setShowHistogram(false);
     setShowGsps(false);
+    setShowKeyObjects(false);
     setTagError(null);
     setTagStatus(null);
     setTagInteracted(false);
@@ -1599,6 +1626,7 @@ export function DicomWorkspace({
     setShowTags(false);
     setShowHistogram(false);
     setShowGsps(false);
+    setShowKeyObjects(false);
     setHeaderCopyStatus(null);
     setShowHeaderInspector((prev) => !prev);
   }, []);
@@ -1610,6 +1638,7 @@ export function DicomWorkspace({
     setShowTags(false);
     setShowHeaderInspector(false);
     setShowGsps(false);
+    setShowKeyObjects(false);
     setShowHistogram((prev) => !prev);
   }, []);
 
@@ -1621,6 +1650,7 @@ export function DicomWorkspace({
     setShowHeaderInspector(false);
     setShowHistogram(false);
     setShowRtStructs(false);
+    setShowKeyObjects(false);
     setGspsError(null);
     setGspsStatus(null);
     setShowGsps((prev) => !prev);
@@ -1635,6 +1665,7 @@ export function DicomWorkspace({
     setShowHistogram(false);
     setShowGsps(false);
     setShowDocuments(false);
+    setShowKeyObjects(false);
     setShowRtStructs((prev) => !prev);
   }, []);
 
@@ -1647,9 +1678,23 @@ export function DicomWorkspace({
     setShowHistogram(false);
     setShowGsps(false);
     setShowRtStructs(false);
+    setShowKeyObjects(false);
     setPdfUploadError(null);
     setPdfUploadStatus(null);
     setShowDocuments((prev) => !prev);
+  }, []);
+
+  const handleToggleKeyObjects = useCallback(() => {
+    setShowSimilar(false);
+    setShowMeasurements(false);
+    setShowReports(false);
+    setShowTags(false);
+    setShowHeaderInspector(false);
+    setShowHistogram(false);
+    setShowGsps(false);
+    setShowRtStructs(false);
+    setShowDocuments(false);
+    setShowKeyObjects((prev) => !prev);
   }, []);
 
   useEffect(() => {
@@ -2345,6 +2390,9 @@ export function DicomWorkspace({
           setShowHeaderInspector(false);
           setShowHistogram(false);
           setShowGsps(false);
+          setShowRtStructs(false);
+          setShowDocuments(false);
+          setShowKeyObjects(false);
           break;
         case 'sliceDelta': {
           setCinePlaying(false);
@@ -2430,6 +2478,7 @@ export function DicomWorkspace({
     series.modality === 'RTSTRUCT' ||
     series.modality === 'SM' ||
     series.modality === 'DOC' ||
+    series.modality === 'KO' ||
     series.modality === 'SR' ||
     series.frame_count === 0
   ) {
@@ -2696,6 +2745,14 @@ export function DicomWorkspace({
             onClick={handleToggleDocuments}
           >
             {documents.length > 0 ? `Docs (${documents.length})` : 'Docs'}
+          </button>
+          <button
+            type="button"
+            className="btn"
+            aria-expanded={showKeyObjects}
+            onClick={handleToggleKeyObjects}
+          >
+            {keyObjects.length > 0 ? `Key Objects (${keyObjects.length})` : 'Key Objects'}
           </button>
           <button
             type="button"
@@ -3340,6 +3397,40 @@ export function DicomWorkspace({
             }
             onCatalogUpdated={onCatalogUpdated}
             onClose={() => setShowDocuments(false)}
+          />
+        )}
+
+        {showKeyObjects && (
+          <KeyObjectsDrawer
+            series={series}
+            activeFrame={activeFrame}
+            keyObjects={keyObjects}
+            canAnnotate={canAnnotate}
+            deidentifyEnabled={deidentifyEnabled}
+            onKeyObjectCreated={(kos) =>
+              setSeriesData((prev) =>
+                prev.seriesUid === series.series_instance_uid
+                  ? { ...prev, keyObjects: [...prev.keyObjects, kos] }
+                  : prev,
+              )
+            }
+            onJumpToReference={(ref: KosReferencedObject) => {
+              if (ref.series_instance_uid === series.series_instance_uid) {
+                const targetFrame = ref.frame_numbers[0];
+                const idx = frames.findIndex(
+                  (f) =>
+                    f.sop_instance_uid === ref.sop_instance_uid &&
+                    (targetFrame === undefined || f.frame_number === targetFrame),
+                );
+                if (idx >= 0) {
+                  void handleSliceChange(idx);
+                }
+              } else if (ref.series_instance_uid) {
+                onNavigateToSlice?.(ref.series_instance_uid, 0);
+              }
+            }}
+            onCatalogUpdated={onCatalogUpdated}
+            onClose={() => setShowKeyObjects(false)}
           />
         )}
 

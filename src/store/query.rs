@@ -405,6 +405,27 @@ impl DicomLanceStore {
             .next())
     }
 
+    /// Looks up the first series summary row for a study without fetching pixel payloads.
+    pub async fn get_study_first_series_summary(
+        &self,
+        study_uid: &str,
+    ) -> Result<Option<SeriesSummary>, StoreError> {
+        let Some(dataset) = self.get_series_dataset().await? else {
+            return Ok(None);
+        };
+        let safe_study = validate_sql_literal(study_uid, "study_instance_uid")?;
+
+        let mut scanner = dataset.scan();
+        scanner.project(&Self::series_projection_for(&dataset))?;
+        scanner.filter(&format!("study_instance_uid = '{safe_study}'"))?;
+        scanner.limit(Some(1), None)?;
+
+        let batches: Vec<RecordBatch> = scanner.try_into_stream().await?.try_collect().await?;
+        Ok(Self::extract_series_rows(&batches, None, false)
+            .into_iter()
+            .next())
+    }
+
     pub(super) async fn checkout_dataset_version(
         dataset: &Arc<Dataset>,
         version: Option<u64>,

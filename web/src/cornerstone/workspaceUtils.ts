@@ -14,6 +14,7 @@ import type {
   EncapsulatedPdfSummary,
   FrameDescriptor,
   GspsSummary,
+  KosSummary,
   RtStructSummary,
   SegmentationMetadata,
 } from '../api/client';
@@ -87,6 +88,7 @@ export const EMPTY_SEGMENTATIONS: SegmentationMetadata[] = [];
 export const EMPTY_PRESENTATION_STATES: GspsSummary[] = [];
 export const EMPTY_RTSTRUCTS: RtStructSummary[] = [];
 export const EMPTY_DOCUMENTS: EncapsulatedPdfSummary[] = [];
+export const EMPTY_KEY_OBJECTS: KosSummary[] = [];
 
 export interface SliceGeometry {
   ipp: [number, number, number];

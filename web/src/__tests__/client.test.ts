@@ -21,6 +21,7 @@ import {
   createSecondaryCapture,
   createSeriesPresentationState,
   createSeriesRtStruct,
+  createStudyKeyObject,
   createWebhookTarget,
   deleteSeries,
   deleteGatewayPeer,
@@ -43,10 +44,12 @@ import {
   fetchInstanceWadoMetadata,
   fetchJob,
   fetchJobs,
+  fetchKeyObjectDicomBlob,
   fetchSavedSqlQueries,
   fetchSeriesPresentationStates,
   fetchSeriesRtStructs,
   fetchStudyDocuments,
+  fetchStudyKeyObjects,
   fetchWebhooks,
   fetchWsiPyramid,
   fetchWsiTileBlob,
@@ -2669,6 +2672,93 @@ describe('DICOM Lance API helpers', () => {
     const mwl = await queryGatewayMwl({ source_ae: 'RIS_MWL', modality: 'CT' });
     expect(mwl.count).toBe(1);
     expect(mwl.items[0].accession_number).toBe('ACC-9');
+  });
+
+  it('lists, creates, and downloads DICOM Key Object Selections (KOS)', async () => {
+    configureApiClient({ baseUrl: 'http://localhost:8090' });
+    const mockSummary = {
+      study_instance_uid: '1.2.3',
+      kos_series_instance_uid: '2.25.100',
+      kos_sop_instance_uid: '2.25.101',
+      series_description: 'KOS: For Teaching',
+      content_date: '20270101',
+      content_time: '120000',
+      title: {
+        code_value: '113004',
+        coding_scheme_designator: 'DCM',
+        code_meaning: 'For Teaching',
+      },
+      description: 'Key nodule slice',
+      retrieve_ae_title: 'TOMO_PACS',
+      referenced_series_uids: ['1.2.3.1'],
+      referenced_objects: [
+        {
+          study_instance_uid: '1.2.3',
+          series_instance_uid: '1.2.3.1',
+          sop_instance_uid: '1.2.3.1.1',
+          sop_class_uid: '1.2.840.10008.5.1.4.1.1.2',
+          frame_numbers: [1],
+        },
+      ],
+    };
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ study_instance_uid: '1.2.3', key_objects: [mockSummary] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            kos_series_instance_uid: '2.25.100',
+            kos_sop_instance_uid: '2.25.101',
+            summary: mockSummary,
+            ingested_instances: 1,
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(new Uint8Array([0x44, 0x49, 0x43, 0x4d]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/dicom' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const listed = await fetchStudyKeyObjects('1.2.3');
+    expect(listed).toHaveLength(1);
+    expect(listed[0].title.code_value).toBe('113004');
+    expect(listed[0].retrieve_ae_title).toBe('TOMO_PACS');
+
+    const created = await createStudyKeyObject('1.2.3', {
+      title_code: '113004',
+      description: 'Key nodule slice',
+      retrieve_ae_title: 'TOMO_PACS',
+      references: [
+        {
+          series_instance_uid: '1.2.3.1',
+          sop_instance_uid: '1.2.3.1.1',
+          frame_numbers: [1],
+        },
+      ],
+    });
+    expect(created.kos_sop_instance_uid).toBe('2.25.101');
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      'http://localhost:8090/api/studies/1.2.3/key-objects',
+      expect.objectContaining({ method: 'POST' }),
+    );
+
+    const blob = await fetchKeyObjectDicomBlob('1.2.3', '2.25.100', '2.25.101');
+    expect(blob.size).toBe(4);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      'http://localhost:8090/api/studies/1.2.3/key-objects/2.25.100/2.25.101/dicom',
+      expect.anything(),
+    );
   });
 
   afterEach(() => {

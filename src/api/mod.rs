@@ -1023,6 +1023,14 @@ pub fn build_router_from_state(state: AppState, static_dir: Option<PathBuf>) -> 
             get(clinical::get_study_documents),
         )
         .route(
+            "/api/studies/{study}/key-objects",
+            get(clinical::get_study_key_objects).post(clinical::create_study_key_object),
+        )
+        .route(
+            "/api/studies/{study}/key-objects/{series}/{sop}/dicom",
+            get(clinical::download_study_key_object_dicom),
+        )
+        .route(
             "/api/studies/{study}/series/{series}/instances/{sop}/pdf",
             get(clinical::get_encapsulated_pdf),
         )
