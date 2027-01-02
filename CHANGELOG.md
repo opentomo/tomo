@@ -4,6 +4,26 @@ All notable changes to **Tomo (`dicom-lance`)** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.30.0] - 2027-01-01
+
+### Added
+- **DICOM Key Object Selection (`KOS`, `1.2.840.10008.5.1.4.1.1.88.59`, `#78`)**:
+  - Added `src/kos.rs` implementing PS3.3 TID 2010 / CID 7010 Key Object Selection parsing (`parse_kos_from_dicom_object`), Part-10 creation (`build_kos_part10`), and lossless Part-10 re-encoding (`rebuild_kos_part10`) with 16 standard CID 7010 title codes (including `113000 Of Interest`, `113004 For Teaching`, `113030 Manifest`, and `113031 Signed Manifest` for IHE XDS-I.b interoperability).
+  - Added `GET` (`read`) / `POST` (`annotate`) `/api/studies/{study}/key-objects` (with strictly optional de-identification), `GET /api/studies/{study}/key-objects/{series}/{sop}/dicom`, `tomo_kos_created_total`, `kos.created` SSE/webhook events, OpenAPI 3.1 docs, `DEFAULT_C_GET_STORAGE_SOP_CLASSES` registration, and updated the DICOM Conformance Statement (30 Storage SOP Classes).
+  - Added accessible `KeyObjectsDrawer` (`web/src/cornerstone/drawers/KeyObjectsDrawer.tsx`) for inspecting key objects, jumping to referenced frames/series, downloading `.dcm` manifests, and flagging active frames, plus a `KO` series card in `NonImagingSeriesView.tsx`.
+- **HTTP ETag & `If-None-Match` (`304 Not Modified`) Caching (`#76`)**:
+  - Added `src/api/etag.rs` (length-prefixed SHA-256 strong ETag, RFC 9110 §13.1.2 weak-comparison `If-None-Match` matcher, `304 Not Modified` builder), O(1) cached `DicomLanceStore::current_dataset_versions()`, `tomo_http_not_modified_total`, and CORS `If-None-Match` / `ETag` header support.
+  - Enabled conditional `304` short-circuiting across WADO-RS metadata (`private, no-cache`, `Vary: Origin, Host`), WADO-RS frames (before Blob V2 reads when no `Range` header), WADO-RS/WADO-URI rendered images, WSI tiles (before Blob V2 reads & JPEG/PNG encoding), and series thumbnails, with automatic Lance dataset version invalidation and PHI-safe `private, max-age=300` headers.
+
+### Performance
+- **Web Workstation Bundle Code-Splitting (`#77`)**:
+  - Lazy-loaded `DicomWorkspace` (`web/src/App.tsx`) and `WsiViewerPanel` (`web/src/cornerstone/NonImagingSeriesView.tsx`) via `React.lazy` + `<Suspense>`, guarded `purgeCornerstoneMemory()`, and moved unmount cleanup into `DicomWorkspace`.
+  - Added Rollup `manualChunks` in `web/vite.config.ts` (`vendor-react`, `vendor-preload`, `vendor-cornerstone-tools`, `vendor-cornerstone-core`, `vendor-vtk`), reducing initial JS payload by 81.8% (`2,293.39 kB` → `416.92 kB` raw; `642.31 kB` → `115.21 kB` gzip) with zero Cornerstone3D/VTK.js `modulepreload` entries in `dist/index.html`.
+
+### Changed
+- **Backend Modularization (`#69`, `#70`, `#71`, `#72`)**: Split monolithic `src/api.rs`, `src/dimse.rs`, `src/cli.rs`, and `src/store.rs` into cohesive domain submodule trees (`src/api/`, `src/dimse/`, `src/cli/`, `src/store/`) with 100% preserved public re-exports.
+- **Web Workstation Modularization (`#73`, `#74`, `#75`)**: Extracted all 18 modal dialogs from `web/src/App.tsx` (−77.3% lines) into `web/src/components/` and extracted 9 drawers, `GspsOverlayLayer`, `NonImagingSeriesView`, `SliceScrubberBar`, and `workspaceUtils` from `web/src/cornerstone/DicomWorkspace.tsx`.
+
 ## [0.29.0] - 2026-12-31
 
 ### Added
