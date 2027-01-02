@@ -1091,6 +1091,34 @@ pub fn build_openapi_spec() -> Value {
     );
     add_path(
         &mut paths,
+        "/fhir/DocumentReference",
+        json!({
+            "get": op(
+                "HL7 FHIR R4 search DocumentReference resources mapped from DICOM Encapsulated PDF (DOC) and Key Object Selection (KO / IHE XDS-I.b) objects",
+                "read",
+                &["FHIR R4"],
+                Some(json!({
+                    "parameters": [
+                        { "name": "patient", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "type", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "category", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "related", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "date", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "identifier", "in": "query", "required": false, "schema": { "type": "string" } },
+                        { "name": "_count", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 1, "maximum": 200 } },
+                        { "name": "_offset", "in": "query", "required": false, "schema": { "type": "integer", "minimum": 0 } }
+                    ]
+                })),
+            )
+        }),
+    );
+    add_path(
+        &mut paths,
+        "/fhir/DocumentReference/{id}",
+        json!({ "get": op("HL7 FHIR R4 read DocumentReference resource by SOPInstanceUID or SeriesInstanceUID", "read", &["FHIR R4"], None) }),
+    );
+    add_path(
+        &mut paths,
         "/fhir/Task",
         json!({
             "get": op(

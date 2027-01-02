@@ -8,11 +8,14 @@ use axum::Json;
 use bytes::Bytes;
 use serde::Deserialize;
 
+use crate::encapsulated_pdf::EncapsulatedPdfSummary;
 use crate::fhir::{
     build_capability_statement, build_diagnostic_report, build_fhir_task, build_imaging_study,
-    build_searchset_bundle, fhir_operation_outcome, fhir_priority_to_ups, fhir_task_status_to_ups,
-    match_fhir_date_param, parse_fhir_task_create, parse_fhir_task_update, FHIR_JSON_CONTENT_TYPE,
+    build_kos_document_reference, build_pdf_document_reference, build_searchset_bundle,
+    fhir_operation_outcome, fhir_priority_to_ups, fhir_task_status_to_ups, match_fhir_date_param,
+    parse_fhir_task_create, parse_fhir_task_update, FHIR_JSON_CONTENT_TYPE,
 };
+use crate::kos::KosSummary;
 use crate::store::{DicomLanceStore, SeriesSummary, StudySummary};
 use crate::ups::{
     parse_create_ups_payload, parse_ups_state_change_payload, workitem_to_dicom_json,
@@ -44,6 +47,19 @@ pub(super) struct FhirDiagnosticReportQuery {
 }
 
 #[derive(Debug, Deserialize, Default)]
+pub(super) struct FhirDocumentReferenceQuery {
+    patient: Option<String>,
+    #[serde(rename = "type")]
+    doc_type: Option<String>,
+    category: Option<String>,
+    related: Option<String>,
+    date: Option<String>,
+    identifier: Option<String>,
+    _count: Option<usize>,
+    _offset: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, Default)]
 pub(super) struct FhirTaskQuery {
     status: Option<String>,
     priority: Option<String>,
@@ -58,6 +74,9 @@ fn is_fhir_diagnostic_report_series(ser: &SeriesSummary) -> bool {
     ser.modality.eq_ignore_ascii_case("SR")
         || (!ser.modality.eq_ignore_ascii_case("PR")
             && !ser.modality.eq_ignore_ascii_case("SEG")
+            && !ser.modality.eq_ignore_ascii_case("RTSTRUCT")
+            && !ser.modality.eq_ignore_ascii_case("DOC")
+            && !ser.modality.eq_ignore_ascii_case("KO")
             && !ser.sr_text.trim().is_empty())
 }
 
@@ -293,6 +312,235 @@ pub(super) async fn fhir_get_diagnostic_report(
             "error",
             "not-found",
             &format!("DiagnosticReport/{id} not found"),
+        ),
+    )
+}
+
+enum StudyDocumentItem {
+    Pdf(EncapsulatedPdfSummary),
+    Kos(KosSummary),
+}
+
+impl StudyDocumentItem {
+    fn sop_instance_uid(&self) -> &str {
+        match self {
+            Self::Pdf(p) => &p.sop_instance_uid,
+            Self::Kos(k) => &k.kos_sop_instance_uid,
+        }
+    }
+
+    fn series_instance_uid(&self) -> &str {
+        match self {
+            Self::Pdf(p) => &p.series_instance_uid,
+            Self::Kos(k) => &k.kos_series_instance_uid,
+        }
+    }
+
+    fn content_date<'a>(&'a self, study_date: &'a str) -> &'a str {
+        let d = match self {
+            Self::Pdf(p) => p.content_date.as_str(),
+            Self::Kos(k) => k.content_date.as_str(),
+        };
+        if d.trim().is_empty() {
+            study_date
+        } else {
+            d
+        }
+    }
+
+    fn matches_category(&self, token: &str) -> bool {
+        match self {
+            Self::Pdf(_) => {
+                token.eq_ignore_ascii_case("RAD")
+                    || token.eq_ignore_ascii_case("DOC")
+                    || token.eq_ignore_ascii_case("PDF")
+            }
+            Self::Kos(_) => token.eq_ignore_ascii_case("KO") || token.eq_ignore_ascii_case("KOS"),
+        }
+    }
+
+    fn matches_doc_type(&self, token: &str) -> bool {
+        let lower = token.to_ascii_lowercase();
+        match self {
+            Self::Pdf(p) => {
+                lower == "18748-4"
+                    || lower == "pdf"
+                    || lower == "doc"
+                    || p.document_title.to_ascii_lowercase().contains(&lower)
+            }
+            Self::Kos(k) => {
+                lower == "ko"
+                    || lower == "kos"
+                    || k.title.code_value.eq_ignore_ascii_case(token)
+                    || k.title.code_meaning.to_ascii_lowercase().contains(&lower)
+            }
+        }
+    }
+
+    fn to_fhir_resource(&self, study: &StudySummary, base_url: &str) -> serde_json::Value {
+        match self {
+            Self::Pdf(p) => build_pdf_document_reference(study, p, base_url),
+            Self::Kos(k) => build_kos_document_reference(study, k, base_url),
+        }
+    }
+}
+
+fn collect_study_documents(study: &StudySummary) -> Vec<StudyDocumentItem> {
+    let mut items = Vec::new();
+    for ser in &study.series {
+        if ser.modality.eq_ignore_ascii_case("DOC") {
+            for part in ser.sr_text.split("\n---\n") {
+                let trimmed = part.trim();
+                if let Ok(pdf) = serde_json::from_str::<EncapsulatedPdfSummary>(trimmed) {
+                    items.push(StudyDocumentItem::Pdf(pdf));
+                }
+            }
+        } else if ser.modality.eq_ignore_ascii_case("KO") {
+            for part in ser.sr_text.split("\n---\n") {
+                let trimmed = part.trim();
+                if let Ok(kos) = serde_json::from_str::<KosSummary>(trimmed) {
+                    items.push(StudyDocumentItem::Kos(kos));
+                }
+            }
+        }
+    }
+    items
+}
+
+fn token_value(raw: &str) -> &str {
+    raw.split('|').next_back().unwrap_or(raw).trim()
+}
+
+pub(super) async fn fhir_search_document_references(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FhirDocumentReferenceQuery>,
+) -> Result<Response, ApiError> {
+    state.metrics.record_fhir_request();
+    let base_url = extract_request_origin(&headers).unwrap_or_default();
+    let rows = state.store.query_series_rows(None, None, None).await?;
+    let mut studies = DicomLanceStore::group_studies(rows);
+    studies.sort_by(|a, b| a.study_instance_uid.cmp(&b.study_instance_uid));
+
+    let related_filter = query
+        .related
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.strip_prefix("ImagingStudy/").unwrap_or(s));
+    let category_filter = query
+        .category
+        .as_deref()
+        .map(token_value)
+        .filter(|s| !s.is_empty());
+    let type_filter = query
+        .doc_type
+        .as_deref()
+        .map(token_value)
+        .filter(|s| !s.is_empty());
+    let identifier_filter = query
+        .identifier
+        .as_deref()
+        .map(token_value)
+        .map(|s| s.strip_prefix("urn:oid:").unwrap_or(s))
+        .filter(|s| !s.is_empty());
+
+    let mut matched: Vec<(String, String, String, serde_json::Value)> = Vec::new();
+    for st in &studies {
+        if let Some(target_study) = related_filter {
+            if st.study_instance_uid != target_study {
+                continue;
+            }
+        }
+        if !matches_fhir_patient_filter(&st.patient_id, &st.patient_name, query.patient.as_deref())
+        {
+            continue;
+        }
+        for item in collect_study_documents(st) {
+            if let Some(cat) = category_filter {
+                if !item.matches_category(cat) {
+                    continue;
+                }
+            }
+            if let Some(ty) = type_filter {
+                if !item.matches_doc_type(ty) {
+                    continue;
+                }
+            }
+            if let Some(ident) = identifier_filter {
+                if item.sop_instance_uid() != ident
+                    && item.series_instance_uid() != ident
+                    && st.study_instance_uid != ident
+                {
+                    continue;
+                }
+            }
+            if let Some(date_param) = query
+                .date
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match match_fhir_date_param(item.content_date(&st.study_date), date_param) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(msg) => {
+                        return fhir_json_response(
+                            StatusCode::BAD_REQUEST,
+                            fhir_operation_outcome("error", "invalid", &msg),
+                        );
+                    }
+                }
+            }
+            let id = item.sop_instance_uid().to_string();
+            let full_url = if base_url.is_empty() {
+                format!("/fhir/DocumentReference/{id}")
+            } else {
+                format!("{base_url}/fhir/DocumentReference/{id}")
+            };
+            let resource = item.to_fhir_resource(st, &base_url);
+            matched.push((st.study_instance_uid.clone(), id, full_url, resource));
+        }
+    }
+
+    matched.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let total = matched.len();
+    let offset = query._offset.unwrap_or(0).min(total);
+    let count = query._count.unwrap_or(50).clamp(1, 200);
+    let paged = matched
+        .into_iter()
+        .skip(offset)
+        .take(count)
+        .map(|(_, _, full_url, resource)| (full_url, resource))
+        .collect();
+    fhir_json_response(StatusCode::OK, build_searchset_bundle(paged, total))
+}
+
+pub(super) async fn fhir_get_document_reference(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    state.metrics.record_fhir_request();
+    let base_url = extract_request_origin(&headers).unwrap_or_default();
+    let rows = state.store.query_series_rows(None, None, None).await?;
+    let studies = DicomLanceStore::group_studies(rows);
+
+    for st in &studies {
+        if let Some(item) = collect_study_documents(st)
+            .into_iter()
+            .find(|doc| doc.sop_instance_uid() == id || doc.series_instance_uid() == id)
+        {
+            return fhir_json_response(StatusCode::OK, item.to_fhir_resource(st, &base_url));
+        }
+    }
+
+    fhir_json_response(
+        StatusCode::NOT_FOUND,
+        fhir_operation_outcome(
+            "error",
+            "not-found",
+            &format!("DocumentReference/{id} not found"),
         ),
     )
 }

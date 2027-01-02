@@ -16593,3 +16593,245 @@ async fn test_kos_ingest_create_list_download_and_metrics() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn test_fhir_document_reference_pdf_kos_and_diagnostic_report_filtering() {
+    use std::io::Cursor;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(DicomLanceStore::new(dir.path().to_path_buf()));
+
+    let phantom_dir = dir.path().join("raw_phantoms");
+    let phantom_paths = generate_phantom_dicom_files(&phantom_dir).unwrap();
+    let raw_bytes: Vec<bytes::Bytes> = phantom_paths
+        .into_iter()
+        .map(|p| bytes::Bytes::from(std::fs::read(p).unwrap()))
+        .collect();
+    let parsed = tomo::dicom_ingest::parse_dicom_instances(&raw_bytes).unwrap();
+    let ct_series = parsed
+        .iter()
+        .find(|s| s.series.modality == "CT")
+        .expect("phantom CT series");
+    let study_uid = ct_series.series.study_instance_uid.clone();
+    let series_uid = ct_series.series.series_instance_uid.clone();
+    let sop_uid = ct_series.frames[0].sop_instance_uid.clone();
+    store.ingest(&parsed).await.unwrap();
+
+    let cfg = ServerConfig {
+        api_token: Some("fhir-doc-token".to_string()),
+        ..Default::default()
+    };
+    let app = build_router_with_config(store.clone(), None, cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let auth = "Bearer fhir-doc-token";
+
+    // Create 1 RTSTRUCT, 1 Encapsulated PDF (DOC), and 1 KOS Manifest (KO) on the CT study
+    let rt_res = client
+        .post(format!(
+            "http://{addr}/api/studies/{study_uid}/series/{series_uid}/rtstructs"
+        ))
+        .header("Authorization", auth)
+        .json(&serde_json::json!({
+            "label": "CHEST_PLAN",
+            "rois": [{
+                "roi_name": "PTV",
+                "roi_interpreted_type": "PTV",
+                "contours": [{
+                    "referenced_sop_instance_uid": sop_uid,
+                    "geometric_type": "CLOSED_PLANAR",
+                    "points": [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [5.0, 10.0, 0.0]]
+                }]
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rt_res.status(), reqwest::StatusCode::CREATED);
+
+    let pdf_res = client
+        .post(format!(
+            "http://{addr}/api/studies/{study_uid}/series/{series_uid}/documents/pdf?title=Pathology+Report"
+        ))
+        .header("Authorization", auth)
+        .header("Content-Type", "application/pdf")
+        .body("%PDF-1.4\n%%EOF\n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pdf_res.status(), reqwest::StatusCode::CREATED);
+    let pdf_json: serde_json::Value = pdf_res.json().await.unwrap();
+    let pdf_sop_uid = pdf_json["sop_instance_uid"].as_str().unwrap().to_string();
+
+    let kos_res = client
+        .post(format!("http://{addr}/api/studies/{study_uid}/key-objects"))
+        .header("Authorization", auth)
+        .json(&serde_json::json!({
+            "title_code": "113030",
+            "description": "XDS-I.b Manifest",
+            "retrieve_ae_title": "TOMO_PACS",
+            "references": [{
+                "series_instance_uid": series_uid,
+                "sop_instance_uid": sop_uid,
+                "frame_numbers": [1]
+            }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kos_res.status(), reqwest::StatusCode::CREATED);
+    let kos_json: serde_json::Value = kos_res.json().await.unwrap();
+    let kos_sop_uid = kos_json["kos_sop_instance_uid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. CapabilityStatement advertises DocumentReference
+    let meta: serde_json::Value = client
+        .get(format!("http://{addr}/fhir/metadata"))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(meta["rest"][0]["resource"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["type"] == "DocumentReference"));
+
+    // 2. DiagnosticReport excludes RTSTRUCT, DOC, and KO (only SR series remains)
+    let dr_bundle: serde_json::Value = client
+        .get(format!("http://{addr}/fhir/DiagnosticReport"))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dr_bundle["total"], 1);
+
+    // 3. DocumentReference search returns both PDF and KOS
+    let all_docs: serde_json::Value = client
+        .get(format!("http://{addr}/fhir/DocumentReference"))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(all_docs["total"], 2);
+
+    // 4. Filter by category=KO&type=113030
+    let ko_docs: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/fhir/DocumentReference?category=KO&type=113030"
+        ))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ko_docs["total"], 1);
+    assert_eq!(
+        ko_docs["entry"][0]["resource"]["content"][0]["format"]["code"],
+        "urn:ihe:rad:KOS:2006"
+    );
+
+    // 5. Filter by related=ImagingStudy/{study}
+    let related_docs: serde_json::Value = client
+        .get(format!(
+            "http://{addr}/fhir/DocumentReference?related=ImagingStudy/{study_uid}"
+        ))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(related_docs["total"], 2);
+
+    // 6. Read PDF DocumentReference and fetch its attachment URL
+    let pdf_doc_res = client
+        .get(format!("http://{addr}/fhir/DocumentReference/{pdf_sop_uid}"))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pdf_doc_res.status(), reqwest::StatusCode::OK);
+    let pdf_doc: serde_json::Value = pdf_doc_res.json().await.unwrap();
+    let pdf_att_url = pdf_doc["content"][0]["attachment"]["url"].as_str().unwrap();
+    let pdf_fetch_url = if pdf_att_url.starts_with("http") {
+        pdf_att_url.to_string()
+    } else {
+        format!("http://{addr}{pdf_att_url}")
+    };
+    let pdf_bytes = client
+        .get(&pdf_fetch_url)
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert!(pdf_bytes.starts_with(b"%PDF-"));
+
+    // 7. Read KOS DocumentReference and fetch its Part-10 attachment URL
+    let kos_doc_res = client
+        .get(format!("http://{addr}/fhir/DocumentReference/{kos_sop_uid}"))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kos_doc_res.status(), reqwest::StatusCode::OK);
+    let kos_doc: serde_json::Value = kos_doc_res.json().await.unwrap();
+    let kos_att_url = kos_doc["content"][0]["attachment"]["url"].as_str().unwrap();
+    let kos_fetch_url = if kos_att_url.starts_with("http") {
+        kos_att_url.to_string()
+    } else {
+        format!("http://{addr}{kos_att_url}")
+    };
+    let kos_bytes = client
+        .get(&kos_fetch_url)
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let obj = dicom_object::from_reader(Cursor::new(&kos_bytes)).unwrap();
+    assert_eq!(
+        obj.element(dicom_dictionary_std::tags::SOP_CLASS_UID)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim_end_matches('\0'),
+        tomo::kos::KOS_SOP_CLASS_UID
+    );
+
+    // 8. Nonexistent DocumentReference returns 404 OperationOutcome
+    let missing_res = client
+        .get(format!("http://{addr}/fhir/DocumentReference/nonexistent"))
+        .header("Authorization", auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_res.status(), reqwest::StatusCode::NOT_FOUND);
+    let missing_json: serde_json::Value = missing_res.json().await.unwrap();
+    assert_eq!(missing_json["resourceType"], "OperationOutcome");
+
+    server.abort();
+}

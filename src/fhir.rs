@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 
 use serde_json::{json, Value};
 
+use crate::encapsulated_pdf::EncapsulatedPdfSummary;
+use crate::kos::KosSummary;
 use crate::store::{SeriesSummary, StudySummary};
 use crate::ups::{
     ChangeUpsStateRequest, CreateUpsWorkitemRequest, UpsPriority, UpsState, UpsWorkitem,
@@ -138,7 +140,7 @@ pub fn build_capability_statement(version: &str) -> Value {
         "format": ["json", "application/fhir+json"],
         "rest": [{
             "mode": "server",
-            "documentation": "HL7 FHIR R4 Imaging & Workflow Bridge (ImagingStudy, DiagnosticReport, bidirectional Task <-> UPS-RS) over Lance v2.2 DICOMweb lakehouse",
+            "documentation": "HL7 FHIR R4 Imaging & Workflow Bridge (ImagingStudy, DiagnosticReport, DocumentReference, bidirectional Task <-> UPS-RS) over Lance v2.2 DICOMweb lakehouse",
             "resource": [
                 {
                     "type": "ImagingStudy",
@@ -163,6 +165,21 @@ pub fn build_capability_statement(version: &str) -> Value {
                         { "name": "patient", "type": "token" },
                         { "name": "imaging_study", "type": "reference" },
                         { "name": "date", "type": "date" }
+                    ]
+                },
+                {
+                    "type": "DocumentReference",
+                    "interaction": [
+                        { "code": "read" },
+                        { "code": "search-type" }
+                    ],
+                    "searchParam": [
+                        { "name": "patient", "type": "token" },
+                        { "name": "type", "type": "token" },
+                        { "name": "category", "type": "token" },
+                        { "name": "related", "type": "reference" },
+                        { "name": "date", "type": "date" },
+                        { "name": "identifier", "type": "token" }
                     ]
                 },
                 {
@@ -342,6 +359,156 @@ pub fn build_diagnostic_report(study: &StudySummary, sr_series: &SeriesSummary) 
     if let Some(dt) = dicom_date_to_fhir(&study.study_date) {
         if let Some(map) = out.as_object_mut() {
             map.insert("effectiveDateTime".to_string(), Value::String(dt));
+        }
+    }
+
+    out
+}
+
+/// Converts a DICOM Encapsulated PDF (`DOC`) document into an HL7 FHIR R4 `DocumentReference`.
+pub fn build_pdf_document_reference(
+    study: &StudySummary,
+    pdf: &EncapsulatedPdfSummary,
+    base_url: &str,
+) -> Value {
+    let trimmed_base = base_url.trim_end_matches('/');
+    let title = if pdf.document_title.trim().is_empty() {
+        pdf.series_description.clone()
+    } else {
+        pdf.document_title.clone()
+    };
+    let url = format!(
+        "{trimmed_base}/api/studies/{}/series/{}/instances/{}/pdf",
+        pdf.study_instance_uid, pdf.series_instance_uid, pdf.sop_instance_uid
+    );
+    let mut out = json!({
+        "resourceType": "DocumentReference",
+        "id": pdf.sop_instance_uid,
+        "masterIdentifier": {
+            "system": "urn:dicom:uid",
+            "value": format!("urn:oid:{}", pdf.sop_instance_uid),
+        },
+        "status": "current",
+        "docStatus": "final",
+        "type": {
+            "coding": [{
+                "system": "http://loinc.org",
+                "code": "18748-4",
+                "display": "Diagnostic imaging study"
+            }],
+            "text": title,
+        },
+        "category": [{
+            "coding": [{
+                "system": "http://terminology.hl7.org/CodeSystem/v2-0074",
+                "code": "RAD",
+                "display": "Radiology"
+            }]
+        }],
+        "subject": {
+            "identifier": {
+                "value": study.patient_id,
+            },
+            "display": study.patient_name,
+        },
+        "description": title,
+        "content": [{
+            "attachment": {
+                "contentType": "application/pdf",
+                "url": url,
+                "size": pdf.byte_length,
+                "title": title,
+            }
+        }],
+        "context": {
+            "related": [{
+                "reference": format!("ImagingStudy/{}", study.study_instance_uid),
+            }]
+        }
+    });
+
+    if let Some(dt) =
+        dicom_date_to_fhir(&pdf.content_date).or_else(|| dicom_date_to_fhir(&study.study_date))
+    {
+        if let Some(map) = out.as_object_mut() {
+            map.insert("date".to_string(), Value::String(dt));
+        }
+    }
+
+    out
+}
+
+/// Converts a DICOM Key Object Selection (`KO` / IHE XDS-I.b Manifest) into an HL7 FHIR R4 `DocumentReference`.
+pub fn build_kos_document_reference(
+    study: &StudySummary,
+    kos: &KosSummary,
+    base_url: &str,
+) -> Value {
+    let trimmed_base = base_url.trim_end_matches('/');
+    let url = format!(
+        "{trimmed_base}/api/studies/{}/key-objects/{}/{}/dicom",
+        kos.study_instance_uid, kos.kos_series_instance_uid, kos.kos_sop_instance_uid
+    );
+    let description = if kos.description.trim().is_empty() {
+        kos.series_description.clone()
+    } else {
+        kos.description.clone()
+    };
+    let mut out = json!({
+        "resourceType": "DocumentReference",
+        "id": kos.kos_sop_instance_uid,
+        "masterIdentifier": {
+            "system": "urn:dicom:uid",
+            "value": format!("urn:oid:{}", kos.kos_sop_instance_uid),
+        },
+        "status": "current",
+        "docStatus": "final",
+        "type": {
+            "coding": [{
+                "system": "http://dicom.nema.org/resources/ontology/DCM",
+                "code": kos.title.code_value,
+                "display": kos.title.code_meaning,
+            }],
+            "text": format!("KOS: {}", kos.title.code_meaning),
+        },
+        "category": [{
+            "coding": [{
+                "system": "http://dicom.nema.org/resources/ontology/DCM",
+                "code": "KO",
+                "display": "Key Object Selection"
+            }]
+        }],
+        "subject": {
+            "identifier": {
+                "value": study.patient_id,
+            },
+            "display": study.patient_name,
+        },
+        "description": description,
+        "content": [{
+            "attachment": {
+                "contentType": "application/dicom",
+                "url": url,
+                "title": kos.series_description,
+            },
+            "format": {
+                "system": "urn:oid:1.3.6.1.4.1.19376.1.2.3",
+                "code": "urn:ihe:rad:KOS:2006",
+                "display": "IHE XDS-I.b Key Object Selection Manifest"
+            }
+        }],
+        "context": {
+            "related": [{
+                "reference": format!("ImagingStudy/{}", study.study_instance_uid),
+            }]
+        }
+    });
+
+    if let Some(dt) =
+        dicom_date_to_fhir(&kos.content_date).or_else(|| dicom_date_to_fhir(&study.study_date))
+    {
+        if let Some(map) = out.as_object_mut() {
+            map.insert("date".to_string(), Value::String(dt));
         }
     }
 
@@ -926,5 +1093,78 @@ mod tests {
         assert_eq!(upd.state, "COMPLETED");
         assert_eq!(upd.transaction_uid.as_deref(), Some("2.25.99992"));
         assert_eq!(upd.output_summary.as_deref(), Some("Nodule measured"));
+    }
+
+    #[test]
+    fn fhir_document_reference_for_pdf_and_kos_manifest() {
+        use crate::kos::KosTitleCode;
+
+        let study = StudySummary {
+            study_instance_uid: "1.2.826.0.1.3680043.10.5432.1001".to_string(),
+            patient_id: "PAT-DOC-1".to_string(),
+            patient_name: "Chen^Lin".to_string(),
+            accession_number: "ACC-DOC-1".to_string(),
+            study_date: "20261201".to_string(),
+            study_description: "CT Chest".to_string(),
+            modalities: vec!["CT".to_string(), "DOC".to_string(), "KO".to_string()],
+            max_score: None,
+            series: Vec::new(),
+        };
+
+        let pdf = EncapsulatedPdfSummary {
+            study_instance_uid: study.study_instance_uid.clone(),
+            series_instance_uid: "2.25.10".to_string(),
+            sop_instance_uid: "2.25.11".to_string(),
+            document_title: "Pathology Report".to_string(),
+            mime_type: "application/pdf".to_string(),
+            byte_length: 1234,
+            content_date: "20261202".to_string(),
+            series_description: "Pathology".to_string(),
+            referenced_series_uids: vec!["1.2.3".to_string()],
+        };
+        let pdf_doc = build_pdf_document_reference(&study, &pdf, "https://tomo.example.org/");
+        assert_eq!(pdf_doc["resourceType"], "DocumentReference");
+        assert_eq!(pdf_doc["id"], "2.25.11");
+        assert_eq!(pdf_doc["date"], "2026-12-02");
+        assert_eq!(
+            pdf_doc["content"][0]["attachment"]["contentType"],
+            "application/pdf"
+        );
+        assert_eq!(
+            pdf_doc["content"][0]["attachment"]["url"],
+            "https://tomo.example.org/api/studies/1.2.826.0.1.3680043.10.5432.1001/series/2.25.10/instances/2.25.11/pdf"
+        );
+        assert_eq!(
+            pdf_doc["context"]["related"][0]["reference"],
+            "ImagingStudy/1.2.826.0.1.3680043.10.5432.1001"
+        );
+
+        let kos = KosSummary {
+            study_instance_uid: study.study_instance_uid.clone(),
+            kos_series_instance_uid: "2.25.20".to_string(),
+            kos_sop_instance_uid: "2.25.21".to_string(),
+            series_description: "KOS: Manifest".to_string(),
+            content_date: "20261203".to_string(),
+            content_time: "093000".to_string(),
+            title: KosTitleCode {
+                code_value: "113030".to_string(),
+                coding_scheme_designator: "DCM".to_string(),
+                code_meaning: "Manifest".to_string(),
+            },
+            description: "IHE XDS-I.b Manifest".to_string(),
+            retrieve_ae_title: Some("TOMO_PACS".to_string()),
+            referenced_series_uids: vec!["1.2.3".to_string()],
+            referenced_objects: Vec::new(),
+        };
+        let kos_doc = build_kos_document_reference(&study, &kos, "https://tomo.example.org");
+        assert_eq!(kos_doc["resourceType"], "DocumentReference");
+        assert_eq!(kos_doc["id"], "2.25.21");
+        assert_eq!(kos_doc["date"], "2026-12-03");
+        assert_eq!(kos_doc["type"]["coding"][0]["code"], "113030");
+        assert_eq!(kos_doc["content"][0]["format"]["code"], "urn:ihe:rad:KOS:2006");
+        assert_eq!(
+            kos_doc["content"][0]["attachment"]["url"],
+            "https://tomo.example.org/api/studies/1.2.826.0.1.3680043.10.5432.1001/key-objects/2.25.20/2.25.21/dicom"
+        );
     }
 }

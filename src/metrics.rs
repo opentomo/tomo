@@ -62,6 +62,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
         "/fhir/metadata" => "/fhir/metadata",
         "/fhir/ImagingStudy" => "/fhir/ImagingStudy",
         "/fhir/DiagnosticReport" => "/fhir/DiagnosticReport",
+        "/fhir/DocumentReference" => "/fhir/DocumentReference",
         "/fhir/Task" => "/fhir/Task",
         "/api/inference/models" => "/api/inference/models",
         "/wado" => "/wado",
@@ -86,6 +87,7 @@ pub fn classify_http_route(path: &str) -> &'static str {
         p if p.starts_with("/api/sql/saved/") => "/api/sql/saved/{id}",
         p if p.starts_with("/fhir/ImagingStudy/") => "/fhir/ImagingStudy/{id}",
         p if p.starts_with("/fhir/DiagnosticReport/") => "/fhir/DiagnosticReport/{id}",
+        p if p.starts_with("/fhir/DocumentReference/") => "/fhir/DocumentReference/{id}",
         p if p.starts_with("/fhir/Task/") => "/fhir/Task/{id}",
         p if p.starts_with("/api/jobs/") => {
             if p.ends_with("/cancel") {
