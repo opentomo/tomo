@@ -3471,4 +3471,413 @@ test.describe('Tomo Workstation (Hermetic Tier-2 E2E)', () => {
     expect(storageCounts).toEqual({ local: 0, session: 0, cookies: '' });
     expect(errors).toEqual([]);
   });
+
+  test('renders RTSTRUCT contours, Encapsulated PDF docs, Key Object Selections, and lazy-loaded WSI pyramid viewer with Axe WCAG 2.2 AA and Zero Browser Storage', async ({
+    page,
+  }) => {
+    const DOC_SERIES_UID = '1.2.826.0.1.3680043.10.5432.1001.4';
+    const DOC_SOP_UID = `${DOC_SERIES_UID}.1`;
+    const SM_SERIES_UID = '1.2.826.0.1.3680043.10.5432.1001.5';
+    const SM_L0_SOP_UID = `${SM_SERIES_UID}.1`;
+    const SM_L1_SOP_UID = `${SM_SERIES_UID}.2`;
+    const RT_SERIES_UID = '1.2.826.0.1.3680043.10.5432.1001.6';
+    const RT_SOP_UID = `${RT_SERIES_UID}.1`;
+    const KOS_SERIES_UID = '1.2.826.0.1.3680043.10.5432.1001.7';
+    const KOS_SOP_UID = `${KOS_SERIES_UID}.1`;
+
+    const docSummary = {
+      study_instance_uid: STUDY_UID,
+      series_instance_uid: DOC_SERIES_UID,
+      sop_instance_uid: DOC_SOP_UID,
+      document_title: 'Pathology Report',
+      mime_type: 'application/pdf',
+      byte_length: 2048,
+      content_date: '20261115',
+      series_description: 'Pathology Report',
+      referenced_series_uids: [CT_SERIES_UID],
+    };
+
+    const kosList: Array<{
+      study_instance_uid: string;
+      kos_series_instance_uid: string;
+      kos_sop_instance_uid: string;
+      series_description: string;
+      content_date: string;
+      content_time: string;
+      title: { code_value: string; coding_scheme_designator: string; code_meaning: string };
+      description: string;
+      retrieve_ae_title?: string;
+      referenced_series_uids: string[];
+      referenced_objects: Array<{
+        study_instance_uid: string;
+        series_instance_uid: string;
+        sop_instance_uid: string;
+        sop_class_uid: string;
+        frame_numbers: number[];
+      }>;
+    }> = [
+      {
+        study_instance_uid: STUDY_UID,
+        kos_series_instance_uid: KOS_SERIES_UID,
+        kos_sop_instance_uid: KOS_SOP_UID,
+        series_description: 'KOS: Manifest',
+        content_date: '20261115',
+        content_time: '120000',
+        title: {
+          code_value: '113030',
+          coding_scheme_designator: 'DCM',
+          code_meaning: 'Manifest',
+        },
+        description: 'IHE XDS-I.b study manifest',
+        retrieve_ae_title: 'TOMO_PACS',
+        referenced_series_uids: [CT_SERIES_UID],
+        referenced_objects: [
+          {
+            study_instance_uid: STUDY_UID,
+            series_instance_uid: CT_SERIES_UID,
+            sop_instance_uid: SOP_UID,
+            sop_class_uid: '1.2.840.10008.5.1.4.1.1.2',
+            frame_numbers: [1],
+          },
+        ],
+      },
+    ];
+
+    const extendedStudy = {
+      ...MOCK_STUDIES[0],
+      modalities: ['CT', 'SR', 'DOC', 'SM'],
+      series: [
+        ...MOCK_STUDIES[0].series,
+        {
+          study_instance_uid: STUDY_UID,
+          series_instance_uid: DOC_SERIES_UID,
+          patient_id: 'PAT-ONC-001',
+          patient_name: 'Rivera^Elena',
+          accession_number: 'ACC-CT-2026-0142',
+          study_date: '20261115',
+          study_description: 'CT Chest w/ Contrast - Pulmonary Nodule Surveillance',
+          modality: 'DOC',
+          body_part_examined: 'CHEST',
+          series_number: 3,
+          series_description: 'Pathology Report',
+          instance_count: 1,
+          frame_count: 0,
+          rows: 0,
+          columns: 0,
+          spacing_x_mm: 1,
+          spacing_y_mm: 1,
+          spacing_z_mm: 1,
+          window_center_default: 40,
+          window_width_default: 400,
+          is_volumetric: false,
+          sr_text: JSON.stringify(docSummary),
+          cohort_tags: [],
+          thumbnail_url: null,
+          score: 3.5,
+        },
+        {
+          study_instance_uid: STUDY_UID,
+          series_instance_uid: SM_SERIES_UID,
+          patient_id: 'PAT-ONC-001',
+          patient_name: 'Rivera^Elena',
+          accession_number: 'ACC-CT-2026-0142',
+          study_date: '20261115',
+          study_description: 'CT Chest w/ Contrast - Pulmonary Nodule Surveillance',
+          modality: 'SM',
+          body_part_examined: 'LUNG',
+          series_number: 4,
+          series_description: 'H&E Biopsy Slide',
+          instance_count: 2,
+          frame_count: 5,
+          rows: 512,
+          columns: 512,
+          spacing_x_mm: 0.0005,
+          spacing_y_mm: 0.0005,
+          spacing_z_mm: 1,
+          window_center_default: 128,
+          window_width_default: 256,
+          is_volumetric: false,
+          sr_text: '',
+          cohort_tags: [],
+          thumbnail_url: null,
+          score: 3.4,
+        },
+      ],
+    };
+
+    await page.route('**/api/search*', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          query: '',
+          modality: 'ALL',
+          mode: 'hybrid',
+          study_count: 1,
+          studies: [extendedStudy],
+        }),
+      }),
+    );
+
+    await page.route('**/api/studies/**/rtstructs', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          study_instance_uid: STUDY_UID,
+          referenced_series_instance_uid: CT_SERIES_UID,
+          rtstructs: [
+            {
+              rt_series_instance_uid: RT_SERIES_UID,
+              rt_sop_instance_uid: RT_SOP_UID,
+              referenced_study_uid: STUDY_UID,
+              referenced_series_uids: [CT_SERIES_UID],
+              structure_set_label: 'CHEST_PLAN',
+              structure_set_name: 'Thoracic RT Plan',
+              structure_set_date: '20261115',
+              rois: [
+                {
+                  roi_number: 1,
+                  roi_name: 'PTV_LUNG',
+                  roi_description: 'Primary target volume',
+                  roi_interpreted_type: 'PTV',
+                  display_color_rgb: [255, 64, 64],
+                  contour_count: 1,
+                  point_count: 3,
+                  contours: [
+                    {
+                      referenced_sop_instance_uid: SOP_UID,
+                      geometric_type: 'CLOSED_PLANAR',
+                      z_mm: 0,
+                      points: [
+                        [-10, -10, 0],
+                        [10, -10, 0],
+                        [0, 10, 0],
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+      }),
+    );
+
+    await page.route('**/api/studies/**/documents', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          study_instance_uid: STUDY_UID,
+          documents: [docSummary],
+        }),
+      }),
+    );
+
+    await page.route('**/api/studies/**/instances/**/pdf', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/pdf',
+        body: Buffer.from('%PDF-1.4\n%%EOF\n', 'utf8'),
+      }),
+    );
+
+    await page.route('**/api/studies/**/key-objects', async (route) => {
+      if (route.request().method() === 'POST') {
+        const body = route.request().postDataJSON() as {
+          title_code?: string;
+          description?: string;
+        };
+        const created = {
+          study_instance_uid: STUDY_UID,
+          kos_series_instance_uid: `${KOS_SERIES_UID}.2`,
+          kos_sop_instance_uid: `${KOS_SOP_UID}.2`,
+          series_description: 'KOS: For Teaching',
+          content_date: '20261115',
+          content_time: '120500',
+          title: {
+            code_value: body.title_code ?? '113004',
+            coding_scheme_designator: 'DCM',
+            code_meaning: 'For Teaching',
+          },
+          description: body.description ?? '',
+          referenced_series_uids: [CT_SERIES_UID],
+          referenced_objects: [
+            {
+              study_instance_uid: STUDY_UID,
+              series_instance_uid: CT_SERIES_UID,
+              sop_instance_uid: SOP_UID,
+              sop_class_uid: '1.2.840.10008.5.1.4.1.1.2',
+              frame_numbers: [1],
+            },
+          ],
+        };
+        kosList.push(created);
+        return route.fulfill({
+          status: 201,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            kos_series_instance_uid: created.kos_series_instance_uid,
+            kos_sop_instance_uid: created.kos_sop_instance_uid,
+            summary: created,
+            ingested_instances: 1,
+          }),
+        });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          study_instance_uid: STUDY_UID,
+          key_objects: kosList,
+        }),
+      });
+    });
+
+    await page.route('**/api/studies/**/wsi/pyramid', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          study_instance_uid: STUDY_UID,
+          series_instance_uid: SM_SERIES_UID,
+          base_width: 512,
+          base_height: 512,
+          levels: [
+            {
+              level_index: 0,
+              sop_instance_uid: SM_L0_SOP_UID,
+              image_type: 'ORIGINAL\\PRIMARY\\VOLUME\\NONE',
+              total_width: 512,
+              total_height: 512,
+              tile_width: 256,
+              tile_height: 256,
+              tiles_x: 2,
+              tiles_y: 2,
+              frame_count: 4,
+              downsample: 1,
+              dimension_organization_type: 'TILED_FULL',
+            },
+            {
+              level_index: 1,
+              sop_instance_uid: SM_L1_SOP_UID,
+              image_type: 'DERIVED\\PRIMARY\\VOLUME\\RESAMPLED',
+              total_width: 256,
+              total_height: 256,
+              tile_width: 256,
+              tile_height: 256,
+              tiles_x: 1,
+              tiles_y: 1,
+              frame_count: 1,
+              downsample: 2,
+              dimension_organization_type: 'TILED_FULL',
+            },
+          ],
+          ancillary_images: [],
+        }),
+      }),
+    );
+
+    await page.route('**/api/studies/**/wsi/tiles/**', (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'image/png',
+        body: TINY_PNG,
+      }),
+    );
+
+    const errors = collectErrors(page);
+    await page.goto('/');
+
+    // Wait for companion clinical metadata badges to populate on CT series
+    await expect(page.getByRole('button', { name: 'RTSTRUCT (1)' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Docs (1)' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Key Objects (1)' })).toBeVisible();
+
+    // 1. RTSTRUCT drawer + SVG contour overlay + visibility toggle + WCAG 2.2 AA
+    await page.getByRole('button', { name: 'RTSTRUCT (1)' }).click();
+    const rtDrawer = page.getByRole('complementary', { name: 'RT Structure Sets' });
+    await expect(rtDrawer).toBeVisible();
+    await expect(rtDrawer.getByText(/CHEST_PLAN/)).toBeVisible();
+    await expect(rtDrawer.getByText('PTV_LUNG', { exact: true })).toBeVisible();
+    const rtSvg = page.locator('svg[aria-label="RTSTRUCT contour overlays"]');
+    await expect(rtSvg.locator('polygon')).toHaveCount(1);
+
+    const rtA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(rtA11y.violations).toEqual([]);
+
+    const ptvCheckbox = rtDrawer.getByRole('checkbox', { name: /PTV_LUNG/ });
+    await ptvCheckbox.uncheck();
+    await expect(rtSvg).toBeHidden();
+    await ptvCheckbox.check();
+    await expect(rtSvg).toBeVisible();
+
+    // 2. Key Object Selection drawer + create new teaching KOS + WCAG 2.2 AA
+    await page.getByRole('button', { name: 'Key Objects (1)' }).click();
+    const kosDrawer = page.getByRole('complementary', { name: 'Key Object Selections' });
+    await expect(kosDrawer).toBeVisible();
+    await expect(kosDrawer.getByText('113030 · Manifest')).toBeVisible();
+    await expect(kosDrawer.getByText(/AE: TOMO_PACS/)).toBeVisible();
+
+    await kosDrawer.locator('#kos-title-select').selectOption('113004');
+    await kosDrawer.locator('#kos-desc-input').fill('RUL nodule teaching slice');
+    await kosDrawer.getByRole('button', { name: 'Flag Key Frame' }).click();
+    await expect(kosDrawer.getByText('Created KOS "For Teaching".')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Key Objects (2)' })).toBeVisible();
+
+    const kosA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(kosA11y.violations).toEqual([]);
+
+    // 3. Encapsulated PDF drawer + inline PDF viewer card + WCAG 2.2 AA
+    await page.getByRole('button', { name: 'Docs (1)' }).click();
+    const docsDrawer = page.getByRole('complementary', { name: 'Encapsulated PDF Documents' });
+    await expect(docsDrawer).toBeVisible();
+    await expect(docsDrawer.getByText('Pathology Report')).toBeVisible();
+
+    const docsA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(docsA11y.violations).toEqual([]);
+
+    await docsDrawer.getByRole('button', { name: 'View' }).click();
+    const pdfCard = page.locator('section[aria-label="Encapsulated PDF Document"]');
+    await expect(pdfCard).toBeVisible();
+    await expect(pdfCard.locator('iframe[title="Pathology Report"]')).toBeVisible();
+
+    // 4. Lazy-loaded Whole-Slide Imaging (SM) pyramid viewer + WCAG 2.2 AA
+    await page.getByRole('button', { name: /\[SM\] H&E Biopsy Slide/ }).click();
+    const wsiViewer = page.locator('section[aria-label="Whole-Slide Imaging Pyramid Viewer"]');
+    await expect(wsiViewer).toBeVisible();
+    await expect(wsiViewer.getByText('512×512 px · 2 level(s)')).toBeVisible();
+    await expect(wsiViewer.locator('img[alt="WSI tile L1 (0,0)"]')).toBeVisible();
+
+    await wsiViewer.getByRole('button', { name: /L0 \(1\/1×\)/ }).click();
+    await expect(wsiViewer.locator('img[alt="WSI tile L0 (0,0)"]')).toBeVisible();
+    await wsiViewer.getByRole('button', { name: 'Zoom in' }).click();
+    await expect(wsiViewer.getByText('140%')).toBeVisible();
+    await wsiViewer.getByRole('button', { name: 'Reset' }).click();
+    await expect(wsiViewer.getByText('100%')).toBeVisible();
+
+    const wsiA11y = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'])
+      .options({ rules: { 'target-size': { enabled: true } } })
+      .analyze();
+    expect(wsiA11y.violations).toEqual([]);
+
+    const storageCounts = await page.evaluate(() => ({
+      local: window.localStorage.length,
+      session: window.sessionStorage.length,
+      cookies: document.cookie,
+    }));
+    expect(storageCounts).toEqual({ local: 0, session: 0, cookies: '' });
+    expect(errors).toEqual([]);
+  });
 });

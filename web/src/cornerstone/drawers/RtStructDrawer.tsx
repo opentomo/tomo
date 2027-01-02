@@ -106,6 +106,7 @@ export function RtStructDrawer({
                               />
                               <span
                                 className="rtstruct-roi-swatch"
+                                aria-hidden="true"
                                 style={{
                                   backgroundColor: `rgb(${roi.display_color_rgb[0]}, ${roi.display_color_rgb[1]}, ${roi.display_color_rgb[2]})`,
                                 }}

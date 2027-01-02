@@ -78,14 +78,15 @@ impl fmt::Display for IngestMode {
     }
 }
 
-/// Returns `true` for non-pixel clinical/AI result SOP classes (SR, GSPS, SEG, Encapsulated Docs)
-/// whose full dataset should be preserved even in `header_only` mode.
+/// Returns `true` for non-pixel clinical/AI result SOP classes (SR, KOS, GSPS, SEG, RTSTRUCT,
+/// Encapsulated Docs) whose full dataset should be preserved even in `header_only` mode.
 pub fn is_non_pixel_result_sop_class(sop_class_uid: &str) -> bool {
     let uid = sop_class_uid.trim();
     uid.starts_with("1.2.840.10008.5.1.4.1.1.88.")
         || uid.starts_with("1.2.840.10008.5.1.4.1.1.11.")
         || uid.starts_with("1.2.840.10008.5.1.4.1.1.66.")
         || uid.starts_with("1.2.840.10008.5.1.4.1.1.104.")
+        || uid == "1.2.840.10008.5.1.4.1.1.481.3"
         || uid == "1.2.840.10008.5.1.4.1.1.67"
         || uid == "1.2.840.10008.5.1.4.1.1.131"
 }
@@ -2295,6 +2296,9 @@ mod tests {
 
         assert!(is_non_pixel_result_sop_class("1.2.840.10008.5.1.4.1.1.88.11")); // Basic Text SR
         assert!(is_non_pixel_result_sop_class("1.2.840.10008.5.1.4.1.1.88.33")); // Comprehensive SR
+        assert!(is_non_pixel_result_sop_class("1.2.840.10008.5.1.4.1.1.88.59")); // Key Object Selection
+        assert!(is_non_pixel_result_sop_class("1.2.840.10008.5.1.4.1.1.104.1")); // Encapsulated PDF
+        assert!(is_non_pixel_result_sop_class("1.2.840.10008.5.1.4.1.1.481.3")); // RT Structure Set
         assert!(is_non_pixel_result_sop_class("1.2.840.10008.5.1.4.1.1.66.4")); // Segmentation
         assert!(is_non_pixel_result_sop_class("1.2.840.10008.5.1.4.1.1.11.1")); // GSPS
         assert!(!is_non_pixel_result_sop_class("1.2.840.10008.5.1.4.1.1.2")); // CT

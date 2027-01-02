@@ -137,6 +137,7 @@ export function WsiViewerPanel({ series }: WsiViewerPanelProps) {
           <button
             type="button"
             className="btn"
+            aria-label="Zoom out"
             onClick={() => setZoom((z) => Math.max(0.25, z / 1.4))}
           >
             −
@@ -145,6 +146,7 @@ export function WsiViewerPanel({ series }: WsiViewerPanelProps) {
           <button
             type="button"
             className="btn"
+            aria-label="Zoom in"
             onClick={() => setZoom((z) => Math.min(8, z * 1.4))}
           >
             +
