@@ -19,7 +19,7 @@ use crate::codecs::{
     NegotiatedTransferSyntax,
 };
 use crate::deid::DeidConfig;
-use crate::dicom_ingest::parse_dicom_instances_with_deid;
+use crate::dicom_ingest::parse_stow_instances_with_deid;
 use crate::metrics::{audit_ingest, AppMetrics};
 use crate::part10::{
     encode_reconstructed_part10, encode_reconstructed_part10_with_deid,
@@ -146,6 +146,42 @@ pub(super) async fn stow_studies(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
+    stow_instances_inner(state, auth_ext, query, headers, body, None).await
+}
+
+pub(super) async fn stow_study_instances(
+    State(state): State<AppState>,
+    auth_ext: Option<Extension<AuthContext>>,
+    AxumPath(study): AxumPath<String>,
+    Query(query): Query<IngestQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let trimmed = study.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::BadRequest(
+            "target StudyInstanceUID must be non-empty".to_string(),
+        ));
+    }
+    stow_instances_inner(
+        state,
+        auth_ext,
+        query,
+        headers,
+        body,
+        Some(trimmed.to_string()),
+    )
+    .await
+}
+
+async fn stow_instances_inner(
+    state: AppState,
+    auth_ext: Option<Extension<AuthContext>>,
+    query: IngestQuery,
+    headers: HeaderMap,
+    body: Bytes,
+    target_study_uid: Option<String>,
+) -> Result<Response, ApiError> {
     let ct = headers
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -170,53 +206,143 @@ pub(super) async fn stow_studies(
 
     let deid = effective_deid(&state.config.deid, query.deidentify);
     let deid_enabled = deid.is_some();
-    let parsed = tokio::task::spawn_blocking(move || {
-        parse_dicom_instances_with_deid(&buffers, deid.as_ref())
+    let target_for_parse = target_study_uid.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        parse_stow_instances_with_deid(&buffers, target_for_parse.as_deref(), deid.as_ref())
     })
     .await
     .map_err(|e| ApiError::BadRequest(e.to_string()))??;
-    let report = state.store.ingest(&parsed).await?;
-    state
-        .metrics
-        .record_ingest(report.series_ingested, report.frames_ingested);
-    audit_ingest(
-        "stow_rs",
-        deid_enabled,
-        report.series_ingested,
-        report.frames_ingested,
-    );
-    state.audit.record(
-        "ingest",
-        "ok",
-        auth_ext.as_ref().map(|Extension(c)| c),
-        serde_json::json!({
-            "source": "stow_rs",
-            "deidentify": deid_enabled,
-            "series": report.series_ingested,
-            "frames": report.frames_ingested,
-        }),
-    );
-    emit_domain_event(
-        &state,
-        "study.ingested",
-        serde_json::json!({
-            "source": "stow_rs",
-            "deidentify": deid_enabled,
-            "study_uids": report.study_uids,
-            "series_ingested": report.series_ingested,
-            "frames_ingested": report.frames_ingested,
-        }),
-    );
-    auto_enqueue_ups_after_ingest(&state, &report.study_uids).await;
-    maybe_spawn_auto_prefetch(&state, &report.study_uids);
 
-    let resp_json = serde_json::json!({
-        "00081190": { "vr": "UR", "Value": report.study_uids.iter().map(|u| format!("/dicomweb/studies/{u}")).collect::<Vec<_>>() },
-        "series_ingested": report.series_ingested,
-        "frames_ingested": report.frames_ingested,
-    });
+    let (series_ingested, frames_ingested, study_uids) = if !outcome.ingested.is_empty() {
+        let report = state.store.ingest(&outcome.ingested).await?;
+        state
+            .metrics
+            .record_ingest(report.series_ingested, report.frames_ingested);
+        audit_ingest(
+            "stow_rs",
+            deid_enabled,
+            report.series_ingested,
+            report.frames_ingested,
+        );
+        state.audit.record(
+            "ingest",
+            "ok",
+            auth_ext.as_ref().map(|Extension(c)| c),
+            serde_json::json!({
+                "source": "stow_rs",
+                "deidentify": deid_enabled,
+                "series": report.series_ingested,
+                "frames": report.frames_ingested,
+            }),
+        );
+        emit_domain_event(
+            &state,
+            "study.ingested",
+            serde_json::json!({
+                "source": "stow_rs",
+                "deidentify": deid_enabled,
+                "study_uids": report.study_uids,
+                "series_ingested": report.series_ingested,
+                "frames_ingested": report.frames_ingested,
+            }),
+        );
+        auto_enqueue_ups_after_ingest(&state, &report.study_uids).await;
+        maybe_spawn_auto_prefetch(&state, &report.study_uids);
+        (
+            report.series_ingested,
+            report.frames_ingested,
+            report.study_uids,
+        )
+    } else {
+        (0, 0, Vec::new())
+    };
+
+    let mut resp_map = serde_json::Map::new();
+    if !study_uids.is_empty() {
+        resp_map.insert(
+            "00081190".to_string(),
+            serde_json::json!({
+                "vr": "UR",
+                "Value": study_uids
+                    .iter()
+                    .map(|u| format!("/dicomweb/studies/{u}"))
+                    .collect::<Vec<_>>(),
+            }),
+        );
+    }
+    if !outcome.referenced.is_empty() {
+        let ref_items: Vec<serde_json::Value> = outcome
+            .referenced
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "00081150": { "vr": "UI", "Value": [r.sop_class_uid] },
+                    "00081155": { "vr": "UI", "Value": [r.sop_uid] },
+                    "00081190": {
+                        "vr": "UR",
+                        "Value": [format!(
+                            "/dicomweb/studies/{}/series/{}/instances/{}",
+                            r.study_uid, r.series_uid, r.sop_uid
+                        )]
+                    }
+                })
+            })
+            .collect();
+        resp_map.insert(
+            "00081199".to_string(),
+            serde_json::json!({ "vr": "SQ", "Value": ref_items }),
+        );
+    }
+    if !outcome.failed.is_empty() {
+        let fail_items: Vec<serde_json::Value> = outcome
+            .failed
+            .iter()
+            .map(|f| {
+                let mut item = serde_json::Map::new();
+                if let Some(ref cls) = f.sop_class_uid {
+                    item.insert(
+                        "00081150".to_string(),
+                        serde_json::json!({ "vr": "UI", "Value": [cls] }),
+                    );
+                }
+                if let Some(ref sop) = f.sop_uid {
+                    item.insert(
+                        "00081155".to_string(),
+                        serde_json::json!({ "vr": "UI", "Value": [sop] }),
+                    );
+                }
+                item.insert(
+                    "00081197".to_string(),
+                    serde_json::json!({ "vr": "US", "Value": [f.failure_reason] }),
+                );
+                serde_json::Value::Object(item)
+            })
+            .collect();
+        resp_map.insert(
+            "00081198".to_string(),
+            serde_json::json!({ "vr": "SQ", "Value": fail_items }),
+        );
+    }
+    resp_map.insert(
+        "series_ingested".to_string(),
+        serde_json::json!(series_ingested),
+    );
+    resp_map.insert(
+        "frames_ingested".to_string(),
+        serde_json::json!(frames_ingested),
+    );
+
+    let status = if !outcome.referenced.is_empty() && outcome.failed.is_empty() {
+        StatusCode::OK
+    } else if !outcome.referenced.is_empty() {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::CONFLICT
+    };
+
+    let resp_json = serde_json::Value::Object(resp_map);
     Response::builder()
-        .status(StatusCode::OK)
+        .status(status)
         .header(CONTENT_TYPE, "application/dicom+json")
         .body(Body::from(
             serde_json::to_vec(&resp_json).unwrap_or_default(),

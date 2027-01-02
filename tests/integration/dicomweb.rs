@@ -2687,3 +2687,169 @@ async fn test_dicomweb_and_wsi_etag_conditional_304_and_version_invalidation() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn test_stow_rs_study_scoped_referenced_and_failed_sop_sequences() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(DicomLanceStore::new(dir.path()));
+    let phantom_dir = dir.path().join("raw_phantoms");
+    let phantom_paths = generate_phantom_dicom_files(&phantom_dir).unwrap();
+
+    let mut ct_slice: Option<Vec<u8>> = None;
+    let mut ct_sr: Option<Vec<u8>> = None;
+    let mut mr_slice: Option<Vec<u8>> = None;
+    for path in phantom_paths {
+        let bytes = std::fs::read(&path).unwrap();
+        let obj = from_reader(std::io::Cursor::new(&bytes)).unwrap();
+        let modality = obj
+            .element(tags::MODALITY)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim()
+            .to_string();
+        let study = obj
+            .element(tags::STUDY_INSTANCE_UID)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim_end_matches('\0')
+            .to_string();
+        if study == CT_STUDY_UID && modality == "CT" && ct_slice.is_none() {
+            ct_slice = Some(bytes);
+        } else if study == CT_STUDY_UID && modality == "SR" && ct_sr.is_none() {
+            ct_sr = Some(bytes);
+        } else if study == MR_STUDY_UID && modality == "MR" && mr_slice.is_none() {
+            mr_slice = Some(bytes);
+        }
+    }
+    let ct_slice = ct_slice.expect("phantom CT slice");
+    let ct_sr = ct_sr.expect("phantom CT SR");
+    let mr_slice = mr_slice.expect("phantom MR slice");
+
+    let build_multipart = |parts: &[&[u8]], boundary: &str| -> Vec<u8> {
+        let mut body = Vec::new();
+        for p in parts {
+            body.extend_from_slice(
+                format!("--{boundary}\r\nContent-Type: application/dicom\r\n\r\n").as_bytes(),
+            );
+            body.extend_from_slice(p);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        body
+    };
+
+    let cfg = ServerConfig {
+        read_tokens: vec!["stow-read".to_string()],
+        annotate_tokens: vec!["stow-annotate".to_string()],
+        ..Default::default()
+    };
+    let app = build_router_with_config(store.clone(), None, cfg);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = reqwest::Client::new();
+    let ct_stow_url = format!("http://{addr}/dicomweb/studies/{CT_STUDY_UID}");
+    let boundary = "stow-ps318";
+    let ct_header = format!("multipart/related; type=\"application/dicom\"; boundary=\"{boundary}\"");
+
+    // 1. Read token cannot POST study-scoped STOW-RS (403)
+    let forbidden = client
+        .post(&ct_stow_url)
+        .header("Authorization", "Bearer stow-read")
+        .header("Content-Type", &ct_header)
+        .body(build_multipart(&[&ct_slice], boundary))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 2. Matching CT pixel slice + non-pixel SR -> 200 OK with 00081199 (2 items), no 00081198
+    let ok_res = client
+        .post(&ct_stow_url)
+        .header("Authorization", "Bearer stow-annotate")
+        .header("Content-Type", &ct_header)
+        .body(build_multipart(&[&ct_slice, &ct_sr], boundary))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_res.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        ok_res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/dicom+json")
+    );
+    let ok_json: serde_json::Value = ok_res.json().await.unwrap();
+    let ok_refs = ok_json["00081199"]["Value"].as_array().unwrap();
+    assert_eq!(ok_refs.len(), 2);
+    for item in ok_refs {
+        assert!(item["00081150"]["Value"][0].as_str().is_some());
+        assert!(item["00081155"]["Value"][0].as_str().is_some());
+        assert!(item["00081190"]["Value"][0]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("/dicomweb/studies/{CT_STUDY_UID}/series/")));
+    }
+    assert!(ok_json.get("00081198").is_none());
+
+    // 3. Partial success (CT slice + mismatched MR slice) -> 202 Accepted, MR NOT stored
+    let partial_res = client
+        .post(&ct_stow_url)
+        .header("Authorization", "Bearer stow-annotate")
+        .header("Content-Type", &ct_header)
+        .body(build_multipart(&[&ct_slice, &mr_slice], boundary))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(partial_res.status(), reqwest::StatusCode::ACCEPTED);
+    let partial_json: serde_json::Value = partial_res.json().await.unwrap();
+    assert_eq!(partial_json["00081199"]["Value"].as_array().unwrap().len(), 1);
+    let partial_fails = partial_json["00081198"]["Value"].as_array().unwrap();
+    assert_eq!(partial_fails.len(), 1);
+    assert_eq!(partial_fails[0]["00081197"]["Value"][0], 0x0110);
+    assert!(partial_fails[0]["00081155"]["Value"][0].as_str().is_some());
+
+    let mr_meta = client
+        .get(format!("http://{addr}/dicomweb/studies/{MR_STUDY_UID}/metadata"))
+        .header("Authorization", "Bearer stow-read")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mr_meta.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 4. All instances rejected by study-UID mismatch -> 409 Conflict
+    let conflict_res = client
+        .post(&ct_stow_url)
+        .header("Authorization", "Bearer stow-annotate")
+        .header("Content-Type", &ct_header)
+        .body(build_multipart(&[&mr_slice], boundary))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_res.status(), reqwest::StatusCode::CONFLICT);
+    let conflict_json: serde_json::Value = conflict_res.json().await.unwrap();
+    assert!(conflict_json.get("00081199").is_none());
+    assert_eq!(conflict_json["00081198"]["Value"][0]["00081197"]["Value"][0], 0x0110);
+    assert_eq!(conflict_json["series_ingested"], 0);
+
+    // 5. Unscoped STOW-RS with 1 valid MR slice + 1 corrupt part -> 202 Accepted (0xC000)
+    let mixed_res = client
+        .post(format!("http://{addr}/dicomweb/studies"))
+        .header("Authorization", "Bearer stow-annotate")
+        .header("Content-Type", &ct_header)
+        .body(build_multipart(&[&mr_slice, b"corrupt-non-dicom"], boundary))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mixed_res.status(), reqwest::StatusCode::ACCEPTED);
+    let mixed_json: serde_json::Value = mixed_res.json().await.unwrap();
+    assert_eq!(mixed_json["00081199"]["Value"].as_array().unwrap().len(), 1);
+    assert_eq!(mixed_json["00081198"]["Value"][0]["00081197"]["Value"][0], 0xC000);
+
+    server.abort();
+}
